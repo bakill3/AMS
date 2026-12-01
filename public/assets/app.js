@@ -1,0 +1,1293 @@
+// AMS chat client. End-to-end encrypted: every key, decryption and signature lives here.
+import { mountAllNoise } from './noise.js';
+import * as C from './crypto.js';
+import * as Vault from './vault.js';
+import * as Passkeys from './passkeys.js';
+import { audit } from './transparency.js';
+import { api, apiBytes, setCsrf } from './api.js';
+import {
+  $, h, icon, avatar, toast, debounce, timeFmt, dateTimeFmt, shortTime, dayLabel, number, bytes, fpFormat, scramble,
+} from './dom.js';
+
+const root = $('#app');
+const me = JSON.parse(root.dataset.me);
+const NOISE = 'random.org';
+const MAX_CHARS = 4000;
+const MAX_FILE = 10 * 1024 * 1024;
+const IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/avif'];
+
+/* -------------------------------------------------------------------------- */
+/* State                                                                       */
+/* -------------------------------------------------------------------------- */
+
+const state = {
+  identity: null,
+  conversations: new Map(),
+  threads: new Map(),
+  activeId: null,
+  cipher: false,
+  online: new Set(),
+  typing: new Map(),
+  entropy: null,
+  ledger: null,
+  lastTypingSent: 0,
+  searchSeq: 0,
+  trust: { ok: null, size: 0, problems: [], keys: new Map() },
+  keyCache: new Map(),
+  users: new Map(),
+  decoded: new Map(),
+  receipts: new Map(),
+  attachment: null,
+  objectUrls: new Map(),
+};
+const rendered = new Set();
+let tempSeq = 0;
+
+const els = Object.fromEntries(Object.entries({
+  list: '#conversation-list', search: '#search', results: '#search-results', empty: '#empty-state', stats: '#entropy-stats',
+  thread: '#thread', messages: '#messages', composer: '#composer', input: '#composer-input', counter: '#counter', send: '#send-btn',
+  peerAvatar: '#peer-avatar', peerName: '#peer-name', peerStatus: '#peer-status', keyChip: '#key-chip', cipherToggle: '#cipher-toggle',
+  cipherBanner: '#cipher-banner', back: '#back-btn', drawer: '#drawer', drawerTitle: '#drawer-title', drawerBody: '#drawer-body',
+  drawerClose: '#drawer-close', scrim: '#scrim', pill: '#entropy-pill', conn: '#conn-status', meAvatar: '#me-avatar', meButton: '#me-button',
+  newGroup: '#new-group', trustBar: '#trust-bar', attachBtn: '#attach-btn', fileInput: '#file-input', tray: '#attach-tray',
+  modal: '#modal', modalTitle: '#modal-title', modalBody: '#modal-body', modalClose: '#modal-close',
+  unlock: '#unlock', unlockForm: '#unlock-form', unlockError: '#unlock-error', unlockPasskey: '#unlock-passkey', logout: '#logout-form',
+}).map(([k, sel]) => [k, $(sel)]));
+
+const current = () => state.conversations.get(state.activeId);
+const peerOf = (c) => c.members.find((m) => m.id !== me.id) ?? c.members[0];
+const nameOf = (c) => (c.kind === 'group' ? c.title : peerOf(c)?.display_name ?? 'Conversation');
+const convAvatar = (c, size = '') => (c.kind === 'group'
+  ? avatar(c.title, c.title, size, null, false, true)
+  : avatar(peerOf(c).username, peerOf(c).display_name, size, peerOf(c).id, state.online.has(peerOf(c).id)));
+const epochInfo = (c, epoch = c.current_epoch) => c.keys.find((k) => k.epoch === epoch);
+const userName = (id) => (id === me.id ? 'You' : state.users.get(id)?.display_name ?? `User #${id}`);
+
+function thread(id) {
+  if (!state.threads.has(id)) state.threads.set(id, { messages: [], pending: [], ids: new Set(), loaded: false, hasMore: false, loading: false });
+  return state.threads.get(id);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Keys & decryption                                                           */
+/* -------------------------------------------------------------------------- */
+
+function epochKey(c, epoch) {
+  const cacheKey = `${c.id}:${epoch}`;
+  if (state.keyCache.has(cacheKey)) return state.keyCache.get(cacheKey);
+  const entry = epochInfo(c, epoch);
+  if (!entry) return null;
+  try {
+    const key = C.openKey(C.unb64(entry.sealed_key), state.identity.boxPublic, state.identity.boxSecret);
+    state.keyCache.set(cacheKey, key);
+    return key;
+  } catch {
+    return null;
+  }
+}
+
+function signKeyOf(userId) {
+  const member = state.users.get(userId);
+  if (member) return member.sign_public;
+  const logged = state.trust.keys.get(userId);
+  return logged?.length ? logged[logged.length - 1].sign : null;
+}
+
+/** Verify the Ed25519 signature, then decrypt. Never trusts the server's word for either. */
+function decode(env) {
+  if (state.decoded.has(env.id)) return state.decoded.get(env.id);
+  const c = state.conversations.get(env.conversation_id);
+  const msg = { ...env, payload: null, status: 'ok' };
+  const signKey = signKeyOf(env.sender_id);
+  const nonce = C.unb64(env.nonce);
+  const ct = C.unb64(env.ciphertext);
+
+  if (!signKey) {
+    msg.status = 'unknown-sender';
+  } else if (!C.verifySignature(env.conversation_id, env.epoch, env.sender_id, nonce, ct, C.unb64(env.signature), C.unb64(signKey))) {
+    msg.status = 'bad-signature';
+  } else {
+    const key = c ? epochKey(c, env.epoch) : null;
+    if (!key) msg.status = 'no-key';
+    else {
+      try { msg.payload = C.decryptMessage(nonce, ct, key, env.conversation_id, env.epoch, env.sender_id); } catch { msg.status = 'undecryptable'; }
+    }
+  }
+  if (msg.status !== 'unknown-sender') state.decoded.set(env.id, msg);
+  return msg;
+}
+
+function addEnvelope(env) {
+  const t = thread(env.conversation_id);
+  if (t.ids.has(env.id)) return null;
+  const msg = decode(env);
+  t.ids.add(env.id);
+  t.messages.push(msg);
+  t.messages.sort((a, b) => a.id - b.id);
+  return msg;
+}
+
+function rememberMembers(c) {
+  for (const m of c.members) state.users.set(m.id, m);
+}
+
+function upsert(c) {
+  rememberMembers(c);
+  const existing = state.conversations.get(c.id);
+  state.conversations.set(c.id, existing ? { ...existing, ...c } : c);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Entropy: draw signed noise, verify it, mix it                               */
+/* -------------------------------------------------------------------------- */
+
+async function freshKey() {
+  const { draw } = await api('/api/entropy/draw', { method: 'POST', body: {} });
+  const { key, verified } = await C.keyFromDraw(draw);
+  return { key, draw, verified };
+}
+
+/** Make sure every recipient's keys are in the transparency log before sealing anything to them. */
+async function vetRecipients(users) {
+  const unknown = users.filter((u) => u.id !== me.id);
+  if (!unknown.length) return;
+  const result = await audit(window.sodium, api, unknown.map((u) => u.id));
+  for (const [id, list] of result.keys) state.trust.keys.set(id, list);
+  for (const u of unknown) {
+    const latest = state.trust.keys.get(u.id)?.at(-1);
+    if (!latest || latest.box !== u.box_public || latest.sign !== u.sign_public) {
+      throw new Error(`${u.display_name}'s keys are not in the transparency log. Refusing to encrypt to them.`);
+    }
+  }
+}
+
+function sealFor(key, users) {
+  return Object.fromEntries(users.map((u) => [String(u.id), C.b64(C.sealKey(key, C.unb64(u.box_public)))]));
+}
+
+const meAsMember = () => ({ id: me.id, username: me.username, display_name: me.display_name, box_public: me.box_public, sign_public: me.sign_public });
+
+async function startDirect(user) {
+  const existing = [...state.conversations.values()].find((c) => c.kind === 'direct' && c.members.some((m) => m.id === user.id));
+  if (existing) return openConversation(existing.id);
+
+  await vetRecipients([user]);
+  const { key, draw, verified } = await freshKey();
+  const { conversation, created } = await api('/api/conversations', {
+    method: 'POST',
+    body: { kind: 'direct', usernames: [user.username], draw_id: draw.draw_id, sealed_keys: sealFor(key, [meAsMember(), user]) },
+  });
+  if (created) state.keyCache.set(`${conversation.id}:1`, key);
+  upsert(conversation);
+  renderList();
+  await openConversation(conversation.id);
+  if (created) announceKey(verified, draw);
+}
+
+async function createGroup(title, users) {
+  await vetRecipients(users);
+  const { key, draw, verified } = await freshKey();
+  const { conversation } = await api('/api/conversations', {
+    method: 'POST',
+    body: { kind: 'group', title, usernames: users.map((u) => u.username), draw_id: draw.draw_id, sealed_keys: sealFor(key, [meAsMember(), ...users]) },
+  });
+  state.keyCache.set(`${conversation.id}:1`, key);
+  upsert(conversation);
+  renderList();
+  await openConversation(conversation.id);
+  announceKey(verified, draw);
+}
+
+/** Start a new key epoch: after someone left, on schedule, on demand, or to add people. */
+async function rotate(c, addUsers = []) {
+  const recipients = [...c.members, ...addUsers];
+  await vetRecipients(recipients);
+  const { key, draw, verified } = await freshKey();
+  const { conversation } = await api(`/api/conversations/${c.id}/epochs`, {
+    method: 'POST',
+    body: { expected_epoch: c.current_epoch, draw_id: draw.draw_id, sealed_keys: sealFor(key, recipients), add_usernames: addUsers.map((u) => u.username) },
+  });
+  state.keyCache.set(`${conversation.id}:${conversation.current_epoch}`, key);
+  upsert(conversation);
+  if (state.activeId === c.id) renderHeader();
+  renderList();
+  return { conversation, verified, draw };
+}
+
+function announceKey(verified, draw) {
+  toast(verified
+    ? `Fresh key from signed atmospheric noise ⛈️ (random.org #${draw.serial} verified)`
+    : 'Fresh key from your device\'s randomness', 'ok');
+  refreshEntropy();
+}
+
+/* -------------------------------------------------------------------------- */
+/* Conversation list                                                           */
+/* -------------------------------------------------------------------------- */
+
+const activity = (c) => Date.parse(c.last_message?.created_at ?? c.created_at);
+
+function previewText(c) {
+  if (state.typing.has(c.id)) return 'typing…';
+  if (!c.last_message) return c.kind === 'group' ? `${c.members.length} members · say hi 👋` : 'New conversation · say hi 👋';
+  const msg = decode(c.last_message);
+  const who = msg.sender_id === me.id ? 'You: ' : c.kind === 'group' ? `${userName(msg.sender_id).split(' ')[0]}: ` : '';
+  if (msg.status !== 'ok') return '⚠ Unverified message';
+  const att = msg.payload.att?.[0];
+  return who + (msg.payload.text?.replace(/\s+/g, ' ') || (att ? `📎 ${att.name}` : ''));
+}
+
+function renderList() {
+  const conversations = [...state.conversations.values()].sort((a, b) => activity(b) - activity(a));
+  if (!conversations.length) {
+    els.list.replaceChildren(h('div', { class: 'list-empty' }, h('strong', {}, 'No conversations yet'), 'Search for someone above, or start a group.'));
+    updateTitle();
+    return;
+  }
+  els.list.replaceChildren(...conversations.map((c) => {
+    const source = epochInfo(c)?.source;
+    return h('button', { class: `row${c.id === state.activeId ? ' active' : ''}${c.unread ? ' unread' : ''}`, type: 'button', onclick: () => openConversation(c.id) },
+      convAvatar(c),
+      h('div', { class: 'row-main' },
+        h('div', { class: 'row-top' },
+          h('span', { class: 'row-name' }, nameOf(c)),
+          h('span', { class: 'row-time' }, shortTime(c.last_message?.created_at ?? c.created_at))),
+        h('div', { class: 'row-bottom' },
+          h('span', { class: `row-preview${state.typing.has(c.id) ? ' typing' : ''}` }, previewText(c)),
+          h('span', { class: `row-source${source === NOISE ? ' noise' : ''}`, title: source === NOISE ? 'Key seeded by signed atmospheric noise' : 'Key from local randomness' }, icon(source === NOISE ? 'cloud' : 'cpu')),
+          c.unread ? h('span', { class: 'badge' }, c.unread > 99 ? '99+' : String(c.unread)) : null)));
+  }));
+  updateTitle();
+}
+
+function updateTitle() {
+  const unread = [...state.conversations.values()].reduce((sum, c) => sum + (c.unread || 0), 0);
+  document.title = unread ? `(${unread}) AMS` : 'AMS';
+}
+
+async function loadConversations() {
+  const { conversations } = await api('/api/conversations');
+  for (const c of conversations) upsert(c);
+  renderList();
+}
+
+async function refreshConversation(id) {
+  try {
+    const { conversation } = await api(`/api/conversations/${id}`);
+    upsert(conversation);
+    if (state.activeId === id) { renderHeader(); renderMessages(); }
+    renderList();
+    runAudit();
+  } catch (e) {
+    if (e.status === 404) removeConversation(id);
+  }
+}
+
+function removeConversation(id) {
+  state.conversations.delete(id);
+  if (state.activeId === id) closeThread();
+  renderList();
+}
+
+/* -------------------------------------------------------------------------- */
+/* Thread                                                                      */
+/* -------------------------------------------------------------------------- */
+
+async function openConversation(id) {
+  if (!state.conversations.has(id)) return;
+  state.activeId = id;
+  history.replaceState(null, '', `#c${id}`);
+  root.classList.add('thread-open');
+  els.empty.hidden = true;
+  els.thread.hidden = false;
+  clearAttachment();
+  renderHeader();
+  renderList();
+
+  const t = thread(id);
+  if (!t.loaded) {
+    els.messages.replaceChildren(h('div', { class: 'loading-more' }, 'Verifying signatures & decrypting…'));
+    await loadHistory(id);
+  }
+  if (state.activeId !== id) return;
+  renderMessages({ scroll: 'bottom' });
+  markRead(id);
+  if (matchMedia('(min-width: 761px)').matches) els.input.focus();
+}
+
+function closeThread() {
+  state.activeId = null;
+  root.classList.remove('thread-open');
+  els.thread.hidden = true;
+  els.empty.hidden = false;
+  history.replaceState(null, '', location.pathname);
+  renderList();
+}
+
+async function loadHistory(id, beforeId = null) {
+  const t = thread(id);
+  if (t.loading) return;
+  t.loading = true;
+  try {
+    const data = await api(`/api/conversations/${id}/messages${beforeId ? `?before=${beforeId}` : ''}`);
+    data.messages.forEach(addEnvelope);
+    t.hasMore = data.has_more;
+    t.loaded = true;
+  } catch (e) {
+    toast(e.message);
+  } finally {
+    t.loading = false;
+  }
+}
+
+function renderHeader() {
+  const c = current();
+  if (!c) return;
+  const info = epochInfo(c);
+  const key = epochKey(c, c.current_epoch);
+  els.peerAvatar.replaceChildren(convAvatar(c, 'sm'));
+  els.peerName.textContent = nameOf(c);
+  els.keyChip.className = `key-chip ${info?.source === NOISE ? 'noise' : 'local'}`;
+  els.keyChip.replaceChildren(icon(info?.source === NOISE ? 'cloud' : 'key'), h('span', { class: 'fp-short' }, key ? fpFormat(C.fingerprint(key)).slice(0, 9) : 'locked'), h('span', { class: 'epoch-tag' }, `e${c.current_epoch}`));
+  els.keyChip.title = 'Conversation key: fingerprint, entropy receipt, members and safety numbers';
+  updatePeerStatus();
+}
+
+function updatePeerStatus() {
+  const c = current();
+  if (!c) return;
+  const s = els.peerStatus;
+  if (state.typing.has(c.id)) {
+    s.textContent = c.kind === 'group' ? `${userName(state.typing.get(c.id).userId).split(' ')[0]} is typing…` : 'typing…';
+    s.className = 'typing';
+  } else if (c.kind === 'group') {
+    s.textContent = `${c.members.length} members · ${c.members.filter((m) => m.id !== me.id).map((m) => m.display_name.split(' ')[0]).join(', ')}`;
+    s.className = '';
+  } else if (state.online.has(peerOf(c).id)) {
+    s.textContent = 'Online';
+    s.className = 'online';
+  } else {
+    s.textContent = `@${peerOf(c).username}`;
+    s.className = '';
+  }
+}
+
+function seenLabel(c, t) {
+  const mine = [...t.messages].reverse().find((m) => m.sender_id === me.id);
+  if (!mine) return null;
+  const readers = c.members.filter((m) => m.id !== me.id && m.last_read >= mine.id);
+  if (!readers.length) return null;
+  return { id: mine.id, text: c.kind === 'direct' ? 'Seen' : readers.length === c.members.length - 1 ? 'Seen by everyone' : `Seen by ${readers.map((r) => r.display_name.split(' ')[0]).join(', ')}` };
+}
+
+function renderMessages({ scroll = 'auto' } = {}) {
+  const c = current();
+  if (!c) return;
+  const t = thread(c.id);
+  const box = els.messages;
+  const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 140;
+  const prevHeight = box.scrollHeight;
+  const prevTop = box.scrollTop;
+
+  const frag = document.createDocumentFragment();
+  frag.append(t.hasMore
+    ? h('div', { class: 'loading-more' }, t.loading ? 'Decrypting older messages…' : 'Scroll up for older messages')
+    : h('div', { class: 'history-start' },
+      h('strong', {}, c.kind === 'group' ? `Welcome to ${c.title}.` : `This is the beginning of your conversation with ${nameOf(c)}.`),
+      'Messages are encrypted and signed in your browser. Only the members below hold the key.'));
+
+  const seen = seenLabel(c, t);
+  let lastDay = null;
+  let prev = null;
+  let lastEpoch = null;
+  for (const m of [...t.messages, ...t.pending]) {
+    const d = new Date(m.created_at);
+    if (d.toDateString() !== lastDay) {
+      frag.append(h('div', { class: 'day' }, dayLabel(d)));
+      lastDay = d.toDateString();
+      prev = null;
+    }
+    if (lastEpoch !== null && m.epoch && m.epoch !== lastEpoch) {
+      frag.append(h('div', { class: 'epoch-divider' }, icon('rotate'), `Key rotated · epoch ${m.epoch}`));
+      prev = null;
+    }
+    if (m.epoch) lastEpoch = m.epoch;
+    const cont = prev && prev.sender_id === m.sender_id && d - new Date(prev.created_at) < 5 * 60e3;
+    frag.append(messageNode(c, m, { cont, gap: prev && !cont, seen: seen?.id === m.id ? seen.text : null }));
+    prev = m;
+  }
+
+  box.replaceChildren(frag);
+  syncTypingRow();
+  if (scroll === 'bottom' || (scroll === 'auto' && nearBottom)) box.scrollTop = box.scrollHeight;
+  else if (scroll === 'preserve') box.scrollTop = box.scrollHeight - prevHeight + prevTop;
+}
+
+const STATUS_TEXT = {
+  'bad-signature': '⚠ Signature invalid: this message was not sent by who it claims to be from.',
+  undecryptable: '⚠ Failed authentication: tampered with or corrupted.',
+  'no-key': '🔒 Encrypted to an epoch you were not part of.',
+  'unknown-sender': '⚠ From a sender whose key could not be verified.',
+};
+
+function messageNode(c, m, { cont, gap, seen }) {
+  const mine = m.sender_id === me.id;
+  const classes = ['msg', mine ? 'me' : 'peer'];
+  if (cont) classes.push('cont');
+  if (gap) classes.push('gap');
+  if (m.pending) classes.push('pending');
+  if (m.status && m.status !== 'ok') classes.push('tampered');
+  if (!rendered.has(m.id)) { classes.push('fresh'); rendered.add(m.id); }
+
+  const text = h('span', { class: 'bubble-text' });
+  const meta = h('span', { class: 'bubble-meta' });
+  const media = h('div', { class: 'bubble-media' });
+  fillBubble(c, m, text, meta, media, state.cipher);
+
+  const node = h('div', { class: classes.join(' '), dataset: { id: String(m.id) } },
+    !mine && c.kind === 'group' && !cont ? h('span', { class: 'sender' }, userName(m.sender_id)) : null,
+    h('div', { class: 'bubble' }, media, text, meta));
+  if (seen) node.append(h('span', { class: 'seen' }, icon('checks'), seen));
+  return node;
+}
+
+function fillBubble(c, m, text, meta, media, cipher) {
+  text.replaceChildren();
+  meta.replaceChildren();
+  media.replaceChildren();
+
+  if (cipher && m.ciphertext) {
+    text.append(
+      h('span', { class: 'cipher-nonce' }, `nonce ${C.hex(C.unb64(m.nonce))}`),
+      h('span', { class: 'cipher-body' }, m.ciphertext),
+      h('span', { class: 'cipher-sig' }, `ed25519 ${C.hex(C.unb64(m.signature)).slice(0, 32)}…`),
+    );
+    meta.append(icon('lock'), ` ${m.bytes} B · epoch ${m.epoch} · padded`);
+    return;
+  }
+
+  if (m.status && m.status !== 'ok') {
+    text.textContent = STATUS_TEXT[m.status];
+  } else {
+    text.textContent = m.payload?.text ?? '';
+    for (const att of m.payload?.att ?? []) media.append(attachmentNode(c, att));
+  }
+  meta.append(timeFmt.format(new Date(m.created_at)));
+  if (m.pending) meta.append(' · encrypting…');
+  else if (m.status === 'ok') meta.append(h('span', { class: 'verified', title: 'Signature verified · decrypted locally' }, icon('shield')));
+}
+
+function attachmentNode(c, att) {
+  if (IMAGE_TYPES.includes(att.type) && att.size <= MAX_FILE) {
+    const img = h('img', { class: 'att-image', alt: att.name, loading: 'lazy' });
+    const wrap = h('div', { class: 'att-image-wrap loading' }, img, h('span', { class: 'att-loading' }, icon('lock'), 'Decrypting image…'));
+    decryptAttachment(c, att).then((url) => {
+      // Images grow the thread after decrypting; stay pinned to the bottom if the reader was there.
+      const box = els.messages;
+      const pinned = box.scrollHeight - box.scrollTop - box.clientHeight < 160;
+      img.addEventListener('load', () => { if (pinned) box.scrollTop = box.scrollHeight; }, { once: true });
+      img.src = url;
+      wrap.classList.remove('loading');
+    }).catch(() => wrap.replaceChildren(h('span', { class: 'att-error' }, '⚠ Could not decrypt this image')));
+    return wrap;
+  }
+  return h('button', {
+    class: 'att-file',
+    type: 'button',
+    title: 'Decrypt and download',
+    onclick: async () => {
+      try {
+        const url = await decryptAttachment(c, att);
+        const a = h('a', { href: url, download: att.name });
+        document.body.append(a);
+        a.click();
+        a.remove();
+      } catch (e) { toast(e.message); }
+    },
+  }, h('span', { class: 'att-icon' }, icon('file')), h('span', { class: 'att-name' }, att.name, h('small', {}, bytes(att.size))), icon('download'));
+}
+
+async function decryptAttachment(c, att) {
+  if (state.objectUrls.has(att.id)) return state.objectUrls.get(att.id);
+  const key = epochKey(c, att.epoch);
+  if (!key) throw new Error('No key for this attachment.');
+  const blob = await apiBytes(`/api/attachments/${att.id}`);
+  const plain = C.decryptFile(blob, key, c.id, att.epoch, att.id);
+  const url = URL.createObjectURL(new Blob([plain], { type: IMAGE_TYPES.includes(att.type) ? att.type : 'application/octet-stream' }));
+  state.objectUrls.set(att.id, url);
+  return url;
+}
+
+function findMessage(id) {
+  const t = thread(state.activeId);
+  return [...t.messages, ...t.pending].find((m) => String(m.id) === id);
+}
+
+function syncTypingRow() {
+  const existing = els.messages.querySelector('.typing-row');
+  const typing = state.activeId !== null && state.typing.has(state.activeId);
+  if (typing && !existing) {
+    const nearBottom = els.messages.scrollHeight - els.messages.scrollTop - els.messages.clientHeight < 140;
+    els.messages.append(h('div', { class: 'typing-row', 'aria-label': 'typing' }, h('i'), h('i'), h('i')));
+    if (nearBottom) els.messages.scrollTop = els.messages.scrollHeight;
+  } else if (!typing && existing) {
+    existing.remove();
+  }
+}
+
+function setCipher(on, animate = true) {
+  state.cipher = on;
+  els.cipherToggle.setAttribute('aria-pressed', String(on));
+  els.messages.classList.toggle('cipher', on);
+  els.cipherBanner.hidden = !on;
+  try { localStorage.setItem('ams.cipher', on ? '1' : '0'); } catch { /* ignore */ }
+  const c = current();
+  if (!c) return;
+  const box = els.messages;
+  const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 140;
+  for (const node of box.querySelectorAll('.msg')) {
+    const m = findMessage(node.dataset.id);
+    if (!m) continue;
+    const visible = node.offsetTop + node.offsetHeight >= box.scrollTop && node.offsetTop <= box.scrollTop + box.clientHeight;
+    const text = node.querySelector('.bubble-text');
+    fillBubble(c, m, text, node.querySelector('.bubble-meta'), node.querySelector('.bubble-media'), on);
+    if (animate && visible) scramble(text);
+  }
+  if (atBottom) box.scrollTop = box.scrollHeight;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Composer: send, attach, typing                                              */
+/* -------------------------------------------------------------------------- */
+
+function autosize() {
+  els.input.style.height = 'auto';
+  els.input.style.height = `${Math.min(els.input.scrollHeight, 180)}px`;
+}
+
+function updateComposer() {
+  const len = els.input.value.trim().length;
+  els.send.disabled = (len === 0 && !state.attachment) || len > MAX_CHARS;
+  const show = els.input.value.length > MAX_CHARS - 500;
+  els.counter.hidden = !show;
+  if (show) {
+    els.counter.textContent = `${els.input.value.length} / ${MAX_CHARS}`;
+    els.counter.classList.toggle('over', els.input.value.length > MAX_CHARS);
+  }
+}
+
+/** Rotate first if the server requires it (someone left) or the key is due for renewal. */
+async function ensureFreshEpoch(c) {
+  if (!c.rotation_required && !c.rotation_due) return c;
+  const { conversation } = await rotate(c);
+  toast(c.rotation_required ? 'Someone left: rotated to a key they never had 🔁' : 'Key rotated on schedule 🔁', 'ok');
+  return conversation;
+}
+
+async function send(retried = false) {
+  let c = current();
+  const text = els.input.value.trim();
+  const att = state.attachment;
+  if (!c || (!text && !att) || text.length > MAX_CHARS) return;
+
+  els.input.value = '';
+  autosize();
+  clearAttachment();
+  updateComposer();
+  state.lastTypingSent = 0;
+
+  const payload = { v: 2, id: C.hex(C.random(8)), ts: Date.now(), text, ...(att ? { att: [att] } : {}) };
+  const t = thread(c.id);
+  const temp = { id: `tmp-${++tempSeq}`, conversation_id: c.id, sender_id: me.id, payload, status: 'ok', created_at: new Date().toISOString(), pending: true };
+  t.pending.push(temp);
+  renderMessages({ scroll: 'bottom' });
+
+  try {
+    c = await ensureFreshEpoch(c);
+    const key = epochKey(c, c.current_epoch);
+    if (!key) throw new Error('You do not hold the current key for this conversation.');
+    const sealed = C.encryptMessage(payload, key, c.id, c.current_epoch, me.id, state.identity.signSecret);
+    const { message } = await api(`/api/conversations/${c.id}/messages`, {
+      method: 'POST',
+      body: { epoch: c.current_epoch, nonce: C.b64(sealed.nonce), ciphertext: C.b64(sealed.ciphertext), signature: C.b64(sealed.signature) },
+    });
+    rendered.add(message.id);
+    t.pending = t.pending.filter((p) => p !== temp);
+    const msg = addEnvelope(message);
+    const conv = state.conversations.get(c.id);
+    if (conv && msg) conv.last_message = message;
+  } catch (e) {
+    t.pending = t.pending.filter((p) => p !== temp);
+    if (e.status === 409 && !retried) {
+      await refreshConversation(c.id);
+      els.input.value = text;
+      state.attachment = att;
+      return send(true);
+    }
+    if (!els.input.value) els.input.value = text;
+    if (att) setAttachment(att);
+    autosize();
+    updateComposer();
+    toast(e.message);
+  }
+  if (state.activeId === c.id) renderMessages({ scroll: 'bottom' });
+  renderList();
+}
+
+async function attachFile(file) {
+  let c = current();
+  if (!c || !file) return;
+  if (file.size > MAX_FILE) return toast('Files are limited to 10 MB.');
+  els.tray.hidden = false;
+  els.tray.replaceChildren(h('span', { class: 'tray-chip busy' }, icon('lock'), `Encrypting ${file.name}…`));
+  try {
+    c = await ensureFreshEpoch(c);
+    const key = epochKey(c, c.current_epoch);
+    const fileId = C.hex(C.random(16));
+    const plain = new Uint8Array(await file.arrayBuffer());
+    const blob = C.encryptFile(plain, key, c.id, c.current_epoch, fileId);
+    await api(`/api/conversations/${c.id}/attachments/${fileId}`, { method: 'POST', raw: blob });
+    const type = IMAGE_TYPES.includes(file.type) ? file.type : 'application/octet-stream';
+    if (IMAGE_TYPES.includes(type)) state.objectUrls.set(fileId, URL.createObjectURL(new Blob([plain], { type })));
+    setAttachment({ id: fileId, name: file.name.slice(0, 120), type, size: file.size, epoch: c.current_epoch });
+  } catch (e) {
+    clearAttachment();
+    toast(e.message);
+  }
+}
+
+function setAttachment(att) {
+  state.attachment = att;
+  els.tray.hidden = false;
+  els.tray.replaceChildren(h('span', { class: 'tray-chip' }, icon('paperclip'), `${att.name} · ${bytes(att.size)} · encrypted`,
+    h('button', { class: 'tray-x', type: 'button', 'aria-label': 'Remove attachment', onclick: clearAttachment }, icon('x'))));
+  updateComposer();
+}
+
+function clearAttachment() {
+  state.attachment = null;
+  els.tray.hidden = true;
+  els.tray.replaceChildren();
+  els.fileInput.value = '';
+  updateComposer();
+}
+
+async function markRead(id) {
+  const c = state.conversations.get(id);
+  const t = thread(id);
+  if (!c || document.hidden || state.activeId !== id || !t.messages.length) return;
+  const lastId = t.messages[t.messages.length - 1].id;
+  if (c.readUpTo >= lastId) return;
+  c.readUpTo = lastId;
+  if (c.unread) { c.unread = 0; renderList(); }
+  try { await api(`/api/conversations/${id}/read`, { method: 'POST', body: { message_id: lastId } }); } catch { /* non-critical */ }
+}
+
+function sendTyping() {
+  const id = state.activeId;
+  if (id === null || !els.input.value.trim()) return;
+  const now = Date.now();
+  if (now - state.lastTypingSent < 2500) return;
+  state.lastTypingSent = now;
+  api(`/api/conversations/${id}/typing`, { method: 'POST', body: {} }).catch(() => {});
+}
+
+/* -------------------------------------------------------------------------- */
+/* Realtime                                                                    */
+/* -------------------------------------------------------------------------- */
+
+function onMessage(env) {
+  const t = thread(env.conversation_id);
+  if (env.sender_id === me.id && t.pending.length) {
+    const msg = decode(env);
+    const i = t.pending.findIndex((p) => p.payload.id === msg.payload?.id);
+    if (i !== -1) { t.pending.splice(i, 1); rendered.add(env.id); }
+  }
+  const msg = addEnvelope(env);
+  if (!msg) return;
+  const c = state.conversations.get(env.conversation_id);
+  if (!c) { loadConversations().catch(() => {}); return; }
+  c.last_message = env;
+
+  if (env.sender_id !== me.id) {
+    clearTyping(env.conversation_id);
+    if (state.activeId === env.conversation_id && !document.hidden) markRead(env.conversation_id);
+    else c.unread = (c.unread || 0) + 1;
+  }
+  if (state.activeId === env.conversation_id) renderMessages();
+  renderList();
+}
+
+function onTyping({ conversation_id: id, user_id: userId }) {
+  if (userId === me.id) return;
+  clearTimeout(state.typing.get(id)?.timer);
+  state.typing.set(id, { userId, timer: setTimeout(() => clearTyping(id), 4000) });
+  renderList();
+  if (state.activeId === id) { updatePeerStatus(); syncTypingRow(); }
+}
+
+function clearTyping(id) {
+  if (!state.typing.has(id)) return;
+  clearTimeout(state.typing.get(id).timer);
+  state.typing.delete(id);
+  renderList();
+  if (state.activeId === id) { updatePeerStatus(); syncTypingRow(); }
+}
+
+function onRead({ conversation_id: id, user_id: userId, message_id: messageId }) {
+  const c = state.conversations.get(id);
+  if (!c) return;
+  if (userId === me.id) {
+    c.unread = 0;
+    c.readUpTo = Math.max(c.readUpTo || 0, messageId);
+    renderList();
+    return;
+  }
+  const member = c.members.find((m) => m.id === userId);
+  if (member) member.last_read = Math.max(member.last_read, messageId);
+  if (state.activeId === id) renderMessages();
+}
+
+function refreshPresenceUI() {
+  for (const el of document.querySelectorAll('.avatar[data-user-id]')) el.classList.toggle('online', state.online.has(Number(el.dataset.userId)));
+  updatePeerStatus();
+}
+
+async function refreshPresence() {
+  try {
+    const { online } = await api('/api/presence');
+    state.online = new Set(online);
+    refreshPresenceUI();
+  } catch { /* ignore */ }
+}
+
+function setConn(status) {
+  els.conn.className = `conn ${status}`;
+  els.conn.title = status === 'live' ? 'Realtime: connected' : 'Realtime: reconnecting…';
+}
+
+function connect() {
+  let downTimer = null;
+  let outage = false;
+  const url = document.querySelector('meta[name="stream-url"]')?.content || '/api/stream';
+  const source = new EventSource(url, { withCredentials: true });
+
+  source.addEventListener('open', () => {
+    clearTimeout(downTimer);
+    setConn('live');
+    if (outage) { outage = false; resync(); }
+  });
+  source.addEventListener('error', () => {
+    clearTimeout(downTimer);
+    downTimer = setTimeout(() => { setConn('down'); outage = true; }, 4000);
+    if (source.readyState === EventSource.CLOSED) {
+      setTimeout(() => api('/api/me').then(connect).catch(() => setTimeout(connect, 5000)), 2000);
+    }
+  });
+
+  const on = (type, fn) => source.addEventListener(type, (e) => {
+    try { fn(JSON.parse(e.data)); } catch (err) { console.error(type, err); }
+  });
+  on('message.created', ({ message }) => onMessage(message));
+  on('conversation.created', ({ conversation_id: id }) => refreshConversation(id));
+  on('conversation.updated', ({ conversation_id: id }) => refreshConversation(id));
+  on('conversation.left', ({ conversation_id: id }) => removeConversation(id));
+  on('typing', onTyping);
+  on('read', onRead);
+  on('presence', ({ user_id: userId, online }) => {
+    if (online) state.online.add(userId); else state.online.delete(userId);
+    refreshPresenceUI();
+  });
+}
+
+async function resync() {
+  await loadConversations().catch(() => {});
+  const id = state.activeId;
+  if (id === null) return;
+  const t = thread(id);
+  const lastId = t.messages.length ? t.messages[t.messages.length - 1].id : 0;
+  try {
+    const data = await api(`/api/conversations/${id}/messages?after=${lastId}&limit=200`);
+    data.messages.forEach(addEnvelope);
+    renderMessages();
+    markRead(id);
+  } catch { /* ignore */ }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Key transparency                                                            */
+/* -------------------------------------------------------------------------- */
+
+async function runAudit() {
+  const ids = new Set([me.id]);
+  for (const c of state.conversations.values()) for (const m of c.members) ids.add(m.id);
+  try {
+    const result = await audit(window.sodium, api, [...ids]);
+    const problems = [...result.problems];
+    for (const [id, list] of result.keys) state.trust.keys.set(id, list);
+
+    const mine = state.trust.keys.get(me.id) ?? [];
+    if (!mine.length) problems.push('Your own keys are missing from the transparency log.');
+    for (const entry of mine) {
+      if (entry.box !== C.b64(state.identity.boxPublic) || entry.sign !== C.b64(state.identity.signPublic)) {
+        problems.push('The log contains keys for your account that you never registered!');
+      }
+    }
+    for (const user of state.users.values()) {
+      if (user.id === me.id) continue;
+      const latest = state.trust.keys.get(user.id)?.at(-1);
+      if (!latest || latest.box !== user.box_public || latest.sign !== user.sign_public) {
+        problems.push(`${user.display_name}'s keys do not match the transparency log.`);
+      }
+    }
+    state.trust = { ok: problems.length === 0, size: result.size, problems, keys: state.trust.keys };
+  } catch (e) {
+    state.trust = { ...state.trust, ok: false, problems: [`Audit failed: ${e.message}`] };
+  }
+  renderTrust();
+}
+
+function renderTrust() {
+  const t = state.trust;
+  els.trustBar.className = `trust-bar ${t.ok === null ? '' : t.ok ? 'ok' : 'bad'}`;
+  els.trustBar.querySelector('.trust-text').textContent = t.ok === null
+    ? 'Checking key transparency…'
+    : t.ok ? `Keys verified · transparency log #${t.size}` : `Transparency warning (${t.problems.length})`;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Search, groups & modals                                                     */
+/* -------------------------------------------------------------------------- */
+
+async function searchUsers(q) {
+  const { users } = await api(`/api/users?q=${encodeURIComponent(q)}`);
+  for (const u of users) if (!state.users.has(u.id)) state.users.set(u.id, u);
+  return users;
+}
+
+const userRow = (u, onclick, extra = null) => h('button', { class: 'row', type: 'button', onclick },
+  avatar(u.username, u.display_name, 'sm', u.id, u.online),
+  h('div', { class: 'row-main' }, h('span', { class: 'row-name' }, u.display_name), h('span', { class: 'row-sub' }, `@${u.username}`)),
+  extra);
+
+async function runSearch() {
+  const q = els.search.value.trim();
+  const seq = ++state.searchSeq;
+  let users;
+  try { users = await searchUsers(q); } catch { return; }
+  if (seq !== state.searchSeq || document.activeElement !== els.search) return;
+  const rows = users.map((u) => userRow(u, () => { hideResults(); els.search.value = ''; startDirect(u).catch((e) => toast(e.message)); }));
+  els.results.replaceChildren(
+    h('div', { class: 'section-label' }, q ? 'People' : 'Everyone on AMS'),
+    ...(rows.length ? rows : [h('div', { class: 'empty-note' }, q ? `No one matches “${q}”.` : 'Nobody else is here yet.')]),
+  );
+  els.results.hidden = false;
+}
+
+function hideResults() {
+  els.results.hidden = true;
+  state.searchSeq++;
+}
+
+function openModal(title, body) {
+  els.modalTitle.textContent = title;
+  els.modalBody.replaceChildren(...body);
+  els.modal.hidden = false;
+  els.modalBody.querySelector('input')?.focus();
+}
+
+const closeModal = () => { els.modal.hidden = true; };
+
+/** A people picker with chips; resolves the chosen users via onDone. */
+function peoplePicker({ exclude = [], cta, onDone, withTitle = false }) {
+  const chosen = new Map();
+  const title = withTitle ? h('input', { class: 'input', placeholder: 'Group name, e.g. Storm Chasers ⛈️', maxlength: '64' }) : null;
+  const chips = h('div', { class: 'chips' });
+  const query = h('input', { class: 'input', placeholder: 'Search people…', autocomplete: 'off' });
+  const results = h('div', { class: 'picker-results' });
+  const go = h('button', { class: 'btn btn-primary btn-block', type: 'button', disabled: true }, cta);
+
+  const refresh = () => {
+    chips.replaceChildren(...[...chosen.values()].map((u) => h('span', { class: 'chip' }, u.display_name,
+      h('button', { type: 'button', 'aria-label': `Remove ${u.display_name}`, onclick: () => { chosen.delete(u.id); refresh(); } }, icon('x')))));
+    go.disabled = chosen.size === 0 || (withTitle && !title.value.trim());
+  };
+  const search = debounce(async () => {
+    const users = (await searchUsers(query.value.trim())).filter((u) => !exclude.includes(u.id));
+    results.replaceChildren(...users.map((u) => userRow(u, () => { chosen.set(u.id, u); refresh(); query.value = ''; query.focus(); },
+      chosen.has(u.id) ? icon('check') : null)));
+  }, 150);
+  query.addEventListener('input', search);
+  title?.addEventListener('input', refresh);
+  go.addEventListener('click', async () => {
+    go.disabled = true;
+    go.textContent = 'Drawing noise & sealing keys…';
+    try { await onDone([...chosen.values()], title?.value.trim()); closeModal(); } catch (e) { toast(e.message); go.textContent = cta; refresh(); }
+  });
+  search();
+  return [title, chips, query, results, go].filter(Boolean);
+}
+
+function openNewGroup() {
+  openModal('New group', [
+    h('p', { class: 'muted' }, 'One key is drawn from signed atmospheric noise, mixed in your browser and sealed separately to each member.'),
+    ...peoplePicker({ cta: 'Create encrypted group', withTitle: true, onDone: (users, title) => createGroup(title, users) }),
+  ]);
+}
+
+function openAddPeople(c) {
+  openModal(`Add people to ${c.title}`, [
+    h('p', { class: 'muted' }, 'Adding people starts a new key epoch: newcomers cannot read anything sent before they joined.'),
+    ...peoplePicker({
+      exclude: c.members.map((m) => m.id),
+      cta: 'Add & rotate key',
+      onDone: async (users) => { await rotate(c, users); toast(`Added ${users.length} ${users.length === 1 ? 'person' : 'people'} with a fresh key`, 'ok'); },
+    }),
+  ]);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Drawers: key details, settings, entropy                                     */
+/* -------------------------------------------------------------------------- */
+
+function openDrawer(title, children) {
+  els.drawerTitle.textContent = title;
+  els.drawerBody.replaceChildren(...children);
+  els.drawer.classList.add('open');
+  els.drawer.setAttribute('aria-hidden', 'false');
+  els.scrim.hidden = false;
+  els.drawerClose.focus();
+}
+
+function closeDrawer() {
+  els.drawer.classList.remove('open');
+  els.drawer.setAttribute('aria-hidden', 'true');
+  els.scrim.hidden = true;
+}
+
+const step = (n, title, text) => h('div', { class: 'flow-step' }, h('span', { class: 'flow-num' }, String(n)), h('div', {}, h('strong', {}, title), h('span', {}, text)));
+const kv = (pairs) => h('dl', { class: 'kv' }, ...pairs.flatMap(([k, v]) => [h('dt', {}, k), h('dd', {}, v)]));
+
+async function receiptFor(serial) {
+  if (!state.receipts.has(serial)) {
+    state.receipts.set(serial, (async () => {
+      const { batch } = await api(`/api/ledger/${serial}`);
+      return { batch, valid: await C.verifyRandomOrg(batch.random, batch.signature) };
+    })());
+  }
+  return state.receipts.get(serial);
+}
+
+function memberRow(m) {
+  const logged = state.trust.keys.get(m.id)?.at(-1);
+  const inLog = logged && logged.box === m.box_public && logged.sign === m.sign_public;
+  return h('div', { class: 'member' },
+    avatar(m.username, m.display_name, 'sm', m.id, state.online.has(m.id)),
+    h('div', { class: 'member-main' },
+      h('strong', {}, m.id === me.id ? `${m.display_name} (you)` : m.display_name),
+      h('span', { class: 'safety' }, C.safetyNumber(C.unb64(m.sign_public), C.unb64(m.box_public)))),
+    h('span', { class: `log-badge ${inLog ? 'ok' : 'bad'}`, title: inLog ? `Keys are in the transparency log (entry #${logged.index})` : 'Keys not verified against the log' },
+      icon(inLog ? 'tree' : 'alert'), inLog ? `#${logged.index}` : '!'));
+}
+
+function openKeyDrawer() {
+  const c = current();
+  if (!c) return;
+  const info = epochInfo(c);
+  const key = epochKey(c, c.current_epoch);
+  const noise = info?.source === NOISE;
+
+  const receipt = h('div', { class: `source-card${noise ? '' : ' local'}` },
+    h('span', { class: 'pillar-icon' }, icon(noise ? 'cloud' : 'cpu')),
+    h('div', {},
+      h('strong', {}, noise ? `Seeded by random.org batch #${info.entropy_serial}, chunk ${info.entropy_index}` : 'Seeded by local randomness'),
+      h('span', { class: 'receipt-status' }, noise ? 'Checking random.org\'s signature in your browser…' : 'random.org was unavailable when this key was made, so your browser\'s CSPRNG supplied all 256 bits.')));
+
+  if (noise) {
+    receiptFor(info.entropy_serial).then(({ batch, valid }) => {
+      receipt.querySelector('.receipt-status').replaceChildren(
+        h('span', { class: valid ? 'ok-text' : 'bad-text' }, icon(valid ? 'shield' : 'alert'), valid ? ' random.org RSA-4096 signature verified in your browser' : ' Signature INVALID'),
+        h('br'), `Generated ${batch.completion_time} · `, h('a', { href: `/ledger#batch-${batch.serial}`, target: '_blank' }, 'view in the public ledger'));
+    }).catch(() => { receipt.querySelector('.receipt-status').textContent = 'Could not fetch the receipt.'; });
+  }
+
+  const actions = h('div', { class: 'actions' },
+    h('button', {
+      class: 'btn btn-ghost', type: 'button',
+      onclick: async (e) => {
+        e.currentTarget.disabled = true;
+        try { const { verified } = await rotate(c); toast(`Rotated to epoch ${current().current_epoch}${verified ? ' · noise verified' : ''}`, 'ok'); openKeyDrawer(); } catch (err) { toast(err.message); }
+      },
+    }, icon('rotate'), 'Rotate key now'),
+    c.kind === 'group' ? h('button', { class: 'btn btn-ghost', type: 'button', onclick: () => { closeDrawer(); openAddPeople(c); } }, icon('plus'), 'Add people') : null,
+    c.kind === 'group' ? h('button', {
+      class: 'btn btn-danger', type: 'button',
+      onclick: async () => {
+        if (!confirm(`Leave ${c.title}? The others will rotate to a key you never had.`)) return;
+        try { await api(`/api/conversations/${c.id}/leave`, { method: 'POST', body: {} }); closeDrawer(); removeConversation(c.id); } catch (err) { toast(err.message); }
+      },
+    }, icon('door'), 'Leave group') : null);
+
+  openDrawer(c.kind === 'group' ? c.title : 'Conversation key', [
+    h('div', { class: 'fp' },
+      h('div', { class: 'fp-label' }, `Key fingerprint · epoch ${c.current_epoch}`),
+      h('div', { class: 'fp-value' }, key ? fpFormat(C.fingerprint(key)) : 'locked'),
+      h('div', { class: 'fp-hint' }, 'Computed in your browser. Every member sees the same value; the server cannot, because it never has the key.')),
+    receipt,
+    h('div', { class: 'section-title' }, `Members · ${c.members.length}`),
+    h('div', { class: 'members' }, ...c.members.map(memberRow)),
+    h('p', { class: 'fine' }, 'Compare safety numbers in person or over a call to rule out a key swap. The badge shows each key\'s entry in the transparency log.'),
+    actions,
+    h('div', { class: 'section-title' }, 'How this conversation is protected'),
+    h('div', { class: 'flow' },
+      step(1, 'Draw signed noise', 'Your browser verified random.org\'s RSA signature on 32 bytes of atmospheric noise before using them.'),
+      step(2, 'Mix with local randomness', 'BLAKE2b(noise ‖ 32 bytes from your CSPRNG). Even someone who knows the noise cannot know the key.'),
+      step(3, 'Seal to each member', 'crypto_box_seal to every member\'s X25519 key, after checking it against the transparency log.'),
+      step(4, 'Encrypt, pad & sign', 'XChaCha20-Poly1305 over a padded payload, signed with Ed25519. The server verifies the signature and stores ciphertext.'),
+      step(5, 'Rotate', 'New epochs on schedule and whenever membership changes, so leavers and newcomers only see their own window.')),
+    h('div', { class: 'section-title' }, 'Epochs you hold'),
+    kv(c.keys.map((k) => [`Epoch ${k.epoch}`, `${k.source === NOISE ? `random.org #${k.entropy_serial}/${k.entropy_index}` : 'local'} · ${dateTimeFmt.format(new Date(`${k.created_at}Z`.replace(' ', 'T')))}`])),
+  ]);
+}
+
+async function openSettings() {
+  const safety = C.safetyNumber(state.identity.signPublic, state.identity.boxPublic);
+  const passkeyList = h('div', { class: 'members' }, h('span', { class: 'fine' }, 'Loading…'));
+  const addPasskey = h('button', { class: 'btn btn-ghost btn-block', type: 'button', onclick: registerPasskey }, icon('passkey'), 'Add a passkey');
+  if (!Passkeys.supported()) { addPasskey.disabled = true; addPasskey.lastChild.textContent = 'Passkeys are not supported in this browser'; }
+
+  openDrawer('Settings', [
+    h('div', { class: 'fp' },
+      h('div', { class: 'fp-label' }, 'Your safety number'),
+      h('div', { class: 'fp-value safety-big' }, safety),
+      h('div', { class: 'fp-hint' }, 'Derived from your public keys. Friends can compare it with what they see for you.')),
+    h('div', { class: 'section-title' }, 'Passkeys'),
+    passkeyList,
+    addPasskey,
+    h('p', { class: 'fine' }, 'With the WebAuthn PRF extension, a passkey both signs you in and unlocks your end-to-end keys - no password needed.'),
+    h('div', { class: 'section-title' }, 'Key transparency'),
+    h('div', { class: `source-card${state.trust.ok ? '' : ' local'}` },
+      h('span', { class: 'pillar-icon' }, icon(state.trust.ok ? 'tree' : 'alert')),
+      h('div', {},
+        h('strong', {}, state.trust.ok ? `All keys verified · log size ${state.trust.size}` : 'Problems found'),
+        h('span', {}, state.trust.ok
+          ? 'The signed tree head is consistent with what this browser saw before, and every key you encrypt to is in the log.'
+          : state.trust.problems.join(' ')))),
+    h('div', { class: 'actions' },
+      h('a', { class: 'btn btn-ghost', href: '/transparency', target: '_blank' }, icon('tree'), 'Transparency log'),
+      h('a', { class: 'btn btn-ghost', href: '/ledger', target: '_blank' }, icon('ledger'), 'Entropy ledger')),
+    h('div', { class: 'section-title' }, 'Your public keys'),
+    kv([['X25519', C.b64(state.identity.boxPublic)], ['Ed25519', C.b64(state.identity.signPublic)]]),
+  ]);
+
+  try {
+    const { passkeys } = await api('/api/passkeys');
+    renderPasskeys(passkeyList, passkeys);
+  } catch (e) { passkeyList.replaceChildren(h('span', { class: 'fine' }, e.message)); }
+}
+
+function renderPasskeys(container, passkeys) {
+  container.replaceChildren(...(passkeys.length ? passkeys.map((p) => h('div', { class: 'member' },
+    h('span', { class: 'pillar-icon small' }, icon('passkey')),
+    h('div', { class: 'member-main' }, h('strong', {}, p.label), h('span', {}, p.unlocks ? 'Signs in & unlocks keys (PRF)' : 'Sign-in only · password unlocks keys')),
+    h('button', {
+      class: 'icon-btn', type: 'button', title: 'Remove passkey',
+      onclick: async () => { const r = await api(`/api/passkeys/${p.id}/delete`, { method: 'POST', body: {} }); renderPasskeys(container, r.passkeys); },
+    }, icon('trash')))) : [h('span', { class: 'fine' }, 'No passkeys yet.')]));
+}
+
+async function registerPasskey() {
+  try {
+    const { options } = await api('/api/passkeys/options', { method: 'POST', body: {} });
+    const { payload, prf } = await Passkeys.create(options);
+    const wrapped = prf ? C.b64(C.sealIdentity(state.identity.boxSecret, state.identity.signSecret, C.prfWrapKey(prf), C.passkeyContext(me.username))) : null;
+    const label = `${navigator.platform || 'Device'} · ${new Date().toLocaleDateString()}`;
+    await api('/api/passkeys', { method: 'POST', body: { ...payload, label, wrapped_identity: wrapped } });
+    toast(prf ? 'Passkey added: it can sign you in and unlock your keys' : 'Passkey added (sign-in only on this device)', 'ok');
+    openSettings();
+  } catch (e) {
+    if (e.name !== 'NotAllowedError') toast(e.message);
+  }
+}
+
+function openEntropyDrawer() {
+  const s = state.entropy;
+  const l = state.ledger;
+  if (!s) return;
+  const live = s.configured && !s.cooling_down && !s.last_error;
+  openDrawer('Entropy source', [
+    h('div', { class: `source-card${live ? '' : ' local'}` },
+      h('span', { class: 'pillar-icon' }, icon(live ? 'cloud' : 'cpu')),
+      h('div', {},
+        h('strong', {}, live ? 'Signed atmospheric noise is flowing' : s.configured ? 'random.org is unavailable' : 'Local randomness only'),
+        h('span', {}, live
+          ? 'Each batch arrives signed by random.org. Your browser verifies the signature before mixing a chunk into a key.'
+          : s.configured ? 'New keys use your browser\'s CSPRNG until random.org recovers.' : 'Set RANDOMORG_API_KEY to seed keys with signed atmospheric noise.'))),
+    h('div', { class: 'section-title' }, 'Public ledger'),
+    kv([
+      ['Signed batches', number(l?.batches)],
+      ['Keys seeded by noise', number(l?.keys_seeded)],
+      ['Serial range', l?.first_serial == null ? '—' : `#${l.first_serial} – #${l.last_serial}`],
+      ['Gaps in serials', number(l?.missing_serials)],
+    ]),
+    h('a', { class: 'btn btn-ghost btn-block', href: '/ledger', target: '_blank' }, icon('ledger'), 'Open the entropy ledger'),
+    h('div', { class: 'section-title' }, 'Pool'),
+    kv([
+      ['Key seeds ready', number(s.pool_keys)],
+      ['random.org bits left today', number(s.bits_left)],
+      ['random.org requests left', number(s.requests_left)],
+      ['Last batch', s.last_serial ? `#${s.last_serial}` : '—'],
+      ...(s.last_error ? [['Last error', s.last_error]] : []),
+    ]),
+  ]);
+}
+
+async function refreshEntropy() {
+  try {
+    const { entropy, ledger } = await api('/api/entropy');
+    state.entropy = entropy;
+    state.ledger = ledger;
+  } catch { return; }
+  const s = state.entropy;
+  const live = s.configured && !s.cooling_down && !s.last_error;
+  els.pill.className = `entropy-pill ${live ? 'is-noise' : 'is-local'}`;
+  els.pill.querySelector('.label').textContent = live ? `Noise · ${s.pool_keys}` : 'Local';
+  const stat = (cls, value, label) => h('div', { class: `stat ${cls}` }, h('b', {}, value), h('span', {}, label));
+  els.stats.replaceChildren(
+    stat('teal', number(state.ledger.keys_seeded), 'keys born from signed noise'),
+    stat('indigo', number(state.ledger.batches), 'random.org batches in the ledger'),
+    stat('pink', state.trust.size ? `#${state.trust.size}` : '—', 'transparency log size'),
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* Unlock & boot                                                               */
+/* -------------------------------------------------------------------------- */
+
+async function unlockFlow() {
+  els.unlock.hidden = false;
+  mountAllNoise(els.unlock);
+  els.unlockPasskey.hidden = !Passkeys.supported();
+  const fail = (msg) => { els.unlockError.querySelector('span').textContent = msg; els.unlockError.hidden = false; };
+
+  return new Promise((resolve) => {
+    els.unlockForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      els.unlockError.hidden = true;
+      const button = els.unlockForm.querySelector('button[type="submit"]');
+      button.disabled = true;
+      button.textContent = 'Deriving keys…';
+      await new Promise((r) => setTimeout(r, 30));
+      try {
+        const { vault } = await api('/api/me');
+        resolve(Vault.unlockWithPassword(me, vault, els.unlockForm.elements.password.value));
+      } catch {
+        fail('That password does not unlock your keys.');
+      }
+      button.disabled = false;
+      button.textContent = 'Unlock';
+    });
+    els.unlockPasskey.addEventListener('click', async () => {
+      try {
+        const { options } = await api('/passkeys/login/options', { method: 'POST', body: {} });
+        const { payload, prf } = await Passkeys.get(options);
+        const result = await api('/passkeys/login', { method: 'POST', body: payload });
+        setCsrf(result.csrf);
+        if (result.user.id !== me.id) return fail('That passkey belongs to another account.');
+        if (!prf || !result.wrapped_identity) return fail('This passkey can sign in but not unlock keys. Use your password.');
+        const identity = C.openIdentity(C.unb64(result.wrapped_identity), C.prfWrapKey(prf), C.passkeyContext(me.username));
+        Vault.save(me, identity);
+        resolve(Vault.load(me.id));
+      } catch (err) {
+        if (err.name !== 'NotAllowedError') fail(err.message);
+      }
+    });
+  });
+}
+
+function wire() {
+  els.meAvatar.replaceChildren(avatar(me.username, me.display_name, 'sm'));
+  els.composer.addEventListener('submit', (e) => { e.preventDefault(); send(); });
+  els.input.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); }
+  });
+  els.input.addEventListener('input', () => { autosize(); updateComposer(); sendTyping(); });
+  els.attachBtn.addEventListener('click', () => els.fileInput.click());
+  els.fileInput.addEventListener('change', () => attachFile(els.fileInput.files[0]));
+  els.thread.addEventListener('dragover', (e) => { e.preventDefault(); els.thread.classList.add('dropping'); });
+  els.thread.addEventListener('dragleave', () => els.thread.classList.remove('dropping'));
+  els.thread.addEventListener('drop', (e) => { e.preventDefault(); els.thread.classList.remove('dropping'); attachFile(e.dataTransfer.files[0]); });
+  els.input.addEventListener('paste', (e) => {
+    const file = [...(e.clipboardData?.files ?? [])][0];
+    if (file) { e.preventDefault(); attachFile(file); }
+  });
+
+  els.messages.addEventListener('scroll', async () => {
+    const id = state.activeId;
+    if (id === null) return;
+    const t = thread(id);
+    if (els.messages.scrollTop < 80 && t.hasMore && !t.loading && t.messages.length) {
+      await loadHistory(id, t.messages[0].id);
+      if (state.activeId === id) renderMessages({ scroll: 'preserve' });
+    }
+  });
+
+  els.search.addEventListener('input', debounce(runSearch, 150));
+  els.search.addEventListener('focus', runSearch);
+  els.search.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); els.results.querySelector('.row')?.click(); }
+    else if (e.key === 'Escape') { els.search.value = ''; hideResults(); els.search.blur(); }
+    else if (e.key === 'ArrowDown') { e.preventDefault(); els.results.querySelector('.row')?.focus(); }
+  });
+  els.results.addEventListener('keydown', (e) => {
+    const rows = [...els.results.querySelectorAll('.row')];
+    const i = rows.indexOf(document.activeElement);
+    if (e.key === 'ArrowDown' && i < rows.length - 1) { e.preventDefault(); rows[i + 1].focus(); }
+    if (e.key === 'ArrowUp') { e.preventDefault(); (i > 0 ? rows[i - 1] : els.search).focus(); }
+    if (e.key === 'Escape') hideResults();
+  });
+  document.addEventListener('pointerdown', (e) => { if (!e.target.closest('.search, .search-results')) hideResults(); });
+
+  els.cipherToggle.addEventListener('click', () => setCipher(!state.cipher));
+  els.keyChip.addEventListener('click', openKeyDrawer);
+  els.pill.addEventListener('click', openEntropyDrawer);
+  els.meButton.addEventListener('click', openSettings);
+  els.trustBar.addEventListener('click', openSettings);
+  els.newGroup.addEventListener('click', openNewGroup);
+  els.drawerClose.addEventListener('click', closeDrawer);
+  els.scrim.addEventListener('click', closeDrawer);
+  els.modalClose.addEventListener('click', closeModal);
+  els.modal.addEventListener('click', (e) => { if (e.target === els.modal) closeModal(); });
+  els.back.addEventListener('click', closeThread);
+  els.logout.addEventListener('submit', () => Vault.clear());
+
+  document.addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); els.search.focus(); }
+    else if (e.altKey && e.key.toLowerCase() === 'c' && state.activeId !== null) { e.preventDefault(); setCipher(!state.cipher); }
+    else if (e.key === 'Escape') { if (!els.modal.hidden) closeModal(); else if (els.drawer.classList.contains('open')) closeDrawer(); }
+  });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && state.activeId !== null) markRead(state.activeId); });
+}
+
+(async () => {
+  await C.ready();
+  mountAllNoise(els.empty);
+  state.identity = Vault.load(me.id) ?? await unlockFlow();
+  els.unlock.hidden = true;
+
+  if (C.b64(state.identity.boxPublic) !== me.box_public || C.b64(state.identity.signPublic) !== me.sign_public) {
+    toast('Warning: the server reports different public keys than the ones you unlocked.');
+  }
+
+  wire();
+  try { if (localStorage.getItem('ams.cipher') === '1') setCipher(true, false); } catch { /* ignore */ }
+  await Promise.all([loadConversations().catch((e) => toast(e.message)), refreshEntropy(), refreshPresence()]);
+  connect();
+  runAudit().then(refreshEntropy);
+  const match = location.hash.match(/^#c(\d+)$/);
+  if (match && state.conversations.has(Number(match[1]))) openConversation(Number(match[1]));
+
+  setInterval(refreshPresence, 20000);
+  setInterval(refreshEntropy, 30000);
+  setInterval(() => { if (state.activeId === null) renderList(); }, 60000);
+})();
