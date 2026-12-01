@@ -1,0 +1,255 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Deost\Ams\Repository;
+
+use PDO;
+use PDOException;
+
+final class ConversationRepository
+{
+    public function __construct(private readonly PDO $pdo)
+    {
+    }
+
+    public static function directKey(int $a, int $b): string
+    {
+        return min($a, $b) . ':' . max($a, $b);
+    }
+
+    public function findDirectId(int $a, int $b): ?int
+    {
+        $stmt = $this->pdo->prepare('SELECT id FROM conversations WHERE direct_key = ?');
+        $stmt->execute([self::directKey($a, $b)]);
+        $id = $stmt->fetchColumn();
+
+        return $id === false ? null : (int) $id;
+    }
+
+    /**
+     * Create a conversation with its first key epoch, atomically.
+     *
+     * @param list<int>          $memberIds  including the creator
+     * @param array<int, string> $sealedKeys user id => sealed epoch-1 key
+     * @param array{source: string, serial: int|null, index: int|null} $entropy
+     */
+    public function create(string $kind, ?string $title, int $creatorId, array $memberIds, array $sealedKeys, array $entropy): int
+    {
+        $directKey = $kind === 'direct' ? self::directKey($memberIds[0], $memberIds[1]) : null;
+
+        $this->pdo->beginTransaction();
+        try {
+            $this->pdo->prepare('INSERT INTO conversations (kind, title, direct_key, created_by) VALUES (?, ?, ?, ?)')
+                ->execute([$kind, $title, $directKey, $creatorId]);
+            $id = (int) $this->pdo->lastInsertId();
+
+            $this->insertEpoch($id, 1, $creatorId, $entropy, $sealedKeys);
+            $member = $this->pdo->prepare('INSERT INTO conversation_members (conversation_id, user_id, role, joined_epoch) VALUES (?, ?, ?, 1)');
+            foreach ($memberIds as $userId) {
+                $member->execute([$id, $userId, $userId === $creatorId ? 'owner' : 'member']);
+            }
+
+            $this->pdo->commit();
+
+            return $id;
+        } catch (PDOException $e) {
+            $this->pdo->rollBack();
+            if ($directKey !== null && (int) ($e->errorInfo[1] ?? 0) === 1062 && ($existing = $this->findDirectId($memberIds[0], $memberIds[1])) !== null) {
+                return $existing;
+            }
+            throw $e;
+        }
+    }
+
+    /**
+     * Start a new key epoch, optionally adding members, atomically.
+     *
+     * @param array<int, string> $sealedKeys user id => sealed key, for every member of the new epoch
+     * @param list<int>          $newMemberIds
+     * @param array{source: string, serial: int|null, index: int|null} $entropy
+     */
+    public function rotate(int $conversationId, int $expectedEpoch, int $actorId, array $sealedKeys, array $newMemberIds, array $entropy): int
+    {
+        $this->pdo->beginTransaction();
+        try {
+            $stmt = $this->pdo->prepare('SELECT current_epoch FROM conversations WHERE id = ? FOR UPDATE');
+            $stmt->execute([$conversationId]);
+            if ((int) $stmt->fetchColumn() !== $expectedEpoch) {
+                $this->pdo->rollBack();
+                throw new \DomainException('The conversation key changed meanwhile. Reload and try again.');
+            }
+
+            $epoch = $expectedEpoch + 1;
+            $this->insertEpoch($conversationId, $epoch, $actorId, $entropy, $sealedKeys);
+
+            $member = $this->pdo->prepare('INSERT INTO conversation_members (conversation_id, user_id, role, joined_epoch) VALUES (?, ?, \'member\', ?)');
+            foreach ($newMemberIds as $userId) {
+                $member->execute([$conversationId, $userId, $epoch]);
+            }
+
+            $this->pdo->prepare('UPDATE conversations SET current_epoch = ?, rotation_required = 0 WHERE id = ?')->execute([$epoch, $conversationId]);
+            $this->pdo->commit();
+
+            return $epoch;
+        } catch (\Throwable $e) {
+            if ($this->pdo->inTransaction()) {
+                $this->pdo->rollBack();
+            }
+            throw $e;
+        }
+    }
+
+    public function removeMember(int $conversationId, int $userId): void
+    {
+        $this->pdo->beginTransaction();
+        $this->pdo->prepare('DELETE FROM conversation_members WHERE conversation_id = ? AND user_id = ?')->execute([$conversationId, $userId]);
+        // Whoever speaks next must first rotate to a key the departed member never had.
+        $this->pdo->prepare('UPDATE conversations SET rotation_required = 1 WHERE id = ?')->execute([$conversationId]);
+        $this->pdo->commit();
+    }
+
+    /** @return array<string, mixed>|null */
+    public function find(int $id): ?array
+    {
+        $stmt = $this->pdo->prepare('SELECT * FROM conversations WHERE id = ?');
+        $stmt->execute([$id]);
+        $row = $stmt->fetch();
+
+        return $row === false ? null : $row;
+    }
+
+    public function isMember(int $conversationId, int $userId): bool
+    {
+        $stmt = $this->pdo->prepare('SELECT 1 FROM conversation_members WHERE conversation_id = ? AND user_id = ?');
+        $stmt->execute([$conversationId, $userId]);
+
+        return $stmt->fetchColumn() !== false;
+    }
+
+    /** @return list<int> */
+    public function memberIds(int $conversationId): array
+    {
+        $stmt = $this->pdo->prepare('SELECT user_id FROM conversation_members WHERE conversation_id = ?');
+        $stmt->execute([$conversationId]);
+
+        return array_values(array_map('intval', $stmt->fetchAll(PDO::FETCH_COLUMN)));
+    }
+
+    /**
+     * Members with their public keys and read markers.
+     *
+     * @return list<array<string, mixed>>
+     */
+    public function members(int $conversationId): array
+    {
+        $stmt = $this->pdo->prepare(
+            'SELECT u.id, u.username, u.display_name, u.box_public, u.sign_public, m.role, m.joined_epoch, m.last_read_message_id
+             FROM conversation_members m JOIN users u ON u.id = m.user_id
+             WHERE m.conversation_id = ? ORDER BY m.joined_at, u.id'
+        );
+        $stmt->execute([$conversationId]);
+
+        return array_values(array_map(static fn (array $r) => [
+            'id' => (int) $r['id'],
+            'username' => $r['username'],
+            'display_name' => $r['display_name'],
+            'box_public' => base64_encode($r['box_public']),
+            'sign_public' => base64_encode($r['sign_public']),
+            'role' => $r['role'],
+            'joined_epoch' => (int) $r['joined_epoch'],
+            'last_read' => (int) $r['last_read_message_id'],
+        ], $stmt->fetchAll()));
+    }
+
+    /** @return list<int> everyone the user shares a conversation with */
+    public function peerIds(int $userId): array
+    {
+        $stmt = $this->pdo->prepare(
+            'SELECT DISTINCT other.user_id FROM conversation_members me
+             JOIN conversation_members other ON other.conversation_id = me.conversation_id AND other.user_id <> me.user_id
+             WHERE me.user_id = ?'
+        );
+        $stmt->execute([$userId]);
+
+        return array_values(array_map('intval', $stmt->fetchAll(PDO::FETCH_COLUMN)));
+    }
+
+    /**
+     * The epoch keys sealed to this user, with each epoch's entropy provenance.
+     *
+     * @return list<array<string, mixed>>
+     */
+    public function keysFor(int $conversationId, int $userId): array
+    {
+        $stmt = $this->pdo->prepare(
+            'SELECT k.epoch, k.sealed_key, e.key_source, e.entropy_serial, e.entropy_index, e.created_by, e.created_at
+             FROM conversation_keys k JOIN conversation_epochs e ON e.conversation_id = k.conversation_id AND e.epoch = k.epoch
+             WHERE k.conversation_id = ? AND k.user_id = ? ORDER BY k.epoch'
+        );
+        $stmt->execute([$conversationId, $userId]);
+
+        return array_values(array_map(static fn (array $r) => [
+            'epoch' => (int) $r['epoch'],
+            'sealed_key' => base64_encode($r['sealed_key']),
+            'source' => $r['key_source'],
+            'entropy_serial' => $r['entropy_serial'] === null ? null : (int) $r['entropy_serial'],
+            'entropy_index' => $r['entropy_index'] === null ? null : (int) $r['entropy_index'],
+            'created_by' => (int) $r['created_by'],
+            'created_at' => $r['created_at'],
+        ], $stmt->fetchAll()));
+    }
+
+    /**
+     * Inbox: conversations with the latest (still encrypted) message and unread counts.
+     *
+     * @return list<array<string, mixed>>
+     */
+    public function inbox(int $userId, ?int $onlyConversationId = null): array
+    {
+        $sql = 'SELECT c.id, c.kind, c.title, c.created_by, c.current_epoch, c.rotation_required, c.created_at,
+                       me.last_read_message_id AS my_last_read, me.joined_epoch AS my_joined_epoch,
+                       m.id AS last_id, m.epoch AS last_epoch, m.sender_id AS last_sender_id, m.nonce AS last_nonce,
+                       m.ciphertext AS last_ciphertext, m.signature AS last_signature, m.created_at AS last_created_at,
+                       (SELECT COUNT(*) FROM messages mx
+                         WHERE mx.conversation_id = c.id AND mx.id > me.last_read_message_id AND mx.sender_id <> me.user_id) AS unread
+                FROM conversation_members me
+                JOIN conversations c ON c.id = me.conversation_id
+                LEFT JOIN messages m ON m.id = (SELECT MAX(id) FROM messages WHERE conversation_id = c.id)
+                WHERE me.user_id = ?' . ($onlyConversationId !== null ? ' AND c.id = ?' : '') . '
+                ORDER BY COALESCE(m.created_at, c.created_at) DESC';
+
+        $stmt = $this->pdo->prepare($sql);
+        $stmt->execute($onlyConversationId !== null ? [$userId, $onlyConversationId] : [$userId]);
+
+        return array_values($stmt->fetchAll());
+    }
+
+    /** Advance a member's read marker (never moves backwards). */
+    public function markRead(int $conversationId, int $userId, int $messageId): bool
+    {
+        $stmt = $this->pdo->prepare(
+            'UPDATE conversation_members SET last_read_message_id = ?
+             WHERE conversation_id = ? AND user_id = ? AND last_read_message_id < ?'
+        );
+        $stmt->execute([$messageId, $conversationId, $userId, $messageId]);
+
+        return $stmt->rowCount() > 0;
+    }
+
+    /**
+     * @param array{source: string, serial: int|null, index: int|null} $entropy
+     * @param array<int, string> $sealedKeys
+     */
+    private function insertEpoch(int $conversationId, int $epoch, int $creatorId, array $entropy, array $sealedKeys): void
+    {
+        $this->pdo->prepare(
+            'INSERT INTO conversation_epochs (conversation_id, epoch, key_source, entropy_serial, entropy_index, created_by) VALUES (?, ?, ?, ?, ?, ?)'
+        )->execute([$conversationId, $epoch, $entropy['source'], $entropy['serial'], $entropy['index'], $creatorId]);
+
+        $key = $this->pdo->prepare('INSERT INTO conversation_keys (conversation_id, epoch, user_id, sealed_key) VALUES (?, ?, ?, ?)');
+        foreach ($sealedKeys as $userId => $sealed) {
+            $key->execute([$conversationId, $epoch, $userId, $sealed]);
+        }
+    }
+}
