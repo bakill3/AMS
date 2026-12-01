@@ -1,0 +1,376 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Deost\Ams\Chat;
+
+use Deost\Ams\Crypto\Protocol;
+use Deost\Ams\Entropy\EntropyPool;
+use Deost\Ams\Http\HttpError;
+use Deost\Ams\Realtime\EventBus;
+use Deost\Ams\Repository\AttachmentRepository;
+use Deost\Ams\Repository\ConversationRepository;
+use Deost\Ams\Repository\MessageRepository;
+use Deost\Ams\Repository\UserRepository;
+
+/**
+ * The application core. With end-to-end encryption it is a careful *relay*: it checks
+ * who may do what, validates envelope shapes, verifies Ed25519 signatures, and stores
+ * and fans out ciphertext. It never sees a plaintext or a conversation key.
+ */
+final class ChatService
+{
+    public const MAX_GROUP_MEMBERS = 50;
+    public const MAX_CIPHERTEXT = 65536 + 16;
+    public const MAX_ATTACHMENT = 10 * 1024 * 1024;
+
+    public function __construct(
+        private readonly UserRepository $users,
+        private readonly ConversationRepository $conversations,
+        private readonly MessageRepository $messages,
+        private readonly AttachmentRepository $attachments,
+        private readonly EntropyPool $entropy,
+        private readonly EventBus $events,
+        private readonly int $rotateEveryMessages = 500,
+        private readonly int $rotateEverySeconds = 7 * 86400,
+    ) {
+    }
+
+    /** @return list<array<string, mixed>> */
+    public function inbox(int $userId): array
+    {
+        return array_map(fn (array $row) => $this->present($row, $userId), $this->conversations->inbox($userId));
+    }
+
+    /** @return array<string, mixed> */
+    public function conversation(int $userId, int $conversationId): array
+    {
+        $rows = $this->conversations->inbox($userId, $conversationId);
+        if ($rows === []) {
+            throw new HttpError(404, 'Conversation not found.');
+        }
+
+        return $this->present($rows[0], $userId);
+    }
+
+    /**
+     * Create a direct or group conversation. The browser has already generated the
+     * key (mixing the drawn noise with its own randomness) and sealed it to everyone.
+     *
+     * @param list<string>          $usernames  the other members
+     * @param array<string, string> $sealedKeys user id => base64 sealed key (including the creator)
+     * @return array{conversation: array<string, mixed>, created: bool}
+     */
+    public function create(int $userId, string $kind, array $usernames, ?string $title, string $drawId, array $sealedKeys): array
+    {
+        if (!in_array($kind, ['direct', 'group'], true)) {
+            throw new HttpError(422, 'Unknown conversation kind.');
+        }
+
+        $usernames = array_values(array_unique(array_map(static fn ($u) => strtolower(trim((string) $u)), $usernames)));
+        $others = $this->users->findManyByUsername($usernames);
+        if (count($others) !== count($usernames) || $usernames === []) {
+            throw new HttpError(404, 'Some of those people do not exist.');
+        }
+        $otherIds = array_column($others, 'id');
+        if (in_array($userId, $otherIds, true)) {
+            throw new HttpError(422, "You don't need to add yourself.");
+        }
+
+        if ($kind === 'direct') {
+            if (count($otherIds) !== 1) {
+                throw new HttpError(422, 'A direct conversation has exactly two people.');
+            }
+            $title = null;
+            if (($existing = $this->conversations->findDirectId($userId, $otherIds[0])) !== null) {
+                return ['conversation' => $this->conversation($userId, $existing), 'created' => false];
+            }
+        } else {
+            $title = trim((string) $title);
+            if ($title === '' || mb_strlen($title) > 64) {
+                throw new HttpError(422, 'Groups need a name of up to 64 characters.');
+            }
+            if (count($otherIds) + 1 > self::MAX_GROUP_MEMBERS) {
+                throw new HttpError(422, 'Groups are limited to ' . self::MAX_GROUP_MEMBERS . ' members.');
+            }
+        }
+
+        $memberIds = [$userId, ...$otherIds];
+        $sealed = $this->validateSealedKeys($sealedKeys, $memberIds);
+        $entropy = $this->claimDraw($drawId, $userId);
+
+        $id = $this->conversations->create($kind, $title, $userId, $memberIds, $sealed, $entropy);
+        $this->events->publish($memberIds, 'conversation.created', ['conversation_id' => $id]);
+
+        return ['conversation' => $this->conversation($userId, $id), 'created' => true];
+    }
+
+    /**
+     * Start a new key epoch - after someone left, on a schedule, or to add members.
+     *
+     * @param array<string, string> $sealedKeys
+     * @param list<string>          $addUsernames
+     * @return array<string, mixed>
+     */
+    public function rotate(int $userId, int $conversationId, int $expectedEpoch, string $drawId, array $sealedKeys, array $addUsernames = []): array
+    {
+        $conversation = $this->requireMembership($userId, $conversationId);
+        $memberIds = $this->conversations->memberIds($conversationId);
+
+        $newIds = [];
+        if ($addUsernames !== []) {
+            if ($conversation['kind'] !== 'group') {
+                throw new HttpError(422, 'People can only be added to groups.');
+            }
+            $added = $this->users->findManyByUsername(array_map(static fn ($u) => strtolower(trim((string) $u)), $addUsernames));
+            $newIds = array_values(array_diff(array_column($added, 'id'), $memberIds));
+            if ($newIds === [] || count($added) !== count($addUsernames)) {
+                throw new HttpError(422, 'Pick people who exist and are not already in the group.');
+            }
+            if (count($memberIds) + count($newIds) > self::MAX_GROUP_MEMBERS) {
+                throw new HttpError(422, 'Groups are limited to ' . self::MAX_GROUP_MEMBERS . ' members.');
+            }
+        }
+
+        $sealed = $this->validateSealedKeys($sealedKeys, [...$memberIds, ...$newIds]);
+        $entropy = $this->claimDraw($drawId, $userId);
+
+        try {
+            $epoch = $this->conversations->rotate($conversationId, $expectedEpoch, $userId, $sealed, $newIds, $entropy);
+        } catch (\DomainException $e) {
+            throw new HttpError(409, $e->getMessage());
+        }
+
+        $this->events->publish([...$memberIds, ...$newIds], 'conversation.updated', ['conversation_id' => $conversationId, 'epoch' => $epoch]);
+
+        return $this->conversation($userId, $conversationId);
+    }
+
+    public function leave(int $userId, int $conversationId): void
+    {
+        $conversation = $this->requireMembership($userId, $conversationId);
+        if ($conversation['kind'] !== 'group') {
+            throw new HttpError(422, 'You can only leave groups.');
+        }
+
+        $this->conversations->removeMember($conversationId, $userId);
+        $this->events->publish($this->conversations->memberIds($conversationId), 'conversation.updated', ['conversation_id' => $conversationId]);
+        $this->events->publish([$userId], 'conversation.left', ['conversation_id' => $conversationId]);
+    }
+
+    /**
+     * Store and relay a client-encrypted, client-signed message.
+     *
+     * @return array<string, mixed> the stored envelope
+     */
+    public function send(int $userId, int $conversationId, int $epoch, string $nonce, string $ciphertext, string $signature): array
+    {
+        $conversation = $this->requireMembership($userId, $conversationId);
+
+        if ((int) $conversation['rotation_required'] === 1) {
+            throw new HttpError(409, 'Someone left this group: the key must be rotated before sending.');
+        }
+        if ($epoch !== (int) $conversation['current_epoch']) {
+            throw new HttpError(409, 'The conversation key changed. Reload and try again.');
+        }
+        if (strlen($nonce) !== Protocol::NONCE_BYTES || strlen($signature) !== Protocol::SIGNATURE_BYTES) {
+            throw new HttpError(422, 'Malformed message envelope.');
+        }
+        if (strlen($ciphertext) < 256 + 16 || strlen($ciphertext) > self::MAX_CIPHERTEXT) {
+            throw new HttpError(422, 'Ciphertext has an invalid size.');
+        }
+
+        $sender = $this->users->findById($userId) ?? throw new HttpError(401, 'Unknown sender.');
+        if (!Protocol::verifySignature($conversationId, $epoch, $userId, $nonce, $ciphertext, $signature, base64_decode($sender['sign_public']))) {
+            throw new HttpError(422, 'The message signature does not verify.');
+        }
+
+        $row = $this->messages->create($conversationId, $epoch, $userId, $nonce, $ciphertext, $signature);
+        $this->conversations->markRead($conversationId, $userId, (int) $row['id']);
+
+        $envelope = MessageRepository::envelope($row);
+        $this->events->publish($this->conversations->memberIds($conversationId), 'message.created', ['message' => $envelope]);
+
+        return $envelope;
+    }
+
+    /**
+     * @return array{messages: list<array<string, mixed>>, has_more: bool}
+     */
+    public function history(int $userId, int $conversationId, ?int $beforeId, ?int $afterId, int $limit = 50): array
+    {
+        $this->requireMembership($userId, $conversationId);
+        $limit = max(1, min($limit, 200));
+        $joinedEpoch = $this->joinedEpoch($userId, $conversationId);
+
+        $rows = $afterId !== null
+            ? $this->messages->after($conversationId, $afterId, $limit)
+            : $this->messages->latest($conversationId, $limit + 1, $beforeId);
+
+        $hasMore = false;
+        if ($afterId === null && count($rows) > $limit) {
+            $hasMore = true;
+            array_shift($rows);
+        }
+
+        // Members only receive messages from epochs whose key was sealed to them.
+        $rows = array_values(array_filter($rows, static fn (array $r) => (int) $r['epoch'] >= $joinedEpoch));
+
+        return ['messages' => array_map(MessageRepository::envelope(...), $rows), 'has_more' => $hasMore];
+    }
+
+    public function markRead(int $userId, int $conversationId, int $messageId): void
+    {
+        $this->requireMembership($userId, $conversationId);
+
+        if ($this->conversations->markRead($conversationId, $userId, $messageId)) {
+            $this->events->publish(
+                $this->conversations->memberIds($conversationId),
+                'read',
+                ['conversation_id' => $conversationId, 'user_id' => $userId, 'message_id' => $messageId],
+            );
+        }
+    }
+
+    public function typing(int $userId, int $conversationId): void
+    {
+        $this->requireMembership($userId, $conversationId);
+        $others = array_values(array_diff($this->conversations->memberIds($conversationId), [$userId]));
+
+        $this->events->publish($others, 'typing', ['conversation_id' => $conversationId, 'user_id' => $userId]);
+    }
+
+    public function uploadAttachment(int $userId, int $conversationId, string $attachmentId, string $blob): void
+    {
+        $this->requireMembership($userId, $conversationId);
+
+        if (preg_match('/^[0-9a-f]{32}$/', $attachmentId) !== 1) {
+            throw new HttpError(422, 'Invalid attachment id.');
+        }
+        if (strlen($blob) <= Protocol::NONCE_BYTES + 16 || strlen($blob) > self::MAX_ATTACHMENT + Protocol::NONCE_BYTES + 16) {
+            throw new HttpError(422, 'Attachments are limited to 10 MB.');
+        }
+        if ($this->attachments->exists($attachmentId)) {
+            throw new HttpError(409, 'That attachment id is already in use.');
+        }
+
+        $this->attachments->store($attachmentId, $conversationId, $userId, $blob);
+    }
+
+    /** @return string path to the encrypted blob */
+    public function attachmentPath(int $userId, string $attachmentId): string
+    {
+        $attachment = preg_match('/^[0-9a-f]{32}$/', $attachmentId) === 1 ? $this->attachments->find($attachmentId) : null;
+        if ($attachment === null || !$this->conversations->isMember($attachment['conversation_id'], $userId)) {
+            throw new HttpError(404, 'Attachment not found.');
+        }
+
+        return $this->attachments->path($attachmentId);
+    }
+
+    /** @return array<string, mixed> */
+    private function requireMembership(int $userId, int $conversationId): array
+    {
+        $conversation = $this->conversations->find($conversationId);
+        if ($conversation === null || !$this->conversations->isMember($conversationId, $userId)) {
+            throw new HttpError(404, 'Conversation not found.');
+        }
+
+        return $conversation;
+    }
+
+    private function joinedEpoch(int $userId, int $conversationId): int
+    {
+        foreach ($this->conversations->members($conversationId) as $member) {
+            if ($member['id'] === $userId) {
+                return $member['joined_epoch'];
+            }
+        }
+
+        return PHP_INT_MAX;
+    }
+
+    /** @return array{source: string, serial: int|null, index: int|null} */
+    private function claimDraw(string $drawId, int $userId): array
+    {
+        return $this->entropy->claim($drawId, $userId)
+            ?? throw new HttpError(422, 'That entropy draw expired or was already used. Please try again.');
+    }
+
+    /**
+     * @param array<array-key, mixed> $sealedKeys
+     * @param list<int>                $memberIds
+     * @return array<int, string>
+     */
+    private function validateSealedKeys(array $sealedKeys, array $memberIds): array
+    {
+        $out = [];
+        foreach ($sealedKeys as $userId => $b64) {
+            $raw = is_string($b64) ? base64_decode($b64, true) : false;
+            if ($raw === false || strlen($raw) !== Protocol::SEALED_KEY_BYTES) {
+                throw new HttpError(422, 'Malformed sealed key.');
+            }
+            $out[(int) $userId] = $raw;
+        }
+
+        $expected = $memberIds;
+        $given = array_keys($out);
+        sort($expected);
+        sort($given);
+        if ($expected !== $given) {
+            throw new HttpError(422, 'The key must be sealed to exactly the members of the conversation.');
+        }
+
+        return $out;
+    }
+
+    /**
+     * @param array<string, mixed> $row
+     * @return array<string, mixed>
+     */
+    private function present(array $row, int $userId): array
+    {
+        $id = (int) $row['id'];
+        $keys = $this->conversations->keysFor($id, $userId);
+        $currentEpoch = (int) $row['current_epoch'];
+
+        $epochStarted = null;
+        foreach ($keys as $key) {
+            if ($key['epoch'] === $currentEpoch) {
+                $epochStarted = strtotime($key['created_at'] . ' UTC');
+            }
+        }
+        $rotationDue = (int) $row['rotation_required'] === 1
+            || ($epochStarted !== null && time() - $epochStarted > $this->rotateEverySeconds)
+            || $this->messages->countInEpoch($id, $currentEpoch) >= $this->rotateEveryMessages;
+
+        $last = null;
+        if ($row['last_id'] !== null && (int) $row['last_epoch'] >= (int) $row['my_joined_epoch']) {
+            $last = MessageRepository::envelope([
+                'id' => $row['last_id'],
+                'conversation_id' => $id,
+                'epoch' => $row['last_epoch'],
+                'sender_id' => $row['last_sender_id'],
+                'nonce' => $row['last_nonce'],
+                'ciphertext' => $row['last_ciphertext'],
+                'signature' => $row['last_signature'],
+                'created_at' => $row['last_created_at'],
+            ]);
+        }
+
+        return [
+            'id' => $id,
+            'kind' => $row['kind'],
+            'title' => $row['title'],
+            'created_by' => (int) $row['created_by'],
+            'current_epoch' => $currentEpoch,
+            'rotation_required' => (int) $row['rotation_required'] === 1,
+            'rotation_due' => $rotationDue,
+            'members' => $this->conversations->members($id),
+            'keys' => $keys,
+            'last_message' => $last,
+            'unread' => (int) $row['unread'],
+            'created_at' => (new \DateTimeImmutable($row['created_at'], new \DateTimeZone('UTC')))->format('Y-m-d\TH:i:s.v\Z'),
+        ];
+    }
+}
