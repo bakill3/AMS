@@ -1,0 +1,115 @@
+#!/usr/bin/env php
+<?php
+
+declare(strict_types=1);
+
+/*
+ * AMS console.
+ *
+ *   php bin/ams key:generate        Create storage/app.key (if APP_KEY is not set)
+ *   php bin/ams migrate [--fresh]   Wait for the database and apply database/schema.sql
+ *   php bin/ams seed                Create demo users and end-to-end encrypted conversations
+ *   php bin/ams entropy:warm        Pre-fill the atmospheric noise pool from random.org
+ *   php bin/ams entropy:stats       Show noise pool and ledger statistics
+ *   php bin/ams realtime:serve      Run the async Server-Sent Events server
+ */
+
+use Deost\Ams\App;
+use Deost\Ams\Crypto\Vault;
+use Deost\Ams\Realtime\Server\RealtimeServer;
+use Deost\Ams\Support\Database;
+use Deost\Ams\Support\Env;
+
+require dirname(__DIR__) . '/vendor/autoload.php';
+
+$app = App::boot(dirname(__DIR__));
+$command = $argv[1] ?? 'help';
+$flags = array_slice($argv, 2);
+
+$say = static fn (string $line) => fwrite(STDOUT, $line . PHP_EOL);
+$fail = static function (string $line): never {
+    fwrite(STDERR, $line . PHP_EOL);
+    exit(1);
+};
+
+switch ($command) {
+    case 'key:generate':
+        if (Env::get('APP_KEY') !== null) {
+            $say('APP_KEY is set in the environment; nothing to do.');
+            break;
+        }
+        $say(Vault::generateKeyFile($app->storagePath())
+            ? 'Generated a new master key in ' . $app->storagePath() . '/app.key'
+            : 'Master key already exists.');
+        break;
+
+    case 'migrate':
+        $attempts = 0;
+        while (true) {
+            try {
+                $pdo = $app->pdo();
+                break;
+            } catch (PDOException $e) {
+                if (++$attempts >= 30) {
+                    $fail('Database unavailable: ' . $e->getMessage());
+                }
+                $say('Waiting for the database...');
+                sleep(2);
+            }
+        }
+        if (in_array('--fresh', $flags, true)) {
+            Database::dropAll($pdo);
+            $say('Dropped all AMS tables.');
+        }
+        try {
+            $count = Database::migrate($pdo, $app->root . '/database/schema.sql');
+        } catch (RuntimeException $e) {
+            $fail($e->getMessage());
+        }
+        $say("Schema is up to date ({$count} statements applied).");
+        break;
+
+    case 'seed':
+        require $app->root . '/database/seed.php';
+        break;
+
+    case 'entropy:warm':
+        $pool = $app->entropy();
+        if (!$pool->stats()['configured']) {
+            $say('RANDOMORG_API_KEY is not set: keys will be generated from local randomness only.');
+            break;
+        }
+        $pool->ensureMinimum(8);
+        $stats = $pool->stats();
+        $say(sprintf(
+            'Noise pool: %d signed key seeds ready%s.',
+            $stats['pool_keys'],
+            $stats['bits_left'] !== null ? sprintf(' (random.org quota: %s bits left today)', number_format($stats['bits_left'])) : '',
+        ));
+        if ($stats['last_error'] !== null) {
+            $say('Last error: ' . $stats['last_error']);
+        }
+        break;
+
+    case 'entropy:stats':
+        $say(json_encode(['pool' => $app->entropy()->stats(), 'ledger' => $app->ledger()->summary()], JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR));
+        break;
+
+    case 'realtime:serve':
+        $host = Env::get('REDIS_HOST', '127.0.0.1');
+        $password = Env::get('REDIS_PASSWORD');
+        $uri = sprintf('redis://%s%s:%d', $password !== null ? ':' . rawurlencode($password) . '@' : '', $host, Env::int('REDIS_PORT', 6379));
+        (new RealtimeServer(
+            $uri,
+            Env::get('REALTIME_LISTEN', '0.0.0.0:8090') ?? '0.0.0.0:8090',
+            Env::int('STREAM_RETRY_MS', 2000),
+            15,
+            Env::get('REALTIME_ALLOW_ORIGIN'),
+            Env::bool('REALTIME_DEBUG'),
+        ))->run();
+        break;
+
+    default:
+        $say('Usage: php bin/ams <key:generate|migrate [--fresh]|seed|entropy:warm|entropy:stats|realtime:serve>');
+        exit($command === 'help' ? 0 : 1);
+}
