@@ -1,27 +1,53 @@
 {
-    "name": "deost/ams",
-    "description": "A secure and scalable Event-Driven Architecture messaging system, leveraging PHP for backend operations and Redis for real-time event messaging. Designed to facilitate efficient and encrypted communication, this application stands out with its Docker-based deployment for enhanced portability and ease of setup. Ideal for teams and organizations looking to implement a private, real-time chat service with the added benefits of event-driven scalability and security.",
+    "name": "bakill3/ams",
+    "description": "Real-time encrypted messaging where every conversation key is seeded by atmospheric noise. PHP 8, libsodium, Redis Streams, Server-Sent Events.",
     "type": "project",
+    "license": "MIT",
+    "keywords": ["messaging", "encryption", "libsodium", "xchacha20-poly1305", "random.org", "redis-streams", "server-sent-events"],
+    "authors": [
+        {
+            "name": "Gabriel Brandão",
+            "email": "deostulti2@gmail.com"
+        }
+    ],
     "require": {
-      "predis/predis": "^3.0@alpha",
-      "phpmailer/phpmailer": "^6.9",
-      "monolog/monolog": "^3.5",
-      "vlucas/phpdotenv": "^5.4",
-      "symfony/http-foundation": "^6.4"
+        "php": ">=8.2",
+        "ext-curl": "*",
+        "ext-json": "*",
+        "ext-mbstring": "*",
+        "ext-pdo": "*",
+        "ext-redis": "*",
+        "ext-sodium": "*",
+        "clue/redis-react": "^2.8",
+        "lbuchs/webauthn": "^2.2",
+        "react/http": "^1.11",
+        "vlucas/phpdotenv": "^5.6"
     },
     "require-dev": {
-        "phpunit/phpunit": "9.5"
+        "phpstan/phpstan": "^2.1",
+        "phpunit/phpunit": "^11.5"
     },
     "autoload": {
-      "psr-4": {
-        "Deost\\Ams\\": "src/"
-      }
+        "psr-4": {
+            "Deost\\Ams\\": "src/"
+        },
+        "files": [
+            "src/Support/helpers.php"
+        ]
     },
-    "authors": [
-      {
-        "name": "Gabriel Brandão",
-        "email": "deostulti2@gmail.com"
-      }
-    ],
-    "minimum-stability": "alpha"
+    "autoload-dev": {
+        "psr-4": {
+            "Deost\\Ams\\Tests\\": "tests/"
+        }
+    },
+    "scripts": {
+        "test": "phpunit"
+    },
+    "config": {
+        "sort-packages": true,
+        "optimize-autoloader": true,
+        "platform": {
+            "php": "8.2.0"
+        }
+    }
 }
