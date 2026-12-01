@@ -1,0 +1,157 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Deost\Ams\Http;
+
+use Deost\Ams\App;
+use Deost\Ams\Controllers\ApiController;
+use Deost\Ams\Controllers\AuthController;
+use Deost\Ams\Controllers\ChatController;
+use Deost\Ams\Controllers\HealthController;
+use Deost\Ams\Controllers\PublicController;
+use Deost\Ams\Controllers\StreamController;
+use Deost\Ams\Support\Env;
+
+final class Kernel
+{
+    public function __construct(private readonly App $app, private readonly Router $router)
+    {
+    }
+
+    public static function routes(): Router
+    {
+        $auth = ['auth' => true];
+        $public = ['session' => false];
+
+        return (new Router())
+            ->get('/health', [HealthController::class, 'show'], $public)
+
+            // Pages
+            ->get('/', [ChatController::class, 'home'])
+            ->get('/login', [AuthController::class, 'showLogin'])
+            ->get('/register', [AuthController::class, 'showRegister'])
+            ->get('/chat', [ChatController::class, 'show'], $auth)
+            ->get('/ledger', [PublicController::class, 'ledgerPage'], $public)
+            ->get('/transparency', [PublicController::class, 'transparencyPage'], $public)
+
+            // Accounts (zero-knowledge: the browser sends a derived auth key, never the password)
+            ->get('/api/auth/params', [AuthController::class, 'params'])
+            ->post('/login', [AuthController::class, 'login'])
+            ->post('/register', [AuthController::class, 'register'])
+            ->post('/logout', [AuthController::class, 'logout'])
+            ->post('/passkeys/login/options', [AuthController::class, 'passkeyLoginOptions'])
+            ->post('/passkeys/login', [AuthController::class, 'passkeyLogin'])
+
+            // Public, verifiable data
+            ->get('/api/ledger', [PublicController::class, 'ledger'], $public)
+            ->get('/api/ledger/{serial}', [PublicController::class, 'batch'], $public)
+            ->get('/api/transparency/head', [PublicController::class, 'transparencyHead'], $public)
+            ->get('/api/transparency/entries', [PublicController::class, 'transparencyEntries'], $public)
+
+            // App
+            ->get('/api/me', [ApiController::class, 'me'], $auth)
+            ->get('/api/users', [ApiController::class, 'users'], $auth)
+            ->get('/api/presence', [ApiController::class, 'presence'], $auth)
+            ->get('/api/entropy', [ApiController::class, 'entropy'], $auth)
+            ->post('/api/entropy/draw', [ApiController::class, 'draw'], $auth)
+            ->get('/api/transparency/audit', [ApiController::class, 'transparencyAudit'], $auth)
+            ->get('/api/conversations', [ApiController::class, 'conversations'], $auth)
+            ->post('/api/conversations', [ApiController::class, 'createConversation'], $auth)
+            ->get('/api/conversations/{id}', [ApiController::class, 'conversation'], $auth)
+            ->post('/api/conversations/{id}/epochs', [ApiController::class, 'rotate'], $auth)
+            ->post('/api/conversations/{id}/leave', [ApiController::class, 'leave'], $auth)
+            ->get('/api/conversations/{id}/messages', [ApiController::class, 'messages'], $auth)
+            ->post('/api/conversations/{id}/messages', [ApiController::class, 'send'], $auth)
+            ->post('/api/conversations/{id}/read', [ApiController::class, 'read'], $auth)
+            ->post('/api/conversations/{id}/typing', [ApiController::class, 'typing'], $auth)
+            ->post('/api/conversations/{id}/attachments/{attachment}', [ApiController::class, 'upload'], $auth)
+            ->get('/api/attachments/{attachment}', [ApiController::class, 'download'], $auth)
+            ->get('/api/passkeys', [ApiController::class, 'passkeys'], $auth)
+            ->post('/api/passkeys/options', [ApiController::class, 'passkeyOptions'], $auth)
+            ->post('/api/passkeys', [ApiController::class, 'addPasskey'], $auth)
+            ->post('/api/passkeys/{id}/delete', [ApiController::class, 'deletePasskey'], $auth)
+            ->get('/api/stream', [StreamController::class, 'stream'], $auth);
+    }
+
+    public function handle(Request $request): Response
+    {
+        try {
+            $response = $this->dispatch($request);
+        } catch (HttpError $e) {
+            $response = $this->error($request, $e->status, $e->getMessage());
+        } catch (\Throwable $e) {
+            error_log('[ams] ' . $e);
+            $response = $this->error($request, 500, 'Something went wrong on our side. Please try again.');
+        }
+
+        foreach (self::securityHeaders() as $name => $value) {
+            $response->headers[$name] ??= $value;
+        }
+
+        return $response;
+    }
+
+    /** @return array<string, string> */
+    public static function securityHeaders(): array
+    {
+        $connect = "'self'";
+        if (($realtime = Env::get('REALTIME_PUBLIC_URL')) !== null) {
+            $connect .= ' ' . preg_replace('#^(https?://[^/]+).*$#', '$1', $realtime);
+        }
+
+        return [
+            // 'wasm-unsafe-eval' lets libsodium.js run its WebAssembly build; no inline script is allowed.
+            'Content-Security-Policy' => "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; "
+                . "img-src 'self' data: blob:; media-src 'self' blob:; connect-src {$connect}; font-src 'self'; "
+                . "object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+            'X-Content-Type-Options' => 'nosniff',
+            'X-Frame-Options' => 'DENY',
+            'Referrer-Policy' => 'no-referrer',
+            'Permissions-Policy' => 'camera=(), microphone=(), geolocation=(), interest-cohort=()',
+            'Cross-Origin-Opener-Policy' => 'same-origin',
+        ];
+    }
+
+    private function dispatch(Request $request): Response
+    {
+        $match = $this->router->match($request->method, $request->path);
+
+        if ($match === 404) {
+            throw new HttpError(404, "That page doesn't exist.");
+        }
+        if (!is_array($match)) {
+            throw new HttpError(405, 'Method not allowed.');
+        }
+
+        [$route, $params] = $match;
+
+        if ($route->session) {
+            Session::start($request);
+        }
+
+        if ($route->auth && Auth::id() === null) {
+            return $request->wantsJson()
+                ? Response::json(['error' => 'You are not signed in.'], 401)
+                : Response::redirect('/login');
+        }
+
+        if ($route->session && $route->method !== 'GET' && !Csrf::validate($request)) {
+            // 403, not Laravel-style 419: Apache rewrites unknown status codes to 500.
+            throw new HttpError(403, 'Your session expired. Refresh the page and try again.');
+        }
+
+        [$class, $method] = $route->handler;
+
+        return (new $class($this->app))->{$method}($request, $params);
+    }
+
+    private function error(Request $request, int $status, string $message): Response
+    {
+        if ($request->wantsJson() || $request->isJson()) {
+            return Response::json(['error' => $message], $status);
+        }
+
+        return View::page('error', ['title' => "{$status} · AMS", 'status' => $status, 'message' => $message, 'csrf' => ''], $status);
+    }
+}

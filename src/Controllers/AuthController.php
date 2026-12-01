@@ -1,0 +1,110 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Deost\Ams\Controllers;
+
+use Deost\Ams\Http\Auth;
+use Deost\Ams\Http\Csrf;
+use Deost\Ams\Http\HttpError;
+use Deost\Ams\Http\Request;
+use Deost\Ams\Http\Response;
+use Deost\Ams\Http\View;
+use Deost\Ams\Support\Env;
+
+/**
+ * Sign-up and sign-in. The browser does the cryptography (see public/assets/auth.js):
+ * these endpoints only ever see a derived auth key, public keys and encrypted blobs.
+ */
+final class AuthController extends Controller
+{
+    public function showLogin(Request $request): Response
+    {
+        return Auth::id() !== null ? Response::redirect('/chat') : $this->page('login');
+    }
+
+    public function showRegister(Request $request): Response
+    {
+        return Auth::id() !== null ? Response::redirect('/chat') : $this->page('register');
+    }
+
+    public function params(Request $request): Response
+    {
+        $this->throttle('params:' . $request->ip(), 60, 300);
+
+        return Response::json($this->app->accounts()->kdfParams((string) $request->query('username', '')));
+    }
+
+    public function login(Request $request): Response
+    {
+        $this->throttle('login:' . $request->ip(), 10, 300, 'Too many attempts. Take a breath and try again in a few minutes.');
+
+        $user = $this->app->accounts()->login($request->string('username'), $request->string('auth_key'));
+        if ($user === null) {
+            throw new HttpError(422, "That username and password don't match.");
+        }
+
+        Auth::login($user['id']);
+
+        return Response::json(['user' => $user, 'vault' => $this->app->accounts()->vaultFor($user['id']), 'csrf' => Csrf::token()]);
+    }
+
+    public function register(Request $request): Response
+    {
+        $this->throttle('register:' . $request->ip(), 20, 3600, 'Too many new accounts from your network. Try again later.');
+
+        $user = $this->app->accounts()->register($request->all());
+        Auth::login($user['id']);
+
+        return Response::json(['user' => $user, 'csrf' => Csrf::token()], 201);
+    }
+
+    public function logout(Request $request): Response
+    {
+        Auth::logout();
+
+        return Response::redirect('/login?signed_out=1');
+    }
+
+    public function passkeyLoginOptions(Request $request): Response
+    {
+        $this->throttle('passkey:' . $request->ip(), 30, 300);
+
+        return Response::json(['options' => $this->app->passkeys($request->host())->loginOptions()]);
+    }
+
+    public function passkeyLogin(Request $request): Response
+    {
+        $this->throttle('passkey-login:' . $request->ip(), 20, 300);
+
+        $result = $this->app->passkeys($request->host())->login($request->all());
+        Auth::login($result['user']['id']);
+
+        return Response::json([
+            'user' => $result['user'],
+            'vault' => $this->app->accounts()->vaultFor($result['user']['id']),
+            'wrapped_identity' => $result['wrapped_identity'],
+            'csrf' => Csrf::token(),
+        ]);
+    }
+
+    private function throttle(string $key, int $max, int $window, string $message = 'Too many requests. Please slow down.'): void
+    {
+        if (!$this->app->rateLimiter()->attempt($key, $max, $window)) {
+            throw new HttpError(429, $message);
+        }
+    }
+
+    private function page(string $mode): Response
+    {
+        return View::page('auth', [
+            'title' => ($mode === 'login' ? 'Sign in' : 'Create account') . ' · AMS',
+            'mode' => $mode,
+            'demo' => Env::bool('SEED_DEMO'),
+            'csrf' => Csrf::token(),
+            'bodyClass' => 'page-auth',
+            'scripts' => ['vendor/libsodium.js', 'vendor/libsodium-wrappers.js'],
+            'modules' => ['auth.js'],
+        ]);
+    }
+}

@@ -1,0 +1,258 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Deost\Ams\Controllers;
+
+use Deost\Ams\Http\HttpError;
+use Deost\Ams\Http\Request;
+use Deost\Ams\Http\Response;
+
+final class ApiController extends Controller
+{
+    public function me(Request $request): Response
+    {
+        $id = $this->userId();
+
+        return Response::json(['user' => $this->app->users()->findById($id), 'vault' => $this->app->accounts()->vaultFor($id)]);
+    }
+
+    public function users(Request $request): Response
+    {
+        $me = $this->userId();
+        $users = $this->app->users()->search(mb_substr((string) $request->query('q', ''), 0, 48), $me, 20);
+        $online = array_flip($this->app->presence()->online(array_column($users, 'id')));
+
+        foreach ($users as &$user) {
+            $user['online'] = isset($online[$user['id']]);
+        }
+
+        return Response::json(['users' => $users]);
+    }
+
+    public function presence(Request $request): Response
+    {
+        return Response::json(['online' => $this->app->presence()->online($this->app->conversations()->peerIds($this->userId()))]);
+    }
+
+    public function entropy(Request $request): Response
+    {
+        return Response::json(['entropy' => $this->app->entropy()->stats(), 'ledger' => $this->app->ledger()->summary()]);
+    }
+
+    /** Reserve one chunk of signed atmospheric noise for a new conversation key. */
+    public function draw(Request $request): Response
+    {
+        $me = $this->userId();
+        $this->throttle("draw:{$me}", 40, 600, 'You are creating keys a little too quickly.');
+
+        return Response::json(['draw' => $this->app->entropy()->draw($me)]);
+    }
+
+    /**
+     * One consistent snapshot of the transparency log: the signed head, a consistency
+     * proof from the head the browser saw last, and inclusion proofs for the requested users.
+     */
+    public function transparencyAudit(Request $request): Response
+    {
+        $log = $this->app->transparency();
+        $head = $log->head();
+        $from = $request->queryInt('from');
+
+        $ids = array_slice(array_unique(array_map('intval', array_filter(explode(',', (string) $request->query('users', '')), 'ctype_digit'))), 0, 60);
+        $entries = [];
+        foreach ($ids as $id) {
+            $entries[$id] = array_values(array_filter($log->entriesFor($id), static fn ($e) => $e['index'] < $head['tree_size']));
+        }
+
+        return Response::json([
+            'head' => $head,
+            'consistency' => $from !== null && $from > 0 && $from <= $head['tree_size'] ? $log->consistency($from) : null,
+            'entries' => (object) $entries,
+        ]);
+    }
+
+    public function conversations(Request $request): Response
+    {
+        return Response::json(['conversations' => $this->app->chat()->inbox($this->userId())]);
+    }
+
+    /** @param array<string, string> $params */
+    public function conversation(Request $request, array $params): Response
+    {
+        return Response::json(['conversation' => $this->app->chat()->conversation($this->userId(), $this->intParam($params, 'id'))]);
+    }
+
+    public function createConversation(Request $request): Response
+    {
+        $me = $this->userId();
+        $this->throttle("start:{$me}", 30, 600, 'You are starting conversations a little too quickly.');
+
+        $result = $this->app->chat()->create(
+            $me,
+            $request->string('kind') ?: 'direct',
+            self::stringList($request->input('usernames')),
+            is_string($request->input('title')) ? $request->input('title') : null,
+            $request->string('draw_id'),
+            self::stringMap($request->input('sealed_keys')),
+        );
+
+        return Response::json($result, $result['created'] ? 201 : 200);
+    }
+
+    /** @param array<string, string> $params */
+    public function rotate(Request $request, array $params): Response
+    {
+        $conversation = $this->app->chat()->rotate(
+            $this->userId(),
+            $this->intParam($params, 'id'),
+            (int) $request->input('expected_epoch', 0),
+            $request->string('draw_id'),
+            self::stringMap($request->input('sealed_keys')),
+            self::stringList($request->input('add_usernames')),
+        );
+
+        return Response::json(['conversation' => $conversation]);
+    }
+
+    /** @param array<string, string> $params */
+    public function leave(Request $request, array $params): Response
+    {
+        $this->app->chat()->leave($this->userId(), $this->intParam($params, 'id'));
+
+        return Response::json(['ok' => true]);
+    }
+
+    /** @param array<string, string> $params */
+    public function messages(Request $request, array $params): Response
+    {
+        return Response::json($this->app->chat()->history(
+            $this->userId(),
+            $this->intParam($params, 'id'),
+            $request->queryInt('before'),
+            $request->queryInt('after'),
+            $request->queryInt('limit') ?? 50,
+        ));
+    }
+
+    /** @param array<string, string> $params */
+    public function send(Request $request, array $params): Response
+    {
+        $me = $this->userId();
+        $this->throttle("send:{$me}", 40, 10, 'Slow down a little - you are sending messages very quickly.');
+
+        $message = $this->app->chat()->send(
+            $me,
+            $this->intParam($params, 'id'),
+            (int) $request->input('epoch', 0),
+            self::binary($request->string('nonce')),
+            self::binary($request->string('ciphertext')),
+            self::binary($request->string('signature')),
+        );
+
+        return Response::json(['message' => $message], 201);
+    }
+
+    /** @param array<string, string> $params */
+    public function read(Request $request, array $params): Response
+    {
+        $messageId = $request->input('message_id');
+        if (!is_int($messageId) || $messageId < 1) {
+            throw new HttpError(422, 'message_id must be a positive integer.');
+        }
+
+        $this->app->chat()->markRead($this->userId(), $this->intParam($params, 'id'), $messageId);
+
+        return Response::json(['ok' => true]);
+    }
+
+    /** @param array<string, string> $params */
+    public function typing(Request $request, array $params): Response
+    {
+        $this->app->chat()->typing($this->userId(), $this->intParam($params, 'id'));
+
+        return Response::json(['ok' => true]);
+    }
+
+    /** @param array<string, string> $params */
+    public function upload(Request $request, array $params): Response
+    {
+        $me = $this->userId();
+        $this->throttle("upload:{$me}", 30, 600, 'You are uploading files a little too quickly.');
+
+        $this->app->chat()->uploadAttachment($me, $this->intParam($params, 'id'), $params['attachment'] ?? '', $request->body());
+
+        return Response::json(['ok' => true], 201);
+    }
+
+    /** @param array<string, string> $params */
+    public function download(Request $request, array $params): Response
+    {
+        $path = $this->app->chat()->attachmentPath($this->userId(), $params['attachment'] ?? '');
+        $blob = file_get_contents($path);
+        if ($blob === false) {
+            throw new HttpError(404, 'Attachment not found.');
+        }
+
+        return new Response($blob, 200, [
+            'Content-Type' => 'application/octet-stream',
+            'Cache-Control' => 'private, max-age=31536000, immutable',
+        ]);
+    }
+
+    public function passkeys(Request $request): Response
+    {
+        return Response::json(['passkeys' => $this->app->passkeyRepository()->forUser($this->userId())]);
+    }
+
+    public function passkeyOptions(Request $request): Response
+    {
+        $user = $this->app->users()->findById($this->userId()) ?? throw new HttpError(401, 'Unknown user.');
+
+        return Response::json(['options' => $this->app->passkeys($request->host())->registrationOptions($user)]);
+    }
+
+    public function addPasskey(Request $request): Response
+    {
+        $id = $this->app->passkeys($request->host())->register($this->userId(), $request->all());
+
+        return Response::json(['id' => $id, 'passkeys' => $this->app->passkeyRepository()->forUser($this->userId())], 201);
+    }
+
+    /** @param array<string, string> $params */
+    public function deletePasskey(Request $request, array $params): Response
+    {
+        $this->app->passkeyRepository()->delete($this->intParam($params, 'id'), $this->userId());
+
+        return Response::json(['passkeys' => $this->app->passkeyRepository()->forUser($this->userId())]);
+    }
+
+    private function throttle(string $key, int $max, int $window, string $message): void
+    {
+        if (!$this->app->rateLimiter()->attempt($key, $max, $window)) {
+            throw new HttpError(429, $message);
+        }
+    }
+
+    private static function binary(string $b64): string
+    {
+        $raw = base64_decode($b64, true);
+        if ($raw === false) {
+            throw new HttpError(422, 'Malformed base64 field.');
+        }
+
+        return $raw;
+    }
+
+    /** @return list<string> */
+    private static function stringList(mixed $value): array
+    {
+        return is_array($value) ? array_values(array_filter($value, 'is_string')) : [];
+    }
+
+    /** @return array<string, string> */
+    private static function stringMap(mixed $value): array
+    {
+        return is_array($value) ? array_filter($value, 'is_string') : [];
+    }
+}

@@ -1,9 +1,12 @@
-Options -Indexes
-Options +FollowSymLinks -MultiViews
+# Used when AMS is served by an Apache that is not configured by docker/apache.conf.
+Options -Indexes -MultiViews
 
 <IfModule mod_rewrite.c>
     RewriteEngine On
     RewriteCond %{REQUEST_FILENAME} !-f
-    RewriteCond %{REQUEST_FILENAME} !-d
     RewriteRule ^ index.php [QSA,L]
+</IfModule>
+
+<IfModule mod_env.c>
+    SetEnvIf Request_URI "^/api/stream" no-gzip=1
 </IfModule>

@@ -1,0 +1,172 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Deost\Ams;
+
+use Deost\Ams\Auth\AccountService;
+use Deost\Ams\Auth\PasskeyService;
+use Deost\Ams\Chat\ChatService;
+use Deost\Ams\Crypto\Vault;
+use Deost\Ams\Entropy\CurlTransport;
+use Deost\Ams\Entropy\EntropyLedger;
+use Deost\Ams\Entropy\EntropyPool;
+use Deost\Ams\Entropy\RandomOrgSource;
+use Deost\Ams\Http\Kernel;
+use Deost\Ams\Realtime\EventBus;
+use Deost\Ams\Realtime\Presence;
+use Deost\Ams\Repository\AttachmentRepository;
+use Deost\Ams\Repository\ConversationRepository;
+use Deost\Ams\Repository\MessageRepository;
+use Deost\Ams\Repository\PasskeyRepository;
+use Deost\Ams\Repository\UserRepository;
+use Deost\Ams\Support\Database;
+use Deost\Ams\Support\Env;
+use Deost\Ams\Support\RateLimiter;
+use Deost\Ams\Support\RedisFactory;
+use Deost\Ams\Transparency\TransparencyLog;
+use Dotenv\Dotenv;
+use PDO;
+
+/**
+ * A deliberately tiny service container: every service is built lazily, once.
+ */
+final class App
+{
+    /** @var array<string, object> */
+    private array $services = [];
+
+    private function __construct(public readonly string $root)
+    {
+    }
+
+    public static function boot(string $root): self
+    {
+        if (is_file($root . '/.env')) {
+            Dotenv::createImmutable($root)->safeLoad();
+        }
+        date_default_timezone_set('UTC');
+
+        return new self($root);
+    }
+
+    /**
+     * @template T of object
+     * @param callable(): T $factory
+     * @return T
+     */
+    private function once(string $id, callable $factory): object
+    {
+        /** @var T */
+        return $this->services[$id] ??= $factory();
+    }
+
+    public function pdo(): PDO
+    {
+        return $this->once(PDO::class, static fn () => Database::connect());
+    }
+
+    public function redis(): \Redis
+    {
+        return $this->once(\Redis::class, static fn () => RedisFactory::connect());
+    }
+
+    public function storagePath(): string
+    {
+        return Env::get('AMS_STORAGE', $this->root . '/storage') ?? $this->root . '/storage';
+    }
+
+    public function vault(): Vault
+    {
+        return $this->once(Vault::class, fn () => Vault::load(Env::get('APP_KEY'), $this->storagePath()));
+    }
+
+    public function ledger(): EntropyLedger
+    {
+        return $this->once(EntropyLedger::class, fn () => new EntropyLedger($this->pdo()));
+    }
+
+    public function entropy(): EntropyPool
+    {
+        return $this->once(EntropyPool::class, function () {
+            $apiKey = Env::get('RANDOMORG_API_KEY', Env::get('RANDOMORG_API'));
+            $remote = $apiKey !== null ? new RandomOrgSource(trim($apiKey, "'\" "), new CurlTransport()) : null;
+
+            return new EntropyPool($this->redis(), $remote, $this->ledger(), Env::int('ENTROPY_REFILL_BYTES', 1024));
+        });
+    }
+
+    public function transparency(): TransparencyLog
+    {
+        return $this->once(TransparencyLog::class, fn () => new TransparencyLog($this->pdo(), $this->vault()->derive('transparency-log-signing-key')));
+    }
+
+    public function users(): UserRepository
+    {
+        return $this->once(UserRepository::class, fn () => new UserRepository($this->pdo()));
+    }
+
+    public function conversations(): ConversationRepository
+    {
+        return $this->once(ConversationRepository::class, fn () => new ConversationRepository($this->pdo()));
+    }
+
+    public function messages(): MessageRepository
+    {
+        return $this->once(MessageRepository::class, fn () => new MessageRepository($this->pdo()));
+    }
+
+    public function attachments(): AttachmentRepository
+    {
+        return $this->once(AttachmentRepository::class, fn () => new AttachmentRepository($this->pdo(), $this->storagePath() . DIRECTORY_SEPARATOR . 'attachments'));
+    }
+
+    public function accounts(): AccountService
+    {
+        return $this->once(AccountService::class, fn () => new AccountService($this->users(), $this->transparency(), $this->vault()));
+    }
+
+    public function passkeys(string $rpId): PasskeyService
+    {
+        return new PasskeyService(new PasskeyRepository($this->pdo()), $this->users(), Env::get('WEBAUTHN_RP_ID', $rpId) ?? $rpId);
+    }
+
+    public function passkeyRepository(): PasskeyRepository
+    {
+        return $this->once(PasskeyRepository::class, fn () => new PasskeyRepository($this->pdo()));
+    }
+
+    public function events(): EventBus
+    {
+        return $this->once(EventBus::class, fn () => new EventBus($this->redis()));
+    }
+
+    public function presence(): Presence
+    {
+        return $this->once(Presence::class, fn () => new Presence($this->redis()));
+    }
+
+    public function rateLimiter(): RateLimiter
+    {
+        return $this->once(RateLimiter::class, fn () => new RateLimiter($this->redis()));
+    }
+
+    public function chat(): ChatService
+    {
+        return $this->once(ChatService::class, fn () => new ChatService(
+            $this->users(),
+            $this->conversations(),
+            $this->messages(),
+            $this->attachments(),
+            $this->entropy(),
+            $this->events(),
+            Env::int('ROTATE_EVERY_MESSAGES', 500),
+            Env::int('ROTATE_EVERY_SECONDS', 7 * 86400),
+        ));
+    }
+
+    public function kernel(): Kernel
+    {
+        return $this->once(Kernel::class, fn () => new Kernel($this, Kernel::routes()));
+    }
+}
