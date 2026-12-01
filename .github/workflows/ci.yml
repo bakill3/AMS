@@ -1,62 +1,108 @@
-name: CI/CD Pipeline
+name: CI
 
 on:
   push:
-    branches:
-      - main
-      - develop
+    branches: [main, develop]
   pull_request:
-    branches:
-      - main
-      - develop
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  build-and-test:
+  tests:
+    name: PHPUnit (PHP ${{ matrix.php }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ["8.2", "8.3", "8.4"]
+
     services:
       mariadb:
-        image: mariadb
+        image: mariadb:11.4
         env:
-          MYSQL_ROOT_PASSWORD: ${{ secrets.DB_PASSWORD }}
-          MYSQL_DATABASE: ${{ secrets.DB_NAME }}
-          MYSQL_USER: ${{ secrets.DB_USERNAME }}
-          MYSQL_PASSWORD: ${{ secrets.DB_PASSWORD }}
-        ports:
-          - 3306:3306
+          MARIADB_DATABASE: ams
+          MARIADB_USER: ams
+          MARIADB_PASSWORD: ams-ci
+          MARIADB_RANDOM_ROOT_PASSWORD: "yes"
+        ports: ["3306:3306"]
+        options: >-
+          --health-cmd "healthcheck.sh --connect --innodb_initialized"
+          --health-interval 5s --health-timeout 5s --health-retries 20
       redis:
-        image: redis
-        options: --entrypoint redis-server
-        ports:
-          - 0:6379
+        image: redis:7.4-alpine
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s --health-timeout 3s --health-retries 20
+
+    env:
+      DB_HOST: 127.0.0.1
+      DB_NAME: ams
+      DB_USER: ams
+      DB_PASSWORD: ams-ci
+      REDIS_HOST: 127.0.0.1
+      APP_KEY: base64:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=
+      AMS_STORAGE: /tmp/ams-storage
 
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v2
+      - uses: actions/checkout@v4
 
-      - name: Set up PHP
-        uses: shivammathur/setup-php@v2
+      - uses: shivammathur/setup-php@v2
         with:
-          php-version: '8.1'
-          extensions: mbstring, pdo_mysql
-          tools: composer, phpunit
+          php-version: ${{ matrix.php }}
+          extensions: sodium, redis, pdo_mysql, curl, mbstring, openssl
+          coverage: none
 
-      - name: Prepare .env file
-        run: |
-          echo "DB_HOST=127.0.0.1" > .env
-          echo "DB_NAME=${{ secrets.DB_NAME }}" >> .env
-          echo "DB_USERNAME=${{ secrets.DB_USERNAME }}" >> .env
-          echo "DB_PASSWORD=${{ secrets.DB_PASSWORD }}" >> .env
-          echo "RANDOMORG_API=${{ secrets.RANDOMORG_API }}" >> .env
+      - name: Install dependencies
+        run: composer install --no-interaction --no-progress --prefer-dist
 
-      - name: Install PHP dependencies
-        run: composer install --prefer-dist --no-progress --no-suggest
+      - name: Unit + integration tests
+        run: vendor/bin/phpunit --display-skipped
 
-      - name: Start Docker containers
-        run: |
-          docker-compose up -d
-          docker-compose ps  # Outputs the status of the containers for debugging
+  static-analysis:
+    name: PHPStan (level 8)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.3"
+          extensions: sodium, redis, pdo_mysql, curl, mbstring, openssl
+          coverage: none
+      - run: composer install --no-interaction --no-progress --prefer-dist
+      - run: vendor/bin/phpstan analyse --no-progress --memory-limit=1G
 
-      - name: Run tests
-        run: |
-          CONTAINER_WEB_ID=$(docker-compose ps -q web)
-          docker exec $CONTAINER_WEB_ID php ./vendor/bin/phpunit
+  e2e:
+    name: Docker end-to-end
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build and start the full stack (Caddy, Apache, realtime, MariaDB, Redis)
+        run: docker compose up -d --build --wait --wait-timeout 240
+
+      - name: Protocol-level smoke test through the proxy
+        run: docker compose exec -T web php tests/e2e/smoke.php http://proxy http://proxy/api/stream
+
+      - name: Integration tests inside the stack
+        run: docker compose --profile test run --rm test
+
+      - name: Logs on failure
+        if: failure()
+        run: docker compose logs --no-color
+
+  frontend:
+    name: JavaScript syntax
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: for f in public/assets/*.js; do node --check "$f"; done
