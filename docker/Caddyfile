@@ -1,0 +1,22 @@
+# Front door for AMS.
+#   /api/stream  -> the async ReactPHP realtime server (long-lived SSE streams)
+#   everything   -> Apache + PHP
+{
+	admin off
+	auto_https off
+}
+
+:80 {
+	@stream path /api/stream
+	handle @stream {
+		reverse_proxy realtime:8090 {
+			# Server-Sent Events must be forwarded immediately, never buffered.
+			flush_interval -1
+		}
+	}
+
+	handle {
+		encode zstd gzip
+		reverse_proxy web:80
+	}
+}

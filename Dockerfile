@@ -1,37 +1,53 @@
-FROM php:8.1-apache
+# syntax=docker/dockerfile:1
 
-# Install system packages for PHP extensions recommended for Composer
-RUN apt-get update && apt-get install -y \
-        git \
-        unzip \
-        libzip-dev \
-        zip \
-  && docker-php-ext-install pdo pdo_mysql zip
+# ---- Composer dependencies --------------------------------------------------
+FROM composer:2 AS vendor
+WORKDIR /app
+COPY composer.json composer.lock ./
+RUN composer install --no-dev --no-interaction --no-progress --prefer-dist \
+        --no-scripts --no-autoloader --ignore-platform-req=ext-*
+COPY src ./src
+RUN composer dump-autoload --no-dev --optimize --classmap-authoritative
 
-# Install Composer globally
-RUN php -r "copy('https://getcomposer.org/installer', 'composer-setup.php');" \
-  && php composer-setup.php --install-dir=/usr/local/bin --filename=composer \
-  && php -r "unlink('composer-setup.php');"
+FROM vendor AS vendor-dev
+RUN composer install --no-interaction --no-progress --prefer-dist --ignore-platform-req=ext-* \
+    && composer dump-autoload --optimize
 
-# Enable Apache mod_rewrite for .htaccess and clean URLs
-RUN a2enmod rewrite
+# ---- Runtime image ----------------------------------------------------------
+FROM php:8.3-apache AS app
 
-# Copy application source
-COPY . /var/www/html
+RUN set -eux; \
+    pecl install redis; \
+    docker-php-ext-enable redis; \
+    docker-php-ext-install -j"$(nproc)" pdo_mysql opcache; \
+    rm -rf /tmp/pear; \
+    a2enmod headers expires; \
+    echo 'ServerName localhost' > /etc/apache2/conf-available/servername.conf; \
+    echo 'ServerTokens Prod' >> /etc/apache2/conf-available/servername.conf; \
+    echo 'ServerSignature Off' >> /etc/apache2/conf-available/servername.conf; \
+    a2enconf servername
 
-# Update Apache configuration to set the correct DocumentRoot to 'public' directory
-RUN sed -i 's|/var/www/html|/var/www/html/public|g' /etc/apache2/sites-available/000-default.conf
+COPY docker/apache.conf /etc/apache2/sites-available/000-default.conf
+COPY docker/php.ini "$PHP_INI_DIR/conf.d/zz-ams.ini"
+COPY docker/entrypoint.sh /usr/local/bin/ams-entrypoint
 
-# Ensure .htaccess and other Rewrite rules are honored by Apache
-RUN echo '<Directory "/var/www/html/public">\n\
-    AllowOverride All\n\
-</Directory>' >> /etc/apache2/conf-available/custom.conf \
-  && a2enconf custom
+WORKDIR /var/www/html
+COPY --from=vendor /app/vendor ./vendor
+COPY . .
+RUN chmod +x /usr/local/bin/ams-entrypoint bin/ams \
+    && mkdir -p storage \
+    && chown -R www-data:www-data storage
 
-# Set ServerName to suppress the "Could not reliably determine the server's fully qualified domain name" message
-RUN echo "ServerName localhost" >> /etc/apache2/apache2.conf
+VOLUME ["/var/www/html/storage"]
+EXPOSE 80
+HEALTHCHECK --interval=10s --timeout=3s --start-period=20s --retries=5 \
+    CMD curl -fsS http://localhost/health || exit 1
 
-# Set proper permissions on the public directory
-RUN chown -R www-data:www-data /var/www/html/public && chmod -R 755 /var/www/html/public
+ENTRYPOINT ["ams-entrypoint"]
+CMD ["apache2-foreground"]
 
-COPY php.ini $PHP_INI_DIR/conf.d/
+# ---- Test image: same runtime + dev dependencies ---------------------------
+FROM app AS test
+COPY --from=vendor-dev /app/vendor ./vendor
+ENTRYPOINT []
+CMD ["vendor/bin/phpunit"]

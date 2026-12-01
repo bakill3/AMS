@@ -1,44 +1,132 @@
-version: '3.8'
+name: ams
+
+x-app-env: &app-env
+  DB_HOST: db
+  DB_NAME: ${DB_NAME:-ams}
+  DB_USER: ${DB_USER:-ams}
+  DB_PASSWORD: ${DB_PASSWORD:-ams-local-dev}
+  REDIS_HOST: redis
+  APP_KEY: ${APP_KEY:-}
+  RANDOMORG_API_KEY: ${RANDOMORG_API_KEY:-}
+  ENTROPY_REFILL_BYTES: ${ENTROPY_REFILL_BYTES:-1024}
+  SEED_DEMO: ${SEED_DEMO:-true}
+  ROTATE_EVERY_MESSAGES: ${ROTATE_EVERY_MESSAGES:-500}
+  ROTATE_EVERY_SECONDS: ${ROTATE_EVERY_SECONDS:-604800}
+  WEBAUTHN_RP_ID: ${WEBAUTHN_RP_ID:-}
+  TRUST_PROXY: "true"
 
 services:
-  web:
-    build: .
-    volumes:
-      - .:/var/www/html
+  # Caddy: the only published port. Routes /api/stream to the realtime server.
+  proxy:
+    image: caddy:2.8-alpine
     ports:
-      - "8082:80"
+      - "${AMS_PORT:-8080}:80"
+    volumes:
+      - ./docker/Caddyfile:/etc/caddy/Caddyfile:ro
     depends_on:
-      - db
-      - redis
+      web:
+        condition: service_healthy
+      realtime:
+        condition: service_healthy
+    restart: unless-stopped
+
+  web:
+    build:
+      context: .
+      target: app
+    image: ams:latest
+    environment: *app-env
+    volumes:
+      - storage:/var/www/html/storage
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # Async Server-Sent Events: one PHP process, thousands of connections.
+  realtime:
+    build:
+      context: .
+      target: app
+    image: ams:latest
+    command: ["php", "bin/ams", "realtime:serve"]
+    environment:
+      REDIS_HOST: redis
+      REALTIME_LISTEN: 0.0.0.0:8090
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8090/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+    depends_on:
+      web:
+        condition: service_started
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
 
   db:
-    image: mariadb
+    image: mariadb:11.4
+    environment:
+      MARIADB_DATABASE: ${DB_NAME:-ams}
+      MARIADB_USER: ${DB_USER:-ams}
+      MARIADB_PASSWORD: ${DB_PASSWORD:-ams-local-dev}
+      MARIADB_RANDOM_ROOT_PASSWORD: "yes"
     volumes:
       - db_data:/var/lib/mysql
-      - ./mysql:/docker-entrypoint-initdb.d
-    environment:
-      MYSQL_ROOT_PASSWORD: rootpassword
-      MYSQL_DATABASE: advanced_messaging_system
-      MYSQL_USER: bakill3
-      MYSQL_PASSWORD: 12345
-    ports:
-      - "3307:3306"
-
-  phpmyadmin:
-    image: phpmyadmin/phpmyadmin
-    depends_on:
-      - db
-    ports:
-      - "8083:80"
-    environment:
-      PMA_HOST: db
-      PMA_PORT: 3306
-      MYSQL_ROOT_PASSWORD: rootpassword
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 10s
+    restart: unless-stopped
 
   redis:
-    image: redis
+    image: redis:7.4-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  # Run the PHPUnit suite against the real database and Redis:
+  #   docker compose --profile test run --rm test
+  test:
+    profiles: ["test"]
+    build:
+      context: .
+      target: test
+    environment:
+      <<: *app-env
+      APP_KEY: base64:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=
+      RANDOMORG_API_KEY: ""
+      AMS_STORAGE: /tmp/ams-test-storage
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  # Optional database browser:  docker compose --profile tools up -d phpmyadmin
+  phpmyadmin:
+    profiles: ["tools"]
+    image: phpmyadmin:5
+    environment:
+      PMA_HOST: db
     ports:
-      - "6379:6379"
+      - "8081:80"
+    depends_on:
+      - db
 
 volumes:
   db_data:
+  redis_data:
+  storage:
