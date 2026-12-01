@@ -1,0 +1,159 @@
+# AMS protocol, version 2
+
+This document specifies exactly what AMS clients and the server exchange. The reference
+implementations are [`src/Crypto/Protocol.php`](../src/Crypto/Protocol.php) (PHP, used for
+verification, seeding and tests) and [`public/assets/crypto.js`](../public/assets/crypto.js)
+(browser). Both are built on libsodium and are byte-for-byte compatible.
+
+Notation: `‖` is concatenation, strings are UTF-8, `b64` is standard base64.
+
+## 1. Accounts (zero-knowledge)
+
+On registration the browser:
+
+1. Draws a 16-byte `salt` and stretches the password:
+   `out = Argon2id13(password, salt, ops = 2, mem = 64 MiB, len = 64)`.
+2. Splits `out` into `auth_key = out[0..32]` and `unlock_key = out[32..64]`.
+3. Generates an X25519 key pair (`crypto_box_keypair`) and an Ed25519 key pair (`crypto_sign_keypair`).
+4. Encrypts the secret keys:
+   `identity = nonce₂₄ ‖ XChaCha20-Poly1305(box_sk ‖ sign_sk, ad = "ams:identity:v2:{username}", unlock_key)`.
+5. Sends `username, auth_key, salt, ops, mem, box_pk, sign_pk, identity`.
+
+The server stores `Argon2id(b64(auth_key))`, the public keys and the encrypted identity.
+It never receives the password or `unlock_key`, so it cannot open the identity.
+
+Login: `GET /api/auth/params?username=` returns `salt, ops, mem`. For unknown usernames the
+server returns a stable decoy salt (`BLAKE2b(master, "decoy-salt:" ‖ username)`), so the
+endpoint does not reveal which accounts exist. The browser derives `auth_key`, posts it,
+receives the encrypted identity and opens it locally with `unlock_key`.
+
+The unlocked identity lives only in the tab's `sessionStorage`.
+
+### Passkeys
+
+WebAuthn credentials are discoverable and require user verification. When the
+authenticator supports the PRF extension, the browser evaluates PRF on a fixed salt and
+stores a second copy of the identity:
+`identity_pk = nonce ‖ XChaCha20-Poly1305(box_sk ‖ sign_sk, ad = "ams:identity-passkey:v2:{username}", BLAKE2b-256(prf, key = "ams:prf-wrap:v2"))`.
+Signing in with that passkey both authenticates and unlocks the keys.
+
+## 2. Entropy: signed atmospheric noise
+
+The server fetches batches from random.org's Signed API:
+
+```json
+{ "method": "generateSignedBlobs",
+  "params": { "n": 1, "size": 8192, "format": "base64",
+              "userData": { "app": "AMS", "purpose": "conversation key seeds", "chunk_bytes": 32 } } }
+```
+
+Each response carries a `random` object (data, `serialNumber`, `completionTime`, the
+`userData` commitment, ...) and `signature` = RSA-4096 PKCS#1 v1.5 over SHA-512 of the
+`random` object serialised as JSON without escaped slashes (identical to
+`JSON.stringify` output). Every batch is stored verbatim in the public ledger
+(`GET /api/ledger`, `/ledger`). Its 1024 bytes are split into 32 chunks of 32 bytes,
+queued in Redis and handed out exactly once.
+
+A **draw** (`POST /api/entropy/draw`) returns `{draw_id, source, serial, index, random, signature}`.
+The browser **must**:
+
+1. Verify `signature` over `random` with random.org's pinned public key
+   (certificate SHA-256 `A2:F2:16:42:…:B7:20:33:51`, from `https://api.random.org/server.crt`).
+2. Check `random.method == "generateSignedBlobs"`, `random.userData.app == "AMS"` and `random.serialNumber == serial`.
+3. Take `noise = base64decode(random.data[0])[32·index .. 32·index + 32]`.
+
+If random.org is unavailable the draw has `source = "local"` and no noise.
+
+## 3. Conversation keys and epochs
+
+```
+key = BLAKE2b-256("ams:key-mix:v2\0" ‖ noise ‖ random_bytes(32))
+```
+
+The 32 local bytes never leave the creator's browser, so knowing the noise (it is
+public) reveals nothing about the key. The key is sealed separately to every member:
+`sealed = crypto_box_seal(key, member.box_pk)` (X25519 + XSalsa20-Poly1305).
+
+Before sealing, the client verifies each recipient's keys against the transparency log
+(§6) and refuses to encrypt to keys that are not in it.
+
+A key is valid for one **epoch**. A new epoch (`POST /api/conversations/{id}/epochs`) is
+started:
+
+- when someone joins: newcomers only receive the new key, so they cannot read history;
+- when someone leaves: the server sets `rotation_required` and rejects new messages until
+  a remaining member rotates to a key the leaver never had;
+- on schedule (every 500 messages or 7 days by default) and on demand.
+
+The server checks that a rotation seals the key to *exactly* the current members and
+records the draw (serial, chunk) that seeded the epoch.
+
+## 4. Messages
+
+```
+payload    = JSON {v: 2, id, ts, text, att?: [{id, name, type, size, epoch}]}
+padded     = payload ‖ 0x80 ‖ 0x00…   (ISO/IEC 7816-4, to 256 / 1024 / 4096 / 16384 / 65536 bytes)
+ad         = "ams:msg:v2:{conversation_id}:{epoch}:{sender_id}"
+ciphertext = XChaCha20-Poly1305(padded, ad, nonce₂₄, key)
+signature  = Ed25519.sign(sender.sign_sk, "ams:sig:v2:{conversation_id}:{epoch}:{sender_id}:" ‖ nonce ‖ ciphertext)
+```
+
+The server verifies the signature against the sender's registered Ed25519 key and
+rejects anything else, then stores and relays `{nonce, ciphertext, signature}`. Recipients
+verify the signature again before decrypting. The associated data and the signed prefix
+bind every message to its conversation, epoch and sender, so it cannot be replayed
+elsewhere or re-attributed.
+
+## 5. Attachments
+
+```
+blob = nonce₂₄ ‖ XChaCha20-Poly1305(file, ad = "ams:file:v2:{conversation_id}:{epoch}:{file_id}", key)
+```
+
+`file_id` is 16 random bytes (hex), chosen by the client. The server stores the blob and
+only serves it to conversation members. File names and types travel inside the
+encrypted message payload.
+
+## 6. Key transparency
+
+Every key binding is appended to a Merkle log (RFC 9162):
+
+```
+payload   = JSON {v: 1, type: "identity", user_id, username, box_public, sign_public, logged_at}
+leaf      = SHA-256(0x00 ‖ payload)
+node      = SHA-256(0x01 ‖ left ‖ right)
+tree head = {tree_size, root_hash, timestamp, signature = Ed25519(log_sk, "ams:sth:v1:{size}:{root}:{timestamp}")}
+```
+
+`GET /api/transparency/audit?from=N&users=…` returns, in one consistent snapshot, the
+signed head, a consistency proof from size `N`, and inclusion proofs for the requested
+users. Clients:
+
+1. verify the head signature and pin the log key on first use;
+2. remember the last verified `(size, root)` and require a valid consistency proof to any
+   newer head, so the log can only grow;
+3. verify inclusion of every key they encrypt to;
+4. check every log entry for their *own* account matches their keys, which detects a
+   server that tries to register a key on their behalf.
+
+The full log is public (`GET /api/transparency/entries`, `/transparency`) for external
+monitors.
+
+## 7. Realtime events
+
+Each user has a Redis Stream `ams:events:{user}`. Events: `message.created` (the full
+ciphertext envelope), `conversation.created/updated/left` (ids only), `typing`, `read`,
+`presence`. The async server tails `ams:live:*` and replays from `Last-Event-ID`; every
+SSE frame (including heartbeats) carries the cursor id, so reconnects resume without gaps.
+
+## 8. Known limitations
+
+- **No per-message forward secrecy.** Keys rotate per epoch, not per message, and an
+  identity key compromise exposes the epoch keys sealed to it. MLS (RFC 9420) is the
+  planned upgrade.
+- **Web delivery.** The server serves the JavaScript that does the cryptography. Subresource
+  Integrity protects against tampering in transit, not against a malicious server.
+- **Metadata.** The server sees who talks to whom and when. Padding hides message length,
+  not timing.
+- **Log monitoring.** Clients audit the log themselves; there is no independent gossip
+  network of monitors yet.

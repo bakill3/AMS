@@ -1,98 +1,240 @@
-# Advanced Messaging System (AMS) 🚀
+<div align="center">
 
-## Introduction 🌟
+<img src="public/assets/logo.svg" width="84" height="84" alt="AMS logo">
 
-Welcome to AMS - a cutting-edge messaging system that combines the thrill of real-time communication with the security only true randomness can provide. Using atmospheric noise encryption powered by random.org, AMS stands as a bastion of privacy and reliability in the digital communication space.
+# AMS: Atmospheric Messaging System
 
-## Theoretical Background 📚
+End-to-end encrypted chat where every conversation key is seeded with atmospheric noise from random.org, and your browser checks random.org's signature on that noise before using it.
 
-### Unleashing the Power of True Randomness 🌀
+[![CI](https://github.com/bakill3/AMS/actions/workflows/ci.yml/badge.svg)](https://github.com/bakill3/AMS/actions/workflows/ci.yml)
+![PHP](https://img.shields.io/badge/PHP-8.2%20%7C%208.3%20%7C%208.4-777BB4?logo=php&logoColor=white)
+![PHPStan](https://img.shields.io/badge/PHPStan-level%208-2a9d8f)
+![libsodium](https://img.shields.io/badge/crypto-libsodium-0ea5e9)
+[![License: MIT](https://img.shields.io/badge/license-MIT-e879f9)](LICENSE.md)
 
-Atmospheric noise, derived from natural and chaotic processes, is unpredictable and perfect for secure data encryption. Unlike deterministic pseudo-random generators, AMS's use of true randomness ensures that each message is shielded by the laws of nature, providing a level of security that is virtually unbreakable.
+<img src="docs/hero.png" alt="AMS on desktop and mobile" width="100%">
 
-Read more about this on [Notion](https://diligent-raisin-dca.notion.site/Unleashing-a-New-Era-of-Secure-Communication-7316b243021d42bebe126c603bca5106).
+</div>
 
-### A New Frontier in Digital Security 🔐
+## Why I built this
 
-AMS leverages this true randomness to offer a messaging system where each communication is a fortress. It is a pioneering application that not only secures information but does so with the elegance of simplicity and the power of nature.
+I started AMS in 2024 with one idea: use random.org's atmospheric noise (radio static from receivers tuned between stations) to generate encryption keys for a chat app. That first version never really worked, and the "encryption" was a character shift.
 
-## Technical Stack Overview 🛠️
+Version 2 is a rewrite. The noise idea is still the core, but I wanted it to mean something, so random.org's Signed API now signs every batch and the browser verifies that signature before mixing the noise into a key. Anyone can check where the randomness came from. Everything else is built around that: end-to-end encryption, a public log of every key, and a server that only ever handles ciphertext.
 
-Here's a peek at the powerful tools behind AMS:
+## Demo
 
-- **PHP 8.1**: Robust and dynamic server-side scripting.
-- **Apache**: High-performance HTTP server.
-- **MariaDB**: SQL database that offers high reliability and compatibility.
-- **Redis with PHPRedis**: Advanced key-value store for rapid data handling and caching.
-- **Composer**: Dependable package management.
-- **Docker and Docker Compose**: Essential tools for creating and managing containers, ensuring consistent environments.
-- **Git**: Source control to handle versioning and collaboration.
-- **Random.org**: Employs atmospheric noise to generate true random numbers.
+Two browsers side by side. Bob types, Alice sees the typing indicator and gets the message. Both switch to Cipher view, which shows what the server stores. Then Alice opens the key panel and her browser verifies random.org's RSA-4096 signature on the noise behind their key.
 
-## Key Features 🌈
+<p align="center"><img src="docs/demo.gif" alt="Live demo: end-to-end encrypted chat, cipher view and a verified random.org receipt" width="100%"></p>
 
-- **Atmospheric Noise Encryption**: Utilizes truly random initialization vectors from Random.org for top-tier AES-256-CBC encryption.
-- **Event-Driven Real-Time Messaging**: Powered by Redis, AMS offers swift message delivery that's both efficient and reliable.
-- **Secure User Authentication**: Features up-to-date password hashing and session management protocols to protect user data.
+## How it works
 
-## Security Considerations 🔍
+The browser stretches your password with Argon2id into two keys: one to log in, and one to unlock your private keys. The password itself never reaches the server. Your X25519 and Ed25519 key pairs are generated in the browser and stored on the server only in encrypted form.
 
-- **Robust Encryption**: AMS uses AES-256-CBC encryption, with keys generated from true random sources to guarantee confidentiality.
-- **Safe Data Storage**: Best practices in data handling are employed, including encrypted storage and secure environmental configurations.
-- **Regular Updates**: Keeping software up-to-date is a priority to fend off vulnerabilities.
+Each message is padded to a fixed size bucket, encrypted with XChaCha20-Poly1305 and signed with Ed25519 before it leaves the browser. The server checks the signature, stores the ciphertext and passes it on. It never has a key that could decrypt it.
 
-## Getting Started 🚀
+The server fetches noise in batches from random.org's Signed API. Each batch comes with a serial number, a note saying it is for AMS key seeds, and an RSA-4096 signature, and it is stored unchanged in a [public ledger](#the-public-ledger). Serial numbers increase by one per request, so a batch that was fetched but hidden would leave a gap.
 
-To get your own instance of AMS running:
+Every public key also goes into an append-only Merkle log, following RFC 9162 (the Certificate Transparency design). Before encrypting to someone, the browser checks that their key is in the log. It also checks that the log only grew since its last visit, and that every entry under your own name is a key you created. A key quietly swapped in by the server would fail those checks.
 
-### Installation Guide
+Live updates go through an async ReactPHP server that keeps the Server-Sent Event connections open on a single Redis subscription, so an idle connection doesn't tie up a PHP process. Every event carries a stream ID, so a client that reconnects picks up exactly where it stopped. Caddy sends `/api/stream` to that server and everything else to Apache. I haven't load-tested it yet, so I can't give you a connection count.
 
-1. **Prerequisites**: Ensure Docker, Docker Compose, and Git are installed.
-2. **Clone the Repository**:
-   ```bash
-   git clone https://github.com/bakill3/AMS.git
-   cd AMS```
-3. **Build and Run Containers**:
-    ```bash
-    docker-compose up --build -d```
-4. **Configure Environment**:
-   Set up your `.env` file with the necessary database configurations and API keys to ensure that all components interact correctly.
-   ```plaintext
-   # Example .env configuration
-   DB_HOST=db
-   DB_NAME=ams_database
-   DB_USER=ams_user
-   DB_PASS=ams_password
-   RANDOMORG_API_KEY=your_random_org_api_key_here```
+Groups rotate to a new key whenever someone joins or leaves, so newcomers can't read old messages and people who left can't read new ones. Keys also rotate on a schedule. Files and images are encrypted in the browser before upload. A passkey can sign you in and, in browsers that support the WebAuthn PRF extension, unlock your keys without the password. Every script tag has a Subresource Integrity hash, the CSP allows no inline scripts, and the app makes no third-party requests.
 
-## Roadmap 🛣️
+## Quick start
 
-Future enhancements planned for AMS include:
-- **Responsive Web Design**: Implementing frameworks like React or Vue.js to improve user interface responsiveness and interactivity.
-- **Group Chat Functionality**: Adding features to allow multiple users to communicate in a single session.
-- **File Transfer Support**: Enabling secure file sharing within conversations.
-- **Two-Factor Authentication (2FA)**: Increasing account security by requiring a second form of identification.
+```bash
+git clone https://github.com/bakill3/AMS.git && cd AMS
+docker compose up -d --build
+```
 
-## Contributing 🤝
+Open http://localhost:8080 and sign in as `alice`, `bob`, `carol` or `dave` with the password `atmospheric`. Open a private window as someone else to chat with yourself.
 
-We welcome contributions from the community! Here's how you can contribute:
-1. **Fork the Project**: Create a copy under your GitHub account.
-2. **Create your Feature Branch**: `git checkout -b feature/AmazingFeature`
-3. **Commit your Changes**: `git commit -m 'Add some AmazingFeature'`
-4. **Push to the Branch**: `git push origin feature/AmazingFeature`
-5. **Open a Pull Request**
+Without a random.org key, browsers use their own randomness only. To seed keys with signed noise, get a free [random.org API key](https://api.random.org/dashboard) with Signed API access:
 
-## License 📜
+```bash
+cp .env.example .env   # set RANDOMORG_API_KEY=...
+docker compose up -d
+```
 
-This project is licensed under the MIT License - see the [LICENSE](https://github.com/bakill3/AMS/blob/develop/LICENSE.md) file for details.
+> Upgrading from v1? The schema changed with end-to-end encryption. Run `docker compose down -v` once (this deletes v1 data).
 
-## Contact 📧
+## Creating a conversation key
 
-- **Gabriel Brandão** - [LinkedIn](https://www.linkedin.com/in/gabriel-brandao-2000-pt/)
-- **Project Link**: [AMS on GitHub](https://github.com/bakill3/AMS)
+```mermaid
+sequenceDiagram
+    autonumber
+    participant R as random.org
+    participant S as AMS server
+    participant A as Alice's browser
+    participant B as Bob's browser
+    S->>R: generateSignedBlobs (userData: "AMS conversation key seeds")
+    R-->>S: noise + serial #N + RSA-4096 signature
+    Note over S: stored verbatim in the public ledger
+    A->>S: draw entropy
+    S-->>A: signed batch #N + chunk index
+    A->>A: verify random.org signature (pinned key)
+    A->>A: key = BLAKE2b(noise ‖ 32 local random bytes)
+    A->>S: audit transparency log: is Bob's key really Bob's?
+    A->>S: key sealed to Alice, key sealed to Bob
+    B->>B: open sealed key with private X25519 key
+    A->>B: padded · XChaCha20-Poly1305 · Ed25519-signed messages
+```
 
-## Acknowledgements 🎉
+The noise is public, since it sits in the ledger. Alice's browser mixes it with 32 random bytes that never leave her device, so neither the server nor random.org can work out the key, but anyone can confirm that signed noise went into it.
 
-- [Random.org](https://www.random.org/) for true randomness.
-- [GitHub Emoji Cheat Sheet](https://www.webpagefx.com/tools/emoji-cheat-sheet) for emojis used in this document.
-- [README Template](https://github.com/othneildrew/Best-README-Template)
+The byte-level details are in [docs/PROTOCOL.md](docs/PROTOCOL.md).
+
+## The public ledger
+
+<table>
+<tr>
+<td width="50%"><img src="docs/screenshots/ledger.jpg" alt="The entropy ledger"></td>
+<td width="50%"><img src="docs/screenshots/transparency.jpg" alt="The key transparency log"></td>
+</tr>
+<tr>
+<td align="center"><sub>/ledger lists every signed random.org batch and verifies each signature in your browser. Filled squares are seeds already used.</sub></td>
+<td align="center"><sub>/transparency lists every public key and recomputes the Merkle root in your browser.</sub></td>
+</tr>
+</table>
+
+Neither page needs an account. You can also check a batch offline:
+
+```bash
+curl -s https://api.random.org/server.crt | openssl x509 -pubkey -noout > randomorg.pub
+# save a batch's "random" JSON and base64-decoded signature from /api/ledger, then:
+openssl dgst -sha512 -verify randomorg.pub -signature sig.bin random.json
+```
+
+## Screenshots
+
+<table>
+<tr>
+<td width="50%"><img src="docs/screenshots/cipher-view.png" alt="Cipher view"></td>
+<td width="50%"><img src="docs/screenshots/key-drawer.png" alt="Conversation key panel"></td>
+</tr>
+<tr>
+<td align="center"><sub>Cipher view: the nonce, padded ciphertext and Ed25519 signature the server stores</sub></td>
+<td align="center"><sub>Key panel: fingerprint, the random.org receipt checked in the browser, safety numbers and log entries</sub></td>
+</tr>
+<tr>
+<td><img src="docs/screenshots/group.png" alt="Group chat with key rotation"></td>
+<td><img src="docs/screenshots/settings.png" alt="Settings with passkeys and safety number"></td>
+</tr>
+<tr>
+<td align="center"><sub>Adding Dave moved the group to key epoch 2, so he can't read anything sent before</sub></td>
+<td align="center"><sub>Settings: safety number, passkeys and transparency status</sub></td>
+</tr>
+<tr>
+<td><img src="docs/screenshots/chat.png" alt="Chat with an encrypted image"></td>
+<td>
+  <table><tr>
+    <td><img src="docs/screenshots/mobile.png" alt="AMS on mobile"></td>
+    <td><img src="docs/screenshots/mobile-cipher.png" alt="Cipher view on mobile"></td>
+  </tr></table>
+</td>
+</tr>
+<tr>
+<td align="center"><sub>An image attachment, encrypted in the browser before upload</sub></td>
+<td align="center"><sub>Mobile</sub></td>
+</tr>
+<tr>
+<td><img src="docs/screenshots/login.jpg" alt="Sign in"></td>
+<td><img src="docs/screenshots/unlock.jpg" alt="Unlock your keys"></td>
+</tr>
+<tr>
+<td align="center"><sub>Sign-in: Argon2id runs in the browser</sub></td>
+<td align="center"><sub>A new tab asks for your password (or a passkey) to decrypt your keys locally</sub></td>
+</tr>
+</table>
+
+## Security model
+
+| Threat | Protected? |
+|---|---|
+| The server operator reading your messages | ✅ It only has ciphertext |
+| Database dump or stolen backup | ✅ Ciphertext, sealed keys, password-encrypted identities |
+| Forged or replayed messages | ✅ Ed25519 signatures + associated data, checked by server and recipients |
+| Server swapping in a fake public key | ✅ Detectable via key transparency and safety numbers |
+| Weak or lying randomness source | ✅ Signature-checked, then mixed with local randomness |
+| Ex-members reading new messages / newcomers reading old | ✅ Key epochs rotate on every membership change |
+| A compromised device, or a server shipping malicious JavaScript | ❌ Inherent to web apps; a signed desktop client is on the roadmap |
+| Past messages after a stolen identity key | ❌ No per-message forward secrecy yet; MLS is on the roadmap |
+
+AMS is not as secure as Signal, which has the Double Ratchet, sealed sender, native apps and years of independent audits. AMS hasn't been audited at all. Where it does something Signal doesn't is that you can check where the randomness behind your keys came from. More in [SECURITY.md](SECURITY.md).
+
+## What you could use it for
+
+I mostly built it to learn applied cryptography properly. It's about 7,000 lines of PHP and JavaScript, small enough to read end to end, and it covers password-based key derivation, sealed boxes, authenticated encryption, signatures, Merkle proofs, key rotation and WebAuthn PRF, with tests for each.
+
+Beyond that:
+
+- a self-hosted chat for a team or family that doesn't want a third party able to read anything
+- groups that may later need to show how their keys were made, using the signed batches and the public ledger as the record
+- a starting point for the ledger pattern itself (signed batches, a stated purpose, serial-gap checks, verification in the browser), which applies wherever randomness has to be provable, such as raffles or sampling
+- a base for experiments such as adding MLS or sealed sender, or pointing an outside monitor at the transparency log
+
+## Project layout
+
+```
+public/assets/            Browser client (vanilla ES modules, no build step)
+  crypto.js               The protocol: Argon2id, X25519, XChaCha20-Poly1305, Ed25519, random.org verification
+  transparency.js         RFC 9162 inclusion & consistency proof verification
+  app.js · auth.js        Chat UI · zero-knowledge sign-in/up · passkeys.js · vault.js
+src/
+  Crypto/Protocol.php     PHP reference implementation of the same protocol
+  Entropy/                Signed random.org client · Redis noise pool · public ledger
+  Transparency/           Merkle tree (RFC 9162) · signed append-only key log
+  Chat/ChatService.php    The relay: membership, epochs, signature checks, never plaintext
+  Auth/                   Zero-knowledge accounts · WebAuthn passkeys
+  Realtime/               Redis Streams event bus · async ReactPHP SSE server
+  Http/ · Controllers/    Tiny framework-free kernel, router, CSRF, sessions
+docker/                   Apache · Caddy · PHP config · entrypoint
+tests/                    Unit · integration (real MariaDB + Redis) · e2e protocol smoke test
+```
+
+In Docker, Caddy sits in front of Apache with PHP 8.3 (the app) and the ReactPHP server (live updates), with MariaDB and Redis behind them.
+
+## Development and tests
+
+```bash
+docker compose --profile test run --rm test                    # PHPUnit: unit + integration
+docker compose exec web php tests/e2e/smoke.php http://proxy   # protocol-level end-to-end test
+vendor/bin/phpstan analyse                                     # static analysis, level 8
+```
+
+The PHPUnit suite has 41 tests and 2,375 assertions. Most of those assertions come from checking Merkle inclusion and consistency proofs for every tree size up to 33. The rest try to break the server: forged signatures, messages replayed into another conversation or epoch, keys sealed to the wrong members, sending on a stale key after someone left, and fetching another conversation's attachments.
+
+`tests/e2e/smoke.php` is a small client that speaks the real protocol over HTTP. It registers two users, opens a conversation, sends a signed message, confirms a forged one is rejected, and replays the event stream. CI runs PHPUnit on PHP 8.2 to 8.4, PHPStan at level 8, and the smoke test against the full Docker stack. While building the UI I also drove it in Chrome with Playwright, but those scripts aren't in the repo.
+
+<details>
+<summary>Configuration</summary>
+
+| Variable | Default | Description |
+|---|---|---|
+| `RANDOMORG_API_KEY` | (empty) | random.org key with Signed API access; enables signed noise and the ledger |
+| `APP_KEY` | auto | Server secret (signs the transparency log, derives decoy salts). Protects no messages |
+| `ENTROPY_REFILL_BYTES` | `1024` | Noise per random.org request (32 key seeds) |
+| `ROTATE_EVERY_MESSAGES` / `ROTATE_EVERY_SECONDS` | `500` / `604800` | Scheduled key rotation |
+| `WEBAUTHN_RP_ID` | request host | Passkey relying-party ID |
+| `SEED_DEMO` | `true` | Demo users alice / bob / carol / dave |
+| `STREAM_SECONDS`, `STREAM_RETRY_MS` | `25`, `2000` | Fallback PHP SSE stream (when not using the realtime server) |
+| `AMS_PORT` | `8080` | Published port |
+
+</details>
+
+## Next
+
+- MLS (RFC 9420), for forward secrecy on every message instead of every key epoch
+- a signed desktop client (Tauri), so the server can't change the code that does the cryptography
+- outside monitors for the transparency log
+- sealed sender, so the server can't see who sent each message
+- reproducible builds
+- a real load test of the realtime server
+
+## License
+
+MIT © Gabriel Brandão. See [LICENSE.md](LICENSE.md).
+
+<sub>Randomness from <a href="https://www.random.org/">random.org</a>. Cryptography from <a href="https://doc.libsodium.org/">libsodium</a> and <a href="https://github.com/jedisct1/libsodium.js">libsodium.js</a>. Merkle proofs follow <a href="https://www.rfc-editor.org/rfc/rfc9162">RFC 9162</a>.</sub>
