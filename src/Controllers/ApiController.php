@@ -68,6 +68,7 @@ final class ApiController extends Controller
         return Response::json([
             'head' => $head,
             'witnesses' => $log->witnessed(),
+            'witness_keys' => $log->witnessKeys(),
             'consistency' => $from !== null && $from > 0 && $from <= $head['tree_size'] ? $log->consistency($from) : null,
             'entries' => (object) $entries,
         ]);

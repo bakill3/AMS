@@ -156,12 +156,16 @@ switch ($command) {
         };
         do {
             try {
+                $reply = $fetch('/api/transparency/head');
                 /** @var array{tree_size: int, root_hash: string, timestamp: int, signature: string, log_public_key: string} $head */
-                $head = $fetch('/api/transparency/head')['head'];
+                $head = $reply['head'];
                 $cosignature = $witness->observe($head, $page);
                 file_put_contents($state, $witness->toState(), LOCK_EX);
+                /** @var list<array{public_key: string, tree_size: int, root_hash: string, signature: string}> $peers */
+                $peers = is_array($reply['witnesses'] ?? null) ? array_values($reply['witnesses']) : [];
+                $agree = $witness->crossCheck($peers);
                 (new CurlTransport())->postRaw($url . '/api/transparency/cosign', $cosignature, 10.0);
-                $say(sprintf('[%s] cosigned size %d root %s…', date('H:i:s'), $cosignature['tree_size'], substr($cosignature['root_hash'], 0, 12)));
+                $say(sprintf('[%s] cosigned size %d root %s… (%d other witness%s agree)', date('H:i:s'), $cosignature['tree_size'], substr($cosignature['root_hash'], 0, 12), $agree, $agree === 1 ? '' : 'es'));
             } catch (WitnessAlarm $e) {
                 // Loud and permanent: a witness that keeps cosigning after this is worthless.
                 $fail('ALARM: ' . $e->getMessage() . ' Stop trusting this log until someone explains it.');

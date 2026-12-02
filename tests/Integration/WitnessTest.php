@@ -79,6 +79,40 @@ final class WitnessTest extends IntegrationTestCase
         $log->cosign($witness->publicKey(), $cosig['tree_size'], str_repeat('00', 32), base64_decode($cosig['signature']));
     }
 
+    public function testWitnessesCrossCheckEachOtherThroughTheLog(): void
+    {
+        $app = $this->appWithDatabase();
+        $this->makeUser('wt_gossip');
+        $a = Witness::fresh();
+        $b = Witness::fresh();
+        $log = new TransparencyLog($app->pdo(), $app->vault()->derive('transparency-log-signing-key'), [$a->publicKey(), $b->publicKey()]);
+
+        $cosigA = $this->observe($a, $log);
+        $log->cosign($a->publicKey(), $cosigA['tree_size'], $cosigA['root_hash'], base64_decode($cosigA['signature']));
+        // Grow the log through the same instance; it caches its leaves.
+        $log->append(1, 'wt_gossip_more', random_bytes(32), random_bytes(32));
+        $this->observe($b, $log);
+
+        // B is ahead of A; A's claim covers a prefix B can recompute, so B confirms it.
+        self::assertSame(1, $b->crossCheck($log->witnessed()));
+        // A has not caught up to B's size yet, so A has nothing to compare and raises nothing.
+        $cosigB = $this->observe($b, $log);
+        $log->cosign($b->publicKey(), $cosigB['tree_size'], $cosigB['root_hash'], base64_decode($cosigB['signature']));
+        self::assertSame(0, $a->crossCheck($log->witnessed()));
+        $this->observe($a, $log);
+        self::assertSame(1, $a->crossCheck($log->witnessed()));
+
+        // A peer that signed a different root at a size we hold is a split view. The
+        // server cannot forge this (it lacks B's key), only B's own honest signature counts.
+        $lie = bin2hex(MerkleTree::root([MerkleTree::leafHash('another history')]));
+        $signedLie = base64_encode(sodium_crypto_sign_detached(Witness::message(1, $lie), sodium_crypto_sign_secretkey(sodium_crypto_sign_seed_keypair(base64_decode(json_decode($b->toState(), true)['seed'])))));
+        $unsignedLie = ['public_key' => base64_encode($b->publicKey()), 'tree_size' => 1, 'root_hash' => $lie, 'signature' => base64_encode(random_bytes(64))];
+        self::assertSame(0, $a->crossCheck([$unsignedLie]), 'a claim without a valid signature is ignored');
+
+        $this->expectException(WitnessAlarm::class);
+        $a->crossCheck([['public_key' => base64_encode($b->publicKey()), 'tree_size' => 1, 'root_hash' => $lie, 'signature' => $signedLie]]);
+    }
+
     public function testWitnessRaisesTheAlarmOnASplitView(): void
     {
         $app = $this->appWithDatabase();

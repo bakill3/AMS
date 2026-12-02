@@ -88,6 +88,48 @@ final class Witness
     }
 
     /**
+     * Gossip, relayed by the log itself: the head endpoint carries every other witness's
+     * latest cosignature. Each one is a signed claim "at size N the root was R". Our own
+     * leaves give us the root at N, so a claim that disagrees means the server showed
+     * that witness a different history than it showed us. The server cannot forge a
+     * claim (it lacks the peer's key); it can only withhold one, which the client
+     * quorum catches.
+     *
+     * @param list<array{public_key: string, tree_size: int, root_hash: string, signature: string}> $peers
+     * @return int how many peers' claims our copy of the log confirms
+     *
+     * @throws WitnessAlarm when a peer with a valid signature saw a different root
+     */
+    public function crossCheck(array $peers): int
+    {
+        $agree = 0;
+        foreach ($peers as $peer) {
+            $key = base64_decode($peer['public_key'], true);
+            $signature = base64_decode($peer['signature'], true);
+            if ($key === false || $key === '' || $key === $this->publicKey() || $signature === false || $signature === '') {
+                continue;
+            }
+            if (!sodium_crypto_sign_verify_detached($signature, self::message($peer['tree_size'], $peer['root_hash']), $key)) {
+                continue; // not a real claim by that peer; nothing to compare
+            }
+            if ($peer['tree_size'] < 1 || $peer['tree_size'] > count($this->leaves)) {
+                continue; // ahead of us; we will compare once we catch up
+            }
+            if (bin2hex(MerkleTree::root(array_slice($this->leaves, 0, $peer['tree_size']))) !== $peer['root_hash']) {
+                throw new WitnessAlarm(sprintf(
+                    'Split view: witness %s… saw root %s… at size %d, this witness saw a different tree there.',
+                    substr($peer['public_key'], 0, 12),
+                    substr($peer['root_hash'], 0, 12),
+                    $peer['tree_size'],
+                ));
+            }
+            $agree++;
+        }
+
+        return $agree;
+    }
+
+    /**
      * Check a signed head against our own copy of the log and cosign it.
      *
      * @param array{tree_size: int, root_hash: string, timestamp: int, signature: string, log_public_key: string} $head

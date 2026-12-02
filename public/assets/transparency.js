@@ -77,7 +77,7 @@ export async function audit(sodium, api, userIds) {
 
   const q = new URLSearchParams({ users: [...new Set(userIds)].join(',') });
   if (pinned?.size) q.set('from', String(pinned.size));
-  const { head, consistency, entries, witnesses = [] } = await api(`/api/transparency/audit?${q}`);
+  const { head, consistency, entries, witnesses = [], witness_keys: witnessKeys = [] } = await api(`/api/transparency/audit?${q}`);
 
   const logKey = sodium.from_base64(head.log_public_key, sodium.base64_variants.ORIGINAL);
   const signed = enc.encode(`ams:sth:v1:${head.tree_size}:${head.root_hash}:${head.timestamp}`);
@@ -98,7 +98,19 @@ export async function audit(sodium, api, userIds) {
   // log. A valid cosignature plus a consistency proof up to the current head means the
   // tree this client sees extends one an outsider has seen: a split view would need
   // the server to fork history after the witnessed size, and the proof forbids that.
-  const seenBy = await witnessed(sodium, head, witnesses, problems);
+  //
+  // The set of witnesses is pinned the first time we see it and may only grow. A server
+  // that wants to drop an inconvenient witness would have to do it before this client's
+  // first visit. A majority of the pinned set must have cosigned a prefix of this head.
+  const pinnedWitnesses = new Set([...(pinned?.witnesses ?? []), ...witnessKeys]);
+  for (const k of pinned?.witnesses ?? []) {
+    if (!witnessKeys.includes(k)) problems.push(`The deployment no longer lists witness ${k.slice(0, 12)}…`);
+  }
+  const seenBy = await witnessed(sodium, head, witnesses.filter((w) => pinnedWitnesses.has(w.public_key)), problems);
+  const quorum = Math.floor(pinnedWitnesses.size / 2) + 1;
+  if (pinnedWitnesses.size && seenBy < quorum) {
+    problems.push(`Only ${seenBy} of ${pinnedWitnesses.size} witnesses have confirmed this log (need ${quorum}).`);
+  }
 
   // Two kinds of entry share the log: `identity` binds an account to its X25519 and
   // Ed25519 keys; `device` binds one MLS signature key to the account. Keep them apart
@@ -125,11 +137,11 @@ export async function audit(sodium, api, userIds) {
 
   if (problems.length === 0) {
     try {
-      localStorage.setItem('ams.transparency', JSON.stringify({ size: head.tree_size, root: head.root_hash, logKey: head.log_public_key }));
+      localStorage.setItem('ams.transparency', JSON.stringify({ size: head.tree_size, root: head.root_hash, logKey: head.log_public_key, witnesses: [...pinnedWitnesses] }));
     } catch { /* storage unavailable */ }
   }
 
-  return { ok: problems.length === 0, size: head.tree_size, problems, witnesses: seenBy, keys, devices };
+  return { ok: problems.length === 0, size: head.tree_size, problems, witnesses: seenBy, witnessTotal: pinnedWitnesses.size, keys, devices };
 }
 
 async function witnessed(sodium, head, witnesses, problems) {

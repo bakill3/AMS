@@ -3,6 +3,30 @@
 Newest first. Each entry says what was built, how it was verified, and what it
 did not do. ROADMAP.md has the status of every roadmap item.
 
+## 2026-12-03: Witness gossip and client quorum
+
+**Built.** Witnesses now cross-check each other: on every pass a witness reads the
+other witnesses' cosignatures from the head endpoint, verifies each one with the
+peer's own key, recomputes its root at the peer's size and stops with an alarm if
+the roots differ. The head and audit endpoints list the trusted witness keys; the
+client pins that set next to the log key, reports a pinned witness that
+disappears, and demands a majority of pinned witnesses with a valid cosignature
+and a consistency proof to the current head before the trust bar says the keys
+are verified. The bar reads `K/N witnesses`; the public transparency page lists
+every trusted witness, cosigned or not, and the quorum it would take.
+
+**Verified.** PHPUnit 66 tests / 2,560 assertions on `ams_test`, including a
+new test where two witnesses confirm each other through the log, an unsigned
+claim is ignored, and a correctly signed claim for a different root raises the
+alarm. PHPStan level 8 clean. Both browser scenarios pass locally (15 and 16
+steps) against a server with one configured witness that had just cosigned the
+live head.
+
+**Not done.** With a single witness the quorum is one, so this only means
+something once a second party runs `bin/ams transparency:witness` against the
+deployment. Gossip goes through the server; a witness-to-witness channel that
+the server cannot withhold is not built.
+
 ## 2026-12-03: Protocol pinning, cryptographic revocation, device sync
 
 **Built.** A conversation is pinned to its protocol: the server refuses v3

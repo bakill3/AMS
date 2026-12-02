@@ -70,7 +70,7 @@ final class PublicController extends Controller
     {
         $log = $this->app->transparency();
 
-        return Response::json(['head' => $log->head(), 'witnesses' => $log->witnessed()])->withHeader('Access-Control-Allow-Origin', '*');
+        return Response::json(['head' => $log->head(), 'witnesses' => $log->witnessed(), 'witness_keys' => $log->witnessKeys()])->withHeader('Access-Control-Allow-Origin', '*');
     }
 
     /** A witness posts its cosignature of a head it has verified against its own copy of the log. */
