@@ -106,7 +106,7 @@ final class ChatService
     }
 
     /**
-     * Start a new key epoch - after someone left, on a schedule, or to add members.
+     * Start a new key epoch: after someone left, on a schedule, or to add members.
      *
      * @param array<string, string> $sealedKeys
      * @param list<string>          $addUsernames
@@ -163,7 +163,7 @@ final class ChatService
      *
      * @return array<string, mixed> the stored envelope
      */
-    public function send(int $userId, int $conversationId, int $epoch, string $nonce, string $ciphertext, string $signature): array
+    public function send(int $userId, int $conversationId, int $epoch, int $counter, string $nonce, string $ciphertext, string $signature): array
     {
         $conversation = $this->requireMembership($userId, $conversationId);
 
@@ -180,12 +180,24 @@ final class ChatService
             throw new HttpError(422, 'Ciphertext has an invalid size.');
         }
 
+        if ($counter !== $this->messages->nextCounter($conversationId, $epoch, $userId)) {
+            throw new HttpError(409, 'Message counter out of sequence. Reload and try again.');
+        }
+
         $sender = $this->users->findById($userId) ?? throw new HttpError(401, 'Unknown sender.');
-        if (!Protocol::verifySignature($conversationId, $epoch, $userId, $nonce, $ciphertext, $signature, base64_decode($sender['sign_public']))) {
+        if (!Protocol::verifySignature($conversationId, $epoch, $userId, $counter, $nonce, $ciphertext, $signature, base64_decode($sender['sign_public']))) {
             throw new HttpError(422, 'The message signature does not verify.');
         }
 
-        $row = $this->messages->create($conversationId, $epoch, $userId, $nonce, $ciphertext, $signature);
+        try {
+            $row = $this->messages->create($conversationId, $epoch, $userId, $counter, $nonce, $ciphertext, $signature);
+        } catch (\PDOException $e) {
+            // Two tabs of the same account raced; the unique key caught it.
+            if ($e->getCode() === '23000') {
+                throw new HttpError(409, 'Message counter out of sequence. Reload and try again.');
+            }
+            throw $e;
+        }
         $this->conversations->markRead($conversationId, $userId, (int) $row['id']);
 
         $envelope = MessageRepository::envelope($row);
@@ -351,6 +363,8 @@ final class ChatService
                 'conversation_id' => $id,
                 'epoch' => $row['last_epoch'],
                 'sender_id' => $row['last_sender_id'],
+                'version' => $row['last_version'],
+                'counter' => $row['last_counter'],
                 'nonce' => $row['last_nonce'],
                 'ciphertext' => $row['last_ciphertext'],
                 'signature' => $row['last_signature'],
@@ -364,6 +378,7 @@ final class ChatService
             'title' => $row['title'],
             'created_by' => (int) $row['created_by'],
             'current_epoch' => $currentEpoch,
+            'next_counter' => $this->messages->nextCounter($id, $currentEpoch, $userId),
             'rotation_required' => (int) $row['rotation_required'] === 1,
             'rotation_due' => $rotationDue,
             'members' => $this->conversations->members($id),

@@ -209,7 +209,7 @@ final class ConversationRepository
     {
         $sql = 'SELECT c.id, c.kind, c.title, c.created_by, c.current_epoch, c.rotation_required, c.created_at,
                        me.last_read_message_id AS my_last_read, me.joined_epoch AS my_joined_epoch,
-                       m.id AS last_id, m.epoch AS last_epoch, m.sender_id AS last_sender_id, m.nonce AS last_nonce,
+                       m.id AS last_id, m.epoch AS last_epoch, m.sender_id AS last_sender_id, m.version AS last_version, m.counter AS last_counter, m.nonce AS last_nonce,
                        m.ciphertext AS last_ciphertext, m.signature AS last_signature, m.created_at AS last_created_at,
                        (SELECT COUNT(*) FROM messages mx
                          WHERE mx.conversation_id = c.id AND mx.id > me.last_read_message_id AND mx.sender_id <> me.user_id) AS unread

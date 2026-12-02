@@ -4,23 +4,38 @@ declare(strict_types=1);
 
 namespace Deost\Ams\Repository;
 
+use Deost\Ams\Crypto\Protocol;
 use PDO;
 
 final class MessageRepository
 {
-    private const COLUMNS = 'id, conversation_id, epoch, sender_id, nonce, ciphertext, signature, created_at';
+    private const COLUMNS = 'id, conversation_id, epoch, sender_id, version, counter, nonce, ciphertext, signature, created_at';
 
     public function __construct(private readonly PDO $pdo)
     {
     }
 
-    /** @return array<string, mixed> the stored row */
-    public function create(int $conversationId, int $epoch, int $senderId, string $nonce, string $ciphertext, string $signature): array
+    /**
+     * Store a version 3 envelope. Throws a PDOException (SQLSTATE 23000) when the counter
+     * is already taken, which happens when two tabs of the same user race each other.
+     *
+     * @return array<string, mixed> the stored row
+     */
+    public function create(int $conversationId, int $epoch, int $senderId, int $counter, string $nonce, string $ciphertext, string $signature): array
     {
-        $this->pdo->prepare('INSERT INTO messages (conversation_id, epoch, sender_id, nonce, ciphertext, signature) VALUES (?, ?, ?, ?, ?, ?)')
-            ->execute([$conversationId, $epoch, $senderId, $nonce, $ciphertext, $signature]);
+        $this->pdo->prepare('INSERT INTO messages (conversation_id, epoch, sender_id, version, counter, nonce, ciphertext, signature) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+            ->execute([$conversationId, $epoch, $senderId, Protocol::VERSION, $counter, $nonce, $ciphertext, $signature]);
 
         return $this->find((int) $this->pdo->lastInsertId()) ?? throw new \RuntimeException('Message vanished after insert.');
+    }
+
+    /** The counter the sender's next message in this epoch must carry. */
+    public function nextCounter(int $conversationId, int $epoch, int $senderId): int
+    {
+        $stmt = $this->pdo->prepare('SELECT COALESCE(MAX(counter), 0) + 1 FROM messages WHERE conversation_id = ? AND epoch = ? AND sender_id = ?');
+        $stmt->execute([$conversationId, $epoch, $senderId]);
+
+        return (int) $stmt->fetchColumn();
     }
 
     /** @return array<string, mixed>|null */
@@ -77,7 +92,7 @@ final class MessageRepository
 
     /**
      * @param array<string, mixed> $row
-     * @return array{id: int, conversation_id: int, epoch: int, sender_id: int, nonce: string, ciphertext: string, signature: string, bytes: int, created_at: string}
+     * @return array{id: int, conversation_id: int, epoch: int, sender_id: int, version: int, counter: int, nonce: string, ciphertext: string, signature: string, bytes: int, created_at: string}
      */
     public static function envelope(array $row): array
     {
@@ -86,6 +101,8 @@ final class MessageRepository
             'conversation_id' => (int) $row['conversation_id'],
             'epoch' => (int) $row['epoch'],
             'sender_id' => (int) $row['sender_id'],
+            'version' => (int) $row['version'],
+            'counter' => (int) $row['counter'],
             'nonce' => base64_encode($row['nonce']),
             'ciphertext' => base64_encode($row['ciphertext']),
             'signature' => base64_encode($row['signature']),

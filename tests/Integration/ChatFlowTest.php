@@ -55,25 +55,33 @@ final class ChatFlowTest extends IntegrationTestCase
         self::assertNull($app->entropy()->claim($draw['draw_id'], $alice['id']), 'The draw was consumed.');
 
         // A properly signed message is accepted and decrypts for Bob.
-        $sealed = Protocol::encryptMessage(['text' => 'launch code 0000'], $key, $cid, 1, $alice['id'], $alice['sign_secret']);
-        $envelope = $chat->send($alice['id'], $cid, 1, $sealed['nonce'], $sealed['ciphertext'], $sealed['signature']);
+        $sealed = Protocol::encryptMessage(['text' => 'launch code 0000'], $key, $cid, 1, $alice['id'], 1, $alice['sign_secret']);
+        $envelope = $chat->send($alice['id'], $cid, 1, 1, $sealed['nonce'], $sealed['ciphertext'], $sealed['signature']);
         $row = $app->pdo()->query('SELECT ciphertext FROM messages WHERE id = ' . (int) $envelope['id'])->fetchColumn();
         self::assertStringNotContainsString('launch code', $row);
 
         $history = $chat->history($bob['id'], $cid, null, null)['messages'];
         $last = end($history);
-        self::assertSame('launch code 0000', Protocol::decryptMessage(base64_decode($last['nonce']), base64_decode($last['ciphertext']), $key, $cid, 1, $alice['id'])['text']);
+        self::assertSame('launch code 0000', Protocol::decryptMessage(base64_decode($last['nonce']), base64_decode($last['ciphertext']), $key, $cid, 1, $alice['id'], 1)['text']);
 
         // Forgery: Mallory cannot post as Alice, even with a valid ciphertext.
-        $forged = Protocol::encryptMessage(['text' => 'send money'], $key, $cid, 1, $alice['id'], $mallory['sign_secret']);
-        $this->assertHttpError(422, fn () => $chat->send($alice['id'], $cid, 1, $forged['nonce'], $forged['ciphertext'], $forged['signature']));
+        $forged = Protocol::encryptMessage(['text' => 'send money'], $key, $cid, 1, $alice['id'], 2, $mallory['sign_secret']);
+        $this->assertHttpError(422, fn () => $chat->send($alice['id'], $cid, 1, 2, $forged['nonce'], $forged['ciphertext'], $forged['signature']));
 
         // Replay into another epoch is rejected by the server.
-        $this->assertHttpError(409, fn () => $chat->send($alice['id'], $cid, 2, $sealed['nonce'], $sealed['ciphertext'], $sealed['signature']));
+        $this->assertHttpError(409, fn () => $chat->send($alice['id'], $cid, 2, 1, $sealed['nonce'], $sealed['ciphertext'], $sealed['signature']));
+
+        // Same envelope again, same epoch: the counter is taken, so it is a replay.
+        $this->assertHttpError(409, fn () => $chat->send($alice['id'], $cid, 1, 1, $sealed['nonce'], $sealed['ciphertext'], $sealed['signature']));
+        // Skipping ahead is refused too; the next message must be #2.
+        $third = Protocol::encryptMessage(['text' => 'three'], $key, $cid, 1, $alice['id'], 3, $alice['sign_secret']);
+        $this->assertHttpError(409, fn () => $chat->send($alice['id'], $cid, 1, 3, $third['nonce'], $third['ciphertext'], $third['signature']));
+        self::assertSame(2, $chat->conversation($alice['id'], $cid)['next_counter']);
+        self::assertSame(1, $chat->conversation($bob['id'], $cid)['next_counter'], 'counters are per sender');
 
         // Outsiders see nothing.
         $this->assertHttpError(404, fn () => $chat->history($mallory['id'], $cid, null, null));
-        $this->assertHttpError(404, fn () => $chat->send($mallory['id'], $cid, 1, $sealed['nonce'], $sealed['ciphertext'], $sealed['signature']));
+        $this->assertHttpError(404, fn () => $chat->send($mallory['id'], $cid, 1, 1, $sealed['nonce'], $sealed['ciphertext'], $sealed['signature']));
 
         // Keys must be sealed to exactly the members.
         $draw2 = $app->entropy()->draw($alice['id']);
@@ -88,8 +96,8 @@ final class ChatFlowTest extends IntegrationTestCase
 
         $k1 = Protocol::mixKey(null);
         $cid = $chat->create($alice['id'], 'group', [$bob['username'], $carol['username']], 'Storm Chasers', $app->entropy()->draw($alice['id'])['draw_id'], self::seal($k1, [$alice, $bob, $carol]))['conversation']['id'];
-        $m1 = Protocol::encryptMessage(['text' => 'before dave'], $k1, $cid, 1, $alice['id'], $alice['sign_secret']);
-        $chat->send($alice['id'], $cid, 1, $m1['nonce'], $m1['ciphertext'], $m1['signature']);
+        $m1 = Protocol::encryptMessage(['text' => 'before dave'], $k1, $cid, 1, $alice['id'], 1, $alice['sign_secret']);
+        $chat->send($alice['id'], $cid, 1, 1, $m1['nonce'], $m1['ciphertext'], $m1['signature']);
 
         // Adding Dave starts epoch 2; he gets no key for epoch 1 and no epoch-1 messages.
         $k2 = Protocol::mixKey(null);
@@ -99,18 +107,18 @@ final class ChatFlowTest extends IntegrationTestCase
         self::assertSame([], $chat->history($dave['id'], $cid, null, null)['messages']);
 
         // Stale epoch is refused once the key moved on.
-        $this->assertHttpError(409, fn () => $chat->send($alice['id'], $cid, 1, $m1['nonce'], $m1['ciphertext'], $m1['signature']));
+        $this->assertHttpError(409, fn () => $chat->send($alice['id'], $cid, 1, 1, $m1['nonce'], $m1['ciphertext'], $m1['signature']));
 
         // Carol leaves: nobody may send until the key is rotated away from her.
         $chat->leave($carol['id'], $cid);
-        $m2 = Protocol::encryptMessage(['text' => 'after carol'], $k2, $cid, 2, $bob['id'], $bob['sign_secret']);
-        $this->assertHttpError(409, fn () => $chat->send($bob['id'], $cid, 2, $m2['nonce'], $m2['ciphertext'], $m2['signature']));
+        $m2 = Protocol::encryptMessage(['text' => 'after carol'], $k2, $cid, 2, $bob['id'], 1, $bob['sign_secret']);
+        $this->assertHttpError(409, fn () => $chat->send($bob['id'], $cid, 2, 1, $m2['nonce'], $m2['ciphertext'], $m2['signature']));
 
         $k3 = Protocol::mixKey(null);
         $this->assertHttpError(422, fn () => $chat->rotate($bob['id'], $cid, 2, $app->entropy()->draw($bob['id'])['draw_id'], self::seal($k3, [$alice, $bob, $carol, $dave])), 'cannot seal to the leaver');
         $chat->rotate($bob['id'], $cid, 2, $app->entropy()->draw($bob['id'])['draw_id'], self::seal($k3, [$alice, $bob, $dave]));
-        $m3 = Protocol::encryptMessage(['text' => 'after carol'], $k3, $cid, 3, $bob['id'], $bob['sign_secret']);
-        $chat->send($bob['id'], $cid, 3, $m3['nonce'], $m3['ciphertext'], $m3['signature']);
+        $m3 = Protocol::encryptMessage(['text' => 'after carol'], $k3, $cid, 3, $bob['id'], 1, $bob['sign_secret']);
+        $chat->send($bob['id'], $cid, 3, 1, $m3['nonce'], $m3['ciphertext'], $m3['signature']);
 
         $this->assertHttpError(404, fn () => $chat->history($carol['id'], $cid, null, null));
         self::assertSame([3], array_column($chat->history($dave['id'], $cid, null, null)['messages'], 'epoch'), 'Dave sees only what was sent after he joined.');
@@ -143,8 +151,8 @@ final class ChatFlowTest extends IntegrationTestCase
 
         $key = Protocol::mixKey(null);
         $cid = $app->chat()->create($a['id'], 'direct', [$b['username']], null, $app->entropy()->draw($a['id'])['draw_id'], self::seal($key, [$a, $b]))['conversation']['id'];
-        $s = Protocol::encryptMessage(['text' => 'top secret payload'], $key, $cid, 1, $a['id'], $a['sign_secret']);
-        $app->chat()->send($a['id'], $cid, 1, $s['nonce'], $s['ciphertext'], $s['signature']);
+        $s = Protocol::encryptMessage(['text' => 'top secret payload'], $key, $cid, 1, $a['id'], 1, $a['sign_secret']);
+        $app->chat()->send($a['id'], $cid, 1, 1, $s['nonce'], $s['ciphertext'], $s['signature']);
 
         $events = $app->events()->read($b['id'], $cursor, 100);
         self::assertSame(['conversation.created', 'message.created'], array_column($events, 'type'));

@@ -145,6 +145,7 @@ final class ApiController extends Controller
             $me,
             $this->intParam($params, 'id'),
             (int) $request->input('epoch', 0),
+            (int) $request->input('counter', 0),
             self::binary($request->string('nonce')),
             self::binary($request->string('ciphertext')),
             self::binary($request->string('signature')),

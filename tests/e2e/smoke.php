@@ -167,16 +167,17 @@ $cid = $created['conversation']['id'] ?? 0;
 $check("conversation #{$cid} created (key source: {$draw['draw']['source']})", $status === 201 && $cid > 0, (string) json_encode($created));
 
 $secret = 'smoke secret ' . bin2hex(random_bytes(4)) . ' ⛈️';
-$msg = Protocol::encryptMessage(['v' => 2, 'id' => 'smoke', 'ts' => time(), 'text' => $secret], $key, $cid, 1, $alice['user']['id'], $alice['sign_secret']);
+$msg = Protocol::encryptMessage(['v' => 2, 'id' => 'smoke', 'ts' => time(), 'text' => $secret], $key, $cid, 1, $alice['user']['id'], 1, $alice['sign_secret']);
 [$status, $sent] = $alice['client']->request('POST', "/api/conversations/{$cid}/messages", [
-    'epoch' => 1, 'nonce' => base64_encode($msg['nonce']), 'ciphertext' => base64_encode($msg['ciphertext']), 'signature' => base64_encode($msg['signature']),
+    'epoch' => 1, 'counter' => 1, 'nonce' => base64_encode($msg['nonce']), 'ciphertext' => base64_encode($msg['ciphertext']), 'signature' => base64_encode($msg['signature']),
 ]);
 $check('signed ciphertext accepted', $status === 201, (string) json_encode($sent));
 $check('the server stores no plaintext', !str_contains(json_encode($sent) ?: '', 'smoke secret'));
 
-$forged = Protocol::encryptMessage(['text' => 'forged'], $key, $cid, 1, $alice['user']['id'], $bob['sign_secret']);
+// Bob's first message in this epoch, so counter 1; what should fail is the signature.
+$forged = Protocol::encryptMessage(['text' => 'forged'], $key, $cid, 1, $alice['user']['id'], 1, $bob['sign_secret']);
 [$status] = $bob['client']->request('POST', "/api/conversations/{$cid}/messages", [
-    'epoch' => 1, 'nonce' => base64_encode($forged['nonce']), 'ciphertext' => base64_encode($forged['ciphertext']), 'signature' => base64_encode($forged['signature']),
+    'epoch' => 1, 'counter' => 1, 'nonce' => base64_encode($forged['nonce']), 'ciphertext' => base64_encode($forged['ciphertext']), 'signature' => base64_encode($forged['signature']),
 ]);
 $check('forged signatures are rejected', $status === 422);
 
@@ -186,7 +187,7 @@ $conversation = array_values(array_filter($inbox['conversations'], static fn ($c
 $bobKey = Protocol::openKey(base64_decode($conversation['keys'][0]['sealed_key']), $bob['box_public'], $bob['box_secret']);
 [, $history] = $bob['client']->request('GET', "/api/conversations/{$cid}/messages");
 $env = end($history['messages']);
-$plain = Protocol::decryptMessage(base64_decode($env['nonce']), base64_decode($env['ciphertext']), $bobKey, $cid, 1, $alice['user']['id']);
+$plain = Protocol::decryptMessage(base64_decode($env['nonce']), base64_decode($env['ciphertext']), $bobKey, $cid, 1, $alice['user']['id'], 1);
 $check('recipient decrypts with the key sealed to them', $plain['text'] === $secret && $conversation['unread'] === 1);
 
 // Realtime: the stream replays the event (as ciphertext) after a reconnect.

@@ -3,12 +3,12 @@
 declare(strict_types=1);
 
 /**
- * Demo data: four people, two direct chats and a group - all genuinely end-to-end
+ * Demo data: four people, two direct chats and a group, all end-to-end
  * encrypted with the same protocol the browser uses (src/Crypto/Protocol.php).
  *
  * Runs inside bin/ams with $app in scope. Safe to run repeatedly.
  *
- * Note: a real client derives keys and encrypts in the browser. Only this demo
+ * A real client derives keys and encrypts in the browser. Only this demo
  * seeder does it server-side, because the demo users have no browser yet.
  *
  * @var Deost\Ams\App $app
@@ -72,11 +72,12 @@ $start = static function (int $creator, string $kind, array $usernames, ?string 
 };
 
 $say = static function (int $conversationId, string $key, int $sender, string $text) use ($app, &$identities): void {
+    $counter = $app->messages()->nextCounter($conversationId, 1, $sender);
     $sealed = Protocol::encryptMessage(
         ['v' => 2, 'id' => bin2hex(random_bytes(8)), 'ts' => (int) (microtime(true) * 1000), 'text' => $text],
-        $key, $conversationId, 1, $sender, $identities[$sender]['sign_secret'],
+        $key, $conversationId, 1, $sender, $counter, $identities[$sender]['sign_secret'],
     );
-    $app->chat()->send($sender, $conversationId, 1, $sealed['nonce'], $sealed['ciphertext'], $sealed['signature']);
+    $app->chat()->send($sender, $conversationId, 1, $counter, $sealed['nonce'], $sealed['ciphertext'], $sealed['signature']);
 };
 
 $alice = $createUser('alice', 'Alice Moreau');

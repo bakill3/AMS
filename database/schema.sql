@@ -85,20 +85,36 @@ CREATE TABLE IF NOT EXISTS conversation_keys (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- Messages: client-side ciphertext plus an Ed25519 signature the server verifies.
+-- `counter` is the sender's position within the epoch (1, 2, 3...). It is part of the
+-- authenticated data, so a replayed or reordered message does not decrypt.
 CREATE TABLE IF NOT EXISTS messages (
-    id              BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
-    conversation_id INT UNSIGNED    NOT NULL,
-    epoch           INT UNSIGNED    NOT NULL,
-    sender_id       INT UNSIGNED    NOT NULL,
-    nonce           BINARY(24)      NOT NULL,
-    ciphertext      MEDIUMBLOB      NOT NULL,
-    signature       BINARY(64)      NOT NULL,
-    created_at      DATETIME(3)     NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    id              BIGINT UNSIGNED  NOT NULL AUTO_INCREMENT,
+    conversation_id INT UNSIGNED     NOT NULL,
+    epoch           INT UNSIGNED     NOT NULL,
+    sender_id       INT UNSIGNED     NOT NULL,
+    version         TINYINT UNSIGNED NOT NULL DEFAULT 2 COMMENT 'Envelope format; 2 predates counters',
+    counter         INT UNSIGNED     NOT NULL DEFAULT 0,
+    nonce           BINARY(24)       NOT NULL,
+    ciphertext      MEDIUMBLOB       NOT NULL,
+    signature       BINARY(64)       NOT NULL,
+    created_at      DATETIME(3)      NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
     PRIMARY KEY (id),
     KEY idx_messages_conversation (conversation_id, id),
+    UNIQUE KEY uq_messages_counter (conversation_id, epoch, sender_id, counter),
     CONSTRAINT fk_messages_conversation FOREIGN KEY (conversation_id) REFERENCES conversations (id) ON DELETE CASCADE,
     CONSTRAINT fk_messages_sender FOREIGN KEY (sender_id) REFERENCES users (id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- Upgrade a database created before counters existed. Old rows keep version 2 and get
+-- counters by insertion order so the unique key holds; clients still decrypt them with
+-- the old associated data.
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS version TINYINT UNSIGNED NOT NULL DEFAULT 2 AFTER sender_id;
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS counter INT UNSIGNED NOT NULL DEFAULT 0 AFTER version;
+UPDATE messages m
+  JOIN (SELECT id, ROW_NUMBER() OVER (PARTITION BY conversation_id, epoch, sender_id ORDER BY id) AS n FROM messages) t ON t.id = m.id
+  SET m.counter = t.n
+  WHERE m.counter = 0;
+ALTER TABLE messages ADD UNIQUE KEY IF NOT EXISTS uq_messages_counter (conversation_id, epoch, sender_id, counter);
 
 -- Encrypted file blobs live on disk (storage/attachments); this is their index.
 CREATE TABLE IF NOT EXISTS attachments (
