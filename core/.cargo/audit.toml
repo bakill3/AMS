@@ -1,0 +1,19 @@
+# cargo audit reads Cargo.lock, which lists every crate any feature combination could
+# pull in. The ignores below are either crates that never reach our build or advisories
+# whose fix sits in an upstream major bump we cannot take yet. Revisit each on upgrade.
+[advisories]
+ignore = [
+    # libsqlite3-sys: only behind openmls' optional sqlite storage; we use the memory store.
+    "RUSTSEC-2026-0459",
+    # libcrux-kem 0.0.9 / libcrux-hmac-drbg 0.0.1: lockfile residue of hpke-rs-libcrux,
+    # which openmls_rust_crypto does not enable (cargo tree -i shows no path).
+    "RUSTSEC-2026-0330",
+    "RUSTSEC-2026-0331",
+    "RUSTSEC-2026-0329",
+    # crypto-bigint 0.5 via p256 in openmls_rust_crypto. Only the P-256 suites touch it
+    # and we use none; the fix needs p256 0.14, which waits on openmls.
+    "RUSTSEC-2026-0387",
+    # curve25519-dalek 4.1.3 via openmls_rust_crypto (ed25519/x25519-dalek 2). The bug is
+    # in the AVX-512 backend, which wasm cannot use. vodozemac already sits on 5.1.
+    "RUSTSEC-2026-0620",
+]

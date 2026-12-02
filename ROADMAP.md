@@ -83,7 +83,7 @@ Planned. None started. These need the device-identity and ratchet work first.
 | Browser scenarios (Playwright): v3 flow and MLS flow with three tabs | done (`tests/browser/`, CI job `browser`) |
 | Rust tests (6, covering ratchet properties) | done |
 | Rust and wasm build in CI | done |
-| Dependency advisories (`cargo audit`, `composer audit`, `npm audit`) | done, CI job `audit` |
+| Dependency advisories (`cargo audit`, `composer audit`, `npm audit`) | done, CI job `audit`. `core/.cargo/audit.toml` lists six ignored RustSEC advisories with the reason for each: three are lockfile-only crates our build never compiles, one is crypto-bigint behind the P-256 suites we do not use, one is curve25519-dalek 4 (AVX-512 backend bug, unreachable from wasm) pending an openmls_rust_crypto bump. |
 | SBOM, signed releases | planned |
 | Fuzzing, property tests, formal models | planned |
 | Independent audit | not done. AMS has not been audited. |

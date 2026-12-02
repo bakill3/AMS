@@ -3,6 +3,24 @@
 Newest first. Each entry says what was built, how it was verified, and what it
 did not do. ROADMAP.md has the status of every roadmap item.
 
+## 2026-12-02: Browser scenarios and advisories in CI
+
+**Built.** The two Playwright scripts moved into `tests/browser/` with the
+server URL and browser binary taken from the environment, and a CI job runs
+them against the Docker stack and uploads the screenshots. A second job runs
+`composer audit`, `cargo audit` and `npm audit`.
+
+**Verified.** Both scripts pass from the repo location against the local
+server (16 and 10 steps). composer and npm report nothing. cargo audit found
+six advisories in the lockfile; after reading the dependency tree for each,
+all six are ignored in `core/.cargo/audit.toml` with the reason written next
+to the id. Three of them are crates that are in the lockfile but not in our
+build (sqlite storage, libcrux KEM and DRBG), one is crypto-bigint behind
+P-256 suites we never select, one is the AVX-512 bug in curve25519-dalek 4,
+which wasm cannot reach. The sixth is an unmaintained proc-macro crate with
+no fix. The CI run itself has not happened yet; the jobs were written here
+and checked locally only.
+
 ## 2026-12-02: Hybrid post-quantum MLS
 
 **Built.** The core switched its MLS ciphersuite to
