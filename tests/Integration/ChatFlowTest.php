@@ -160,13 +160,4 @@ final class ChatFlowTest extends IntegrationTestCase
         self::assertSame(base64_encode($s['ciphertext']), $events[1]['data']['message']['ciphertext']);
     }
 
-    private function assertHttpError(int $status, callable $fn, string $message = ''): void
-    {
-        try {
-            $fn();
-            self::fail("Expected HTTP {$status}. {$message}");
-        } catch (HttpError $e) {
-            self::assertSame($status, $e->status, $message . ' ' . $e->getMessage());
-        }
-    }
 }

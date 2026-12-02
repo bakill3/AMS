@@ -6,6 +6,7 @@ namespace Deost\Ams\Tests\Integration;
 
 use Deost\Ams\App;
 use Deost\Ams\Crypto\Protocol;
+use Deost\Ams\Http\HttpError;
 use Deost\Ams\Support\Database;
 use Deost\Ams\Support\Env;
 use PHPUnit\Framework\TestCase;
@@ -64,6 +65,16 @@ abstract class IntegrationTestCase extends TestCase
         }
 
         return $app;
+    }
+
+    protected function assertHttpError(int $status, callable $fn, string $message = ''): void
+    {
+        try {
+            $fn();
+            self::fail("Expected HTTP {$status}. {$message}");
+        } catch (HttpError $e) {
+            self::assertSame($status, $e->status, $message . ' ' . $e->getMessage());
+        }
     }
 
     protected static function uniqueName(string $prefix): string

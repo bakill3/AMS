@@ -9,6 +9,7 @@ use Deost\Ams\Controllers\ApiController;
 use Deost\Ams\Controllers\AuthController;
 use Deost\Ams\Controllers\ChatController;
 use Deost\Ams\Controllers\HealthController;
+use Deost\Ams\Controllers\MlsController;
 use Deost\Ams\Controllers\PublicController;
 use Deost\Ams\Controllers\StreamController;
 use Deost\Ams\Support\Env;
@@ -71,6 +72,18 @@ final class Kernel
             ->post('/api/passkeys/options', [ApiController::class, 'passkeyOptions'], $auth)
             ->post('/api/passkeys', [ApiController::class, 'addPasskey'], $auth)
             ->post('/api/passkeys/{id}/delete', [ApiController::class, 'deletePasskey'], $auth)
+
+            // MLS delivery service: devices, key packages, welcomes, ordered commits
+            ->get('/api/devices', [MlsController::class, 'devices'], $auth)
+            ->post('/api/devices', [MlsController::class, 'registerDevice'], $auth)
+            ->post('/api/devices/{device}/revoke', [MlsController::class, 'revokeDevice'], $auth)
+            ->post('/api/devices/{device}/key-packages', [MlsController::class, 'publishKeyPackages'], $auth)
+            ->get('/api/devices/{device}/welcomes', [MlsController::class, 'welcomes'], $auth)
+            ->post('/api/devices/{device}/welcomes/{id}/ack', [MlsController::class, 'ackWelcome'], $auth)
+            ->post('/api/mls/key-packages/claim', [MlsController::class, 'claimKeyPackages'], $auth)
+            ->post('/api/mls/conversations', [MlsController::class, 'create'], $auth)
+            ->post('/api/mls/conversations/{id}/commits', [MlsController::class, 'commit'], $auth)
+            ->post('/api/mls/conversations/{id}/messages', [MlsController::class, 'send'], $auth)
             ->get('/api/stream', [StreamController::class, 'stream'], $auth);
     }
 

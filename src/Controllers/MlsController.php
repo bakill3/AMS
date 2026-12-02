@@ -1,0 +1,150 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Deost\Ams\Controllers;
+
+use Deost\Ams\Http\HttpError;
+use Deost\Ams\Http\Request;
+use Deost\Ams\Http\Response;
+
+/** HTTP face of the MLS delivery service. Blobs travel as base64; the service decodes and validates them. */
+final class MlsController extends Controller
+{
+    public function devices(Request $request): Response
+    {
+        return Response::json(['devices' => $this->app->mls()->devicesOf($this->userId())]);
+    }
+
+    public function registerDevice(Request $request): Response
+    {
+        $device = $this->app->mls()->registerDevice(
+            $this->userId(),
+            $request->string('device_id'),
+            $request->string('label'),
+            $request->string('mls_signature_public'),
+            $request->string('registration_signature'),
+        );
+
+        return Response::json(['device' => $device], 201);
+    }
+
+    /** @param array<string, string> $params */
+    public function revokeDevice(Request $request, array $params): Response
+    {
+        $this->app->mls()->revokeDevice($this->userId(), (string) ($params['device'] ?? ''));
+
+        return Response::json(['ok' => true]);
+    }
+
+    /** @param array<string, string> $params */
+    public function publishKeyPackages(Request $request, array $params): Response
+    {
+        $count = $this->app->mls()->publishKeyPackages(
+            $this->userId(),
+            (string) ($params['device'] ?? ''),
+            self::stringList($request->input('key_packages')),
+        );
+
+        return Response::json(['published' => $count]);
+    }
+
+    public function claimKeyPackages(Request $request): Response
+    {
+        return Response::json(['devices' => $this->app->mls()->claimKeyPackages($this->userId(), self::stringList($request->input('usernames')))]);
+    }
+
+    /** @param array<string, string> $params */
+    public function welcomes(Request $request, array $params): Response
+    {
+        return Response::json(['welcomes' => $this->app->mls()->welcomes($this->userId(), (string) ($params['device'] ?? ''))]);
+    }
+
+    /** @param array<string, string> $params */
+    public function ackWelcome(Request $request, array $params): Response
+    {
+        $this->app->mls()->ackWelcome($this->userId(), (string) ($params['device'] ?? ''), $this->intParam($params, 'id'));
+
+        return Response::json(['ok' => true]);
+    }
+
+    public function create(Request $request): Response
+    {
+        $result = $this->app->mls()->create(
+            $this->userId(),
+            $request->string('device_id'),
+            $request->string('kind'),
+            self::stringList($request->input('usernames')),
+            $request->input('title') === null ? null : $request->string('title'),
+            $request->string('group_id'),
+            $request->string('commit'),
+            self::welcomeMap($request->input('welcomes')),
+        );
+
+        return Response::json($result, 201);
+    }
+
+    /** @param array<string, string> $params */
+    public function commit(Request $request, array $params): Response
+    {
+        $result = $this->app->mls()->commit(
+            $this->userId(),
+            $request->string('device_id'),
+            $this->intParam($params, 'id'),
+            (int) $request->input('epoch', 0),
+            $request->string('commit'),
+            self::welcomeMap($request->input('welcomes')),
+            self::stringList($request->input('add_usernames')),
+            self::stringList($request->input('remove_usernames')),
+        );
+
+        return Response::json($result);
+    }
+
+    /** @param array<string, string> $params */
+    public function send(Request $request, array $params): Response
+    {
+        $result = $this->app->mls()->send(
+            $this->userId(),
+            $request->string('device_id'),
+            $this->intParam($params, 'id'),
+            (int) $request->input('epoch', 0),
+            $request->string('message'),
+        );
+
+        return Response::json($result, 201);
+    }
+
+    /** @return list<string> */
+    private static function stringList(mixed $value): array
+    {
+        if ($value === null) {
+            return [];
+        }
+        if (!is_array($value)) {
+            throw new HttpError(422, 'Expected a list.');
+        }
+
+        return array_values(array_map(static fn (mixed $v): string => is_string($v) ? $v : throw new HttpError(422, 'Expected strings.'), $value));
+    }
+
+    /** @return array<string, string> device row id => base64 welcome */
+    private static function welcomeMap(mixed $value): array
+    {
+        if ($value === null) {
+            return [];
+        }
+        if (!is_array($value)) {
+            throw new HttpError(422, 'Expected a map of device id to welcome.');
+        }
+        $out = [];
+        foreach ($value as $deviceId => $welcome) {
+            if (!is_string($welcome)) {
+                throw new HttpError(422, 'Expected base64 welcomes.');
+            }
+            $out[(string) $deviceId] = $welcome;
+        }
+
+        return $out;
+    }
+}
