@@ -9,7 +9,7 @@ use PDO;
 
 final class MessageRepository
 {
-    private const COLUMNS = 'id, conversation_id, epoch, sender_id, version, counter, nonce, ciphertext, signature, created_at';
+    private const COLUMNS = 'id, conversation_id, epoch, sender_id, device_id, version, counter, kind, nonce, ciphertext, signature, created_at';
 
     public function __construct(private readonly PDO $pdo)
     {
@@ -25,6 +25,22 @@ final class MessageRepository
     {
         $this->pdo->prepare('INSERT INTO messages (conversation_id, epoch, sender_id, version, counter, nonce, ciphertext, signature) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
             ->execute([$conversationId, $epoch, $senderId, Protocol::VERSION, $counter, $nonce, $ciphertext, $signature]);
+
+        return $this->find((int) $this->pdo->lastInsertId()) ?? throw new \RuntimeException('Message vanished after insert.');
+    }
+
+    /**
+     * Store an opaque MLS blob. The row keeps the sending device so recipients can
+     * look up its signature key; the counter is only there to satisfy the v3
+     * uniqueness rule, since MLS does its own ordering and replay protection.
+     *
+     * @return array<string, mixed> the stored row
+     */
+    public function createMls(int $conversationId, int $epoch, int $senderId, int $deviceRowId, string $kind, string $blob): array
+    {
+        $counter = $this->nextCounter($conversationId, $epoch, $senderId);
+        $this->pdo->prepare('INSERT INTO messages (conversation_id, epoch, sender_id, device_id, version, counter, kind, nonce, ciphertext, signature) VALUES (?, ?, ?, ?, 4, ?, ?, NULL, ?, NULL)')
+            ->execute([$conversationId, $epoch, $senderId, $deviceRowId, $counter, $kind, $blob]);
 
         return $this->find((int) $this->pdo->lastInsertId()) ?? throw new \RuntimeException('Message vanished after insert.');
     }
@@ -92,7 +108,7 @@ final class MessageRepository
 
     /**
      * @param array<string, mixed> $row
-     * @return array{id: int, conversation_id: int, epoch: int, sender_id: int, version: int, counter: int, nonce: string, ciphertext: string, signature: string, bytes: int, created_at: string}
+     * @return array{id: int, conversation_id: int, epoch: int, sender_id: int, device_id: int|null, version: int, counter: int, kind: string, nonce: string|null, ciphertext: string, signature: string|null, bytes: int, created_at: string}
      */
     public static function envelope(array $row): array
     {
@@ -103,9 +119,11 @@ final class MessageRepository
             'sender_id' => (int) $row['sender_id'],
             'version' => (int) $row['version'],
             'counter' => (int) $row['counter'],
-            'nonce' => base64_encode($row['nonce']),
+            'device_id' => isset($row['device_id']) ? (int) $row['device_id'] : null,
+            'kind' => (string) ($row['kind'] ?? 'message'),
+            'nonce' => $row['nonce'] === null ? null : base64_encode($row['nonce']),
             'ciphertext' => base64_encode($row['ciphertext']),
-            'signature' => base64_encode($row['signature']),
+            'signature' => $row['signature'] === null ? null : base64_encode($row['signature']),
             'bytes' => strlen($row['ciphertext']),
             'created_at' => (new \DateTimeImmutable($row['created_at'], new \DateTimeZone('UTC')))->format('Y-m-d\TH:i:s.v\Z'),
         ];

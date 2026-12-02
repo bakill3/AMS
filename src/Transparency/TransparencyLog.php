@@ -46,7 +46,7 @@ final class TransparencyLog
      */
     public function append(int $userId, string $username, string $boxPublic, string $signPublic): int
     {
-        $payload = json_encode([
+        return $this->appendPayload($userId, [
             'v' => 1,
             'type' => 'identity',
             'user_id' => $userId,
@@ -54,7 +54,13 @@ final class TransparencyLog
             'box_public' => base64_encode($boxPublic),
             'sign_public' => base64_encode($signPublic),
             'logged_at' => gmdate('Y-m-d\TH:i:s\Z'),
-        ], JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES);
+        ]);
+    }
+
+    /** @param array<string, mixed> $entry */
+    private function appendPayload(int $userId, array $entry): int
+    {
+        $payload = json_encode($entry, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES);
 
         // Serialise appends with a named lock so indices stay dense and gap-free.
         if ((int) Database::run($this->pdo, "SELECT GET_LOCK('ams_transparency_log', 10)")->fetchColumn() !== 1) {
@@ -71,6 +77,24 @@ final class TransparencyLog
         $this->leaves = null;
 
         return $next;
+    }
+
+    /**
+     * Append a device binding: which MLS signature key belongs to which account.
+     * The owner's client audits these too, so a device the owner never added is
+     * as loud an alarm as a swapped identity key.
+     */
+    public function appendDevice(int $userId, string $username, string $deviceId, string $mlsSignaturePublic): int
+    {
+        return $this->appendPayload($userId, [
+            'v' => 1,
+            'type' => 'device',
+            'user_id' => $userId,
+            'username' => $username,
+            'device_id' => $deviceId,
+            'mls_signature_public' => base64_encode($mlsSignaturePublic),
+            'logged_at' => gmdate('Y-m-d\TH:i:s\Z'),
+        ]);
     }
 
     /**

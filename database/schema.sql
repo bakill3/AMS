@@ -49,7 +49,7 @@ CREATE TABLE IF NOT EXISTS conversations (
 CREATE TABLE IF NOT EXISTS conversation_epochs (
     conversation_id INT UNSIGNED      NOT NULL,
     epoch           INT UNSIGNED      NOT NULL,
-    key_source      VARCHAR(16)       NOT NULL,
+    key_source      VARCHAR(40)       NOT NULL,
     entropy_serial  BIGINT UNSIGNED   NULL,
     entropy_index   SMALLINT UNSIGNED NULL,
     created_by      INT UNSIGNED      NOT NULL,
@@ -142,6 +142,56 @@ CREATE TABLE IF NOT EXISTS passkeys (
     UNIQUE KEY uq_passkeys_credential (credential_id),
     KEY idx_passkeys_user (user_id),
     CONSTRAINT fk_passkeys_user FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- MLS (protocol 'mls'): the server is a delivery service. It stores devices, their
+-- unused key packages, pending welcomes, and opaque commits and messages. It orders
+-- commits per conversation (current_epoch) and never sees group secrets.
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS protocol VARCHAR(8) NOT NULL DEFAULT 'v3' AFTER kind;
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS kind VARCHAR(8) NOT NULL DEFAULT 'message' AFTER counter;
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS device_id INT UNSIGNED NULL AFTER sender_id;
+-- 'mls:<32 hex group id>' for the first epoch of an MLS conversation.
+ALTER TABLE conversation_epochs MODIFY key_source VARCHAR(40) NOT NULL;
+-- MLS rows are one opaque MlsMessage blob in `ciphertext`; nonce and signature live inside it.
+ALTER TABLE messages MODIFY nonce BINARY(24) NULL;
+ALTER TABLE messages MODIFY signature BINARY(64) NULL;
+
+CREATE TABLE IF NOT EXISTS devices (
+    id                     INT UNSIGNED NOT NULL AUTO_INCREMENT,
+    user_id                INT UNSIGNED NOT NULL,
+    device_id              CHAR(32)     NOT NULL COMMENT 'Chosen by the client; random',
+    label                  VARCHAR(64)  NOT NULL,
+    mls_signature_public   BINARY(32)   NOT NULL COMMENT 'Ed25519 key of the MLS credential, generated inside ams-core',
+    registration_signature BINARY(64)   NOT NULL COMMENT 'Identity Ed25519 signature over the device binding',
+    created_at             DATETIME(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    last_seen_at           DATETIME(3)  NULL,
+    revoked_at             DATETIME(3)  NULL,
+    PRIMARY KEY (id),
+    UNIQUE KEY uq_devices_user_device (user_id, device_id),
+    CONSTRAINT fk_devices_user FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS key_packages (
+    id          BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    device_id   INT UNSIGNED    NOT NULL,
+    key_package MEDIUMBLOB      NOT NULL,
+    claimed_by  INT UNSIGNED    NULL,
+    claimed_at  DATETIME(3)     NULL,
+    created_at  DATETIME(3)     NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    PRIMARY KEY (id),
+    KEY idx_key_packages_device (device_id, claimed_at),
+    CONSTRAINT fk_key_packages_device FOREIGN KEY (device_id) REFERENCES devices (id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS mls_welcomes (
+    conversation_id INT UNSIGNED NOT NULL,
+    device_id       INT UNSIGNED NOT NULL,
+    epoch           INT UNSIGNED NOT NULL,
+    welcome         MEDIUMBLOB   NOT NULL,
+    created_at      DATETIME(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    PRIMARY KEY (conversation_id, device_id),
+    CONSTRAINT fk_welcomes_conversation FOREIGN KEY (conversation_id) REFERENCES conversations (id) ON DELETE CASCADE,
+    CONSTRAINT fk_welcomes_device FOREIGN KEY (device_id) REFERENCES devices (id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- Key transparency: an append-only Merkle log (RFC 9162) of every public-key binding.

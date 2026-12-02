@@ -207,9 +207,10 @@ final class ConversationRepository
      */
     public function inbox(int $userId, ?int $onlyConversationId = null): array
     {
-        $sql = 'SELECT c.id, c.kind, c.title, c.created_by, c.current_epoch, c.rotation_required, c.created_at,
+        $sql = 'SELECT c.id, c.kind, c.protocol, c.title, c.created_by, c.current_epoch, c.rotation_required, c.created_at,
                        me.last_read_message_id AS my_last_read, me.joined_epoch AS my_joined_epoch,
-                       m.id AS last_id, m.epoch AS last_epoch, m.sender_id AS last_sender_id, m.version AS last_version, m.counter AS last_counter, m.nonce AS last_nonce,
+                       (SELECT key_source FROM conversation_epochs WHERE conversation_id = c.id AND epoch = 1) AS first_source,
+                       m.id AS last_id, m.epoch AS last_epoch, m.sender_id AS last_sender_id, m.device_id AS last_device_id, m.version AS last_version, m.counter AS last_counter, m.kind AS last_kind, m.nonce AS last_nonce,
                        m.ciphertext AS last_ciphertext, m.signature AS last_signature, m.created_at AS last_created_at,
                        (SELECT COUNT(*) FROM messages mx
                          WHERE mx.conversation_id = c.id AND mx.id > me.last_read_message_id AND mx.sender_id <> me.user_id) AS unread
@@ -240,6 +241,115 @@ final class ConversationRepository
     /**
      * @param array{source: string, serial: int|null, index: int|null} $entropy
      * @param array<int, string> $sealedKeys
+     */
+    /**
+     * An MLS conversation has members and an epoch counter but no server-side
+     * key epochs; the group state lives in each member's ams-core.
+     *
+     * @param list<int> $memberIds including the creator
+     */
+    public function createMls(string $kind, ?string $title, int $creatorId, array $memberIds, string $groupId): int
+    {
+        $directKey = $kind === 'direct' ? self::directKey($memberIds[0], $memberIds[1]) : null;
+
+        $this->pdo->beginTransaction();
+        try {
+            $this->pdo->prepare('INSERT INTO conversations (kind, protocol, title, direct_key, created_by, current_epoch) VALUES (?, ?, ?, ?, ?, 1)')
+                ->execute([$kind, 'mls', $title, $directKey, $creatorId]);
+            $id = (int) $this->pdo->lastInsertId();
+            $this->pdo->prepare('INSERT INTO conversation_epochs (conversation_id, epoch, key_source, created_by) VALUES (?, 1, ?, ?)')
+                ->execute([$id, 'mls:' . $groupId, $creatorId]);
+
+            $member = $this->pdo->prepare('INSERT INTO conversation_members (conversation_id, user_id, role, joined_epoch) VALUES (?, ?, ?, 1)');
+            foreach ($memberIds as $userId) {
+                $member->execute([$id, $userId, $userId === $creatorId ? 'owner' : 'member']);
+            }
+            $this->pdo->commit();
+
+            return $id;
+        } catch (PDOException $e) {
+            $this->pdo->rollBack();
+            if ($directKey !== null && (int) ($e->errorInfo[1] ?? 0) === 1062 && ($existing = $this->findDirectId($memberIds[0], $memberIds[1])) !== null) {
+                return $existing;
+            }
+            throw $e;
+        }
+    }
+
+    /**
+     * Apply a commit: epoch N -> N+1, with membership changes. Serialised by a row
+     * lock so concurrent commits for the same epoch cannot both win.
+     *
+     * @param list<int> $addIds
+     * @param list<int> $removeIds
+     */
+    public function advanceMlsEpoch(int $conversationId, int $expectedEpoch, array $addIds, array $removeIds): int
+    {
+        $this->pdo->beginTransaction();
+        try {
+            $stmt = $this->pdo->prepare('SELECT current_epoch FROM conversations WHERE id = ? FOR UPDATE');
+            $stmt->execute([$conversationId]);
+            if ((int) $stmt->fetchColumn() !== $expectedEpoch) {
+                $this->pdo->rollBack();
+                throw new \DomainException('The group moved to a new epoch meanwhile. Process it and try again.');
+            }
+            $epoch = $expectedEpoch + 1;
+            $this->pdo->prepare('UPDATE conversations SET current_epoch = ?, rotation_required = 0 WHERE id = ?')->execute([$epoch, $conversationId]);
+            $this->pdo->prepare('INSERT INTO conversation_epochs (conversation_id, epoch, key_source, created_by) VALUES (?, ?, ?, ?)')
+                ->execute([$conversationId, $epoch, 'mls', 0]);
+
+            $add = $this->pdo->prepare('INSERT IGNORE INTO conversation_members (conversation_id, user_id, role, joined_epoch) VALUES (?, ?, ?, ?)');
+            foreach ($addIds as $userId) {
+                $add->execute([$conversationId, $userId, 'member', $epoch]);
+            }
+            if ($removeIds !== []) {
+                $marks = implode(',', array_fill(0, count($removeIds), '?'));
+                $this->pdo->prepare("DELETE FROM conversation_members WHERE conversation_id = ? AND user_id IN ($marks)")->execute([$conversationId, ...$removeIds]);
+            }
+            $this->pdo->commit();
+
+            return $epoch;
+        } catch (PDOException $e) {
+            $this->pdo->rollBack();
+            throw $e;
+        }
+    }
+
+    /** @param array<int, string> $welcomes device row id => raw welcome */
+    public function storeWelcomes(int $conversationId, int $epoch, array $welcomes): void
+    {
+        $stmt = $this->pdo->prepare('REPLACE INTO mls_welcomes (conversation_id, device_id, epoch, welcome) VALUES (?, ?, ?, ?)');
+        foreach ($welcomes as $deviceId => $welcome) {
+            $stmt->execute([$conversationId, $deviceId, $epoch, $welcome]);
+        }
+    }
+
+    /** @return list<array<string, mixed>> */
+    public function welcomesFor(int $deviceId): array
+    {
+        $stmt = $this->pdo->prepare(
+            'SELECT w.conversation_id, w.epoch, w.welcome, c.kind, c.title FROM mls_welcomes w JOIN conversations c ON c.id = w.conversation_id
+             WHERE w.device_id = ? ORDER BY w.created_at'
+        );
+        $stmt->execute([$deviceId]);
+
+        return array_values(array_map(static fn (array $r) => [
+            'conversation_id' => (int) $r['conversation_id'],
+            'epoch' => (int) $r['epoch'],
+            'kind' => $r['kind'],
+            'title' => $r['title'],
+            'welcome' => base64_encode($r['welcome']),
+        ], $stmt->fetchAll()));
+    }
+
+    public function deleteWelcome(int $conversationId, int $deviceId): void
+    {
+        $this->pdo->prepare('DELETE FROM mls_welcomes WHERE conversation_id = ? AND device_id = ?')->execute([$conversationId, $deviceId]);
+    }
+
+    /**
+     * @param array{source: string, serial: int|null, index: int|null} $entropy
+     * @param array<int, string>                                    $sealedKeys
      */
     private function insertEpoch(int $conversationId, int $epoch, int $creatorId, array $entropy, array $sealedKeys): void
     {

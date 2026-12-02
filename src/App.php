@@ -13,10 +13,12 @@ use Deost\Ams\Entropy\EntropyLedger;
 use Deost\Ams\Entropy\EntropyPool;
 use Deost\Ams\Entropy\RandomOrgSource;
 use Deost\Ams\Http\Kernel;
+use Deost\Ams\Mls\DeliveryService;
 use Deost\Ams\Realtime\EventBus;
 use Deost\Ams\Realtime\Presence;
 use Deost\Ams\Repository\AttachmentRepository;
 use Deost\Ams\Repository\ConversationRepository;
+use Deost\Ams\Repository\DeviceRepository;
 use Deost\Ams\Repository\MessageRepository;
 use Deost\Ams\Repository\PasskeyRepository;
 use Deost\Ams\Repository\UserRepository;
@@ -129,6 +131,24 @@ final class App
     public function passkeys(string $rpId): PasskeyService
     {
         return new PasskeyService(new PasskeyRepository($this->pdo()), $this->users(), Env::get('WEBAUTHN_RP_ID', $rpId) ?? $rpId);
+    }
+
+    public function devices(): DeviceRepository
+    {
+        return $this->once(DeviceRepository::class, fn () => new DeviceRepository($this->pdo()));
+    }
+
+    public function mls(): DeliveryService
+    {
+        return $this->once(DeliveryService::class, fn () => new DeliveryService(
+            $this->devices(),
+            $this->users(),
+            $this->conversations(),
+            $this->messages(),
+            $this->transparency(),
+            $this->events(),
+            $this->chat(),
+        ));
     }
 
     public function passkeyRepository(): PasskeyRepository
