@@ -109,45 +109,44 @@ openssl dgst -sha512 -verify randomorg.pub -signature sig.bin random.json
 
 ## Screenshots
 
-<table>
-<tr>
-<td width="50%"><img src="docs/screenshots/cipher-view.png" alt="Cipher view"></td>
-<td width="50%"><img src="docs/screenshots/key-drawer.png" alt="Conversation key panel"></td>
-</tr>
-<tr>
-<td align="center"><sub>Cipher view: the nonce, padded ciphertext and Ed25519 signature the server stores</sub></td>
-<td align="center"><sub>Key panel: fingerprint, the random.org receipt checked in the browser, safety numbers and log entries</sub></td>
-</tr>
-<tr>
-<td><img src="docs/screenshots/group.png" alt="Group chat with key rotation"></td>
-<td><img src="docs/screenshots/settings.png" alt="Settings with passkeys and safety number"></td>
-</tr>
-<tr>
-<td align="center"><sub>Adding Dave moved the group to key epoch 2, so he can't read anything sent before</sub></td>
-<td align="center"><sub>Settings: safety number, passkeys and transparency status</sub></td>
-</tr>
-<tr>
-<td><img src="docs/screenshots/chat.png" alt="Chat with an encrypted image"></td>
-<td>
-  <table><tr>
-    <td><img src="docs/screenshots/mobile.png" alt="AMS on mobile"></td>
-    <td><img src="docs/screenshots/mobile-cipher.png" alt="Cipher view on mobile"></td>
-  </tr></table>
-</td>
-</tr>
-<tr>
-<td align="center"><sub>An image attachment, encrypted in the browser before upload</sub></td>
-<td align="center"><sub>Mobile</sub></td>
-</tr>
-<tr>
-<td><img src="docs/screenshots/login.jpg" alt="Sign in"></td>
-<td><img src="docs/screenshots/unlock.jpg" alt="Unlock your keys"></td>
-</tr>
-<tr>
-<td align="center"><sub>Sign-in: Argon2id runs in the browser</sub></td>
-<td align="center"><sub>A new tab asks for your password (or a passkey) to decrypt your keys locally</sub></td>
-</tr>
-</table>
+**Cipher view.** What the server stores for each message: a nonce, padded XChaCha20-Poly1305 ciphertext and an Ed25519 signature. No key, nothing to read.
+
+![Cipher view](docs/screenshots/cipher-view.png)
+
+**Key panel.** The conversation key fingerprint, the random.org receipt checked in the browser, safety numbers and each member's transparency-log entry.
+
+![Conversation key panel](docs/screenshots/key-drawer.png)
+
+**Group key rotation.** Adding Dave moved the group to key epoch 2, so he cannot read anything sent before.
+
+![Group chat with key rotation](docs/screenshots/group.png)
+
+**Settings.** Safety number, passkeys, devices and transparency status.
+
+![Settings with passkeys and safety number](docs/screenshots/settings.png)
+
+**Attachments.** An image encrypted in the browser before upload.
+
+![Chat with an encrypted image](docs/screenshots/chat.png)
+
+**Public pages.** The transparency log viewer recomputes the Merkle root, and the entropy ledger verifies random.org signatures.
+
+![Transparency log](docs/screenshots/transparency.jpg)
+
+![Entropy ledger](docs/screenshots/ledger.jpg)
+
+**Sign-in and unlock.** Argon2id runs in the browser. A new tab asks for the password or a passkey to decrypt the keys locally.
+
+![Sign in](docs/screenshots/login.jpg)
+
+![Unlock your keys](docs/screenshots/unlock.jpg)
+
+**Mobile.**
+
+<p>
+  <img src="docs/screenshots/mobile.png" alt="AMS on mobile" width="32%">
+  <img src="docs/screenshots/mobile-cipher.png" alt="Cipher view on mobile" width="32%">
+</p>
 
 ## Security model
 
