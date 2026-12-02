@@ -170,7 +170,9 @@ final class DeliveryService
 
         $id = $this->conversations->createMls($kind, $title, $userId, $memberIds, $groupId);
         $this->conversations->storeWelcomes($id, 1, $welcomeRows);
-        $this->messages->createMls($id, 1, $userId, $device['id'], 'commit', $commitRaw);
+        // The founding commit is made in epoch 0, before anyone else exists; members learn
+        // the group from their Welcome, so nobody needs to replay it.
+        $this->messages->createMls($id, 0, $userId, $device['id'], 'commit', $commitRaw);
         $this->events->publish($memberIds, 'conversation.created', ['conversation_id' => $id]);
 
         return ['conversation' => $this->chat->conversation($userId, $id), 'created' => true];
