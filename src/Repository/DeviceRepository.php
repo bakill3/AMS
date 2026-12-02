@@ -94,6 +94,12 @@ final class DeviceRepository
         }
     }
 
+    /** Drop packages nobody has claimed, e.g. after the client moved to another ciphersuite. */
+    public function discardUnclaimed(int $deviceId): void
+    {
+        $this->pdo->prepare('DELETE FROM key_packages WHERE device_id = ? AND claimed_at IS NULL')->execute([$deviceId]);
+    }
+
     public function unclaimedCount(int $deviceId): int
     {
         $stmt = $this->pdo->prepare('SELECT COUNT(*) FROM key_packages WHERE device_id = ? AND claimed_at IS NULL');

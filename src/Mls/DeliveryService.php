@@ -81,9 +81,12 @@ final class DeliveryService
     }
 
     /** @param list<string> $packages base64 MlsMessage(KeyPackage) blobs */
-    public function publishKeyPackages(int $userId, string $deviceId, array $packages): int
+    public function publishKeyPackages(int $userId, string $deviceId, array $packages, bool $replace = false): int
     {
         $device = $this->requireDevice($userId, $deviceId);
+        if ($replace) {
+            $this->devices->discardUnclaimed($device['id']);
+        }
         $raw = [];
         foreach ($packages as $b64) {
             $raw[] = self::blob($b64, 'key package');

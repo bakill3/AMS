@@ -24,6 +24,11 @@ pub fn version() -> String {
     crate::VERSION.to_string()
 }
 
+#[wasm_bindgen(js_name = ciphersuiteName)]
+pub fn ciphersuite_name() -> String {
+    crate::mls::CIPHERSUITE_NAME.to_string()
+}
+
 #[wasm_bindgen(js_name = verifyEd25519)]
 pub fn verify_ed25519(public_key: &str, message: &[u8], signature: &str) -> bool {
     olm::verify_ed25519(public_key, message, signature)
@@ -253,6 +258,11 @@ impl MlsClient {
     }
 
     /// Returns an object with commit and welcome (both base64 MLS messages).
+    #[wasm_bindgen(js_name = keyPackageCiphersuite)]
+    pub fn key_package_ciphersuite(&self, key_package: &str) -> JsResult<String> {
+        Ok(self.0.key_package_ciphersuite(key_package)?)
+    }
+
     #[wasm_bindgen(js_name = addMembers)]
     pub fn add_members(&self, group_id: &str, key_packages: Vec<String>) -> JsResult<JsValue> {
         js(&self.0.add_members(group_id, &key_packages)?)
@@ -294,6 +304,11 @@ impl MlsClient {
 
     pub fn epoch(&self, group_id: &str) -> JsResult<u64> {
         Ok(self.0.epoch(group_id)?)
+    }
+
+    #[wasm_bindgen(js_name = groupCiphersuite)]
+    pub fn group_ciphersuite(&self, group_id: &str) -> JsResult<String> {
+        Ok(self.0.group_ciphersuite(group_id)?)
     }
 
     pub fn members(&self, group_id: &str) -> JsResult<JsValue> {

@@ -119,6 +119,8 @@ fn mls_group_lifecycle() {
     let gid = "storm-chasers";
 
     alice.create_group(gid).unwrap();
+    assert_eq!(alice.group_ciphersuite(gid).unwrap(), ams_core::mls::CIPHERSUITE_NAME, "new groups use the hybrid ML-KEM + X25519 suite");
+    assert_eq!(alice.key_package_ciphersuite(&bob.key_package().unwrap()).unwrap(), ams_core::mls::CIPHERSUITE_NAME);
     assert_eq!(alice.epoch(gid).unwrap(), 0);
 
     // Alice adds Bob: commit for existing members, welcome for Bob.

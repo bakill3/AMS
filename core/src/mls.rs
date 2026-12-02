@@ -14,7 +14,15 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use tls_codec::{Deserialize as TlsDeserialize, Serialize as TlsSerialize};
 
-const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
+// Hybrid post-quantum key establishment: ML-KEM-768 combined with X25519 (the X-Wing
+// construction from draft-ietf-mls-pq-ciphersuites), AES-128-GCM, SHA-256, Ed25519
+// signatures. Groups created before this keep the ciphersuite they were made with;
+// OpenMLS carries it in the group state.
+const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519;
+
+/// Name of the ciphersuite new groups and key packages use, so a client can tell
+/// whether the key packages it published earlier are still the right kind.
+pub const CIPHERSUITE_NAME: &str = "MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519";
 
 fn mls<E: std::fmt::Debug>(e: E) -> Error {
     Error::Mls(format!("{e:?}"))
@@ -136,6 +144,15 @@ impl MlsClient {
     /// Add members by their KeyPackages. Returns `{commit, welcome}`; the caller
     /// must deliver the commit to existing members and the welcome to the new ones,
     /// then call `mergePendingCommit` once the server has accepted the commit.
+    /// Which ciphersuite a serialised KeyPackage was made for. Packages published
+    /// before a suite change are still on the server; the caller skips those.
+    pub fn key_package_ciphersuite(&self, key_package: &str) -> Result<String> {
+        let msg = MlsMessageIn::tls_deserialize_exact(unb64(key_package)?).map_err(mls)?;
+        let MlsMessageBodyIn::KeyPackage(kp) = msg.extract() else { return Err(Error::Input("not a key package".into())) };
+        let kp = kp.validate(self.provider.crypto(), ProtocolVersion::Mls10).map_err(mls)?;
+        Ok(format!("{:?}", kp.ciphersuite()))
+    }
+
     pub fn add_members(&self, group_id: &str, key_packages: &[String]) -> Result<CommitOut> {
         let mut group = self.group(group_id)?;
         let mut packages = Vec::with_capacity(key_packages.len());
@@ -237,6 +254,11 @@ impl MlsClient {
 
     pub fn epoch(&self, group_id: &str) -> Result<u64> {
         Ok(self.group(group_id)?.epoch().as_u64())
+    }
+
+    /// The ciphersuite a group was created with; older groups keep theirs.
+    pub fn group_ciphersuite(&self, group_id: &str) -> Result<String> {
+        Ok(format!("{:?}", self.group(group_id)?.ciphersuite()))
     }
 
     /// `[{index, identity, signatureKey}]` for the group's current members.

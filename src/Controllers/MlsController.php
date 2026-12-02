@@ -44,6 +44,7 @@ final class MlsController extends Controller
             $this->userId(),
             (string) ($params['device'] ?? ''),
             self::stringList($request->input('key_packages')),
+            $request->input('replace') === true,
         );
 
         return Response::json(['published' => $count]);

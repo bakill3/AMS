@@ -174,7 +174,6 @@ export class MlsClient {
         wasm.__wbg_mlsclient_free(ptr, 0);
     }
     /**
-     * Returns an object with commit and welcome (both base64 MLS messages).
      * @param {string} group_id
      * @param {string[]} key_packages
      * @returns {any}
@@ -307,6 +306,30 @@ export class MlsClient {
         return MlsClient.__wrap(ret[0]);
     }
     /**
+     * @param {string} group_id
+     * @returns {string}
+     */
+    groupCiphersuite(group_id) {
+        let deferred3_0;
+        let deferred3_1;
+        try {
+            const ptr0 = passStringToWasm0(group_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ret = wasm.mlsclient_groupCiphersuite(this.__wbg_ptr, ptr0, len0);
+            var ptr2 = ret[0];
+            var len2 = ret[1];
+            if (ret[3]) {
+                ptr2 = 0; len2 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred3_0 = ptr2;
+            deferred3_1 = len2;
+            return getStringFromWasm0(ptr2, len2);
+        } finally {
+            wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+        }
+    }
+    /**
      * @param {string} welcome
      * @returns {string}
      */
@@ -317,6 +340,31 @@ export class MlsClient {
             const ptr0 = passStringToWasm0(welcome, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
             const len0 = WASM_VECTOR_LEN;
             const ret = wasm.mlsclient_joinFromWelcome(this.__wbg_ptr, ptr0, len0);
+            var ptr2 = ret[0];
+            var len2 = ret[1];
+            if (ret[3]) {
+                ptr2 = 0; len2 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred3_0 = ptr2;
+            deferred3_1 = len2;
+            return getStringFromWasm0(ptr2, len2);
+        } finally {
+            wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+        }
+    }
+    /**
+     * Returns an object with commit and welcome (both base64 MLS messages).
+     * @param {string} key_package
+     * @returns {string}
+     */
+    keyPackageCiphersuite(key_package) {
+        let deferred3_0;
+        let deferred3_1;
+        try {
+            const ptr0 = passStringToWasm0(key_package, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ret = wasm.mlsclient_keyPackageCiphersuite(this.__wbg_ptr, ptr0, len0);
             var ptr2 = ret[0];
             var len2 = ret[1];
             if (ret[3]) {
@@ -900,6 +948,22 @@ export class OutboundGroupSession {
     }
 }
 if (Symbol.dispose) OutboundGroupSession.prototype[Symbol.dispose] = OutboundGroupSession.prototype.free;
+
+/**
+ * @returns {string}
+ */
+export function ciphersuiteName() {
+    let deferred1_0;
+    let deferred1_1;
+    try {
+        const ret = wasm.ciphersuiteName();
+        deferred1_0 = ret[0];
+        deferred1_1 = ret[1];
+        return getStringFromWasm0(ret[0], ret[1]);
+    } finally {
+        wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+    }
+}
 
 /**
  * @param {string} public_key

@@ -14,7 +14,7 @@ const MIN_KEY_PACKAGES = 10;
 
 let core = null;
 let client = null;
-let device = null;      // {device_id, row, label, mlsSign}
+let device = null;      // {device_id, row, label, mlsSign, suite}
 let wrapKey = null;     // 32 bytes, derived from the identity
 let store = null;       // localStorage for the owning tab, sessionStorage otherwise
 let keys = null;        // {snapshot, device} storage keys, per account
@@ -87,7 +87,14 @@ export async function init(me, identity) {
     // The server may have revoked us while we were away.
     const mine = await api('/api/devices').catch(() => null);
     if (mine && mine.devices.some((d) => d.device_id === device.device_id)) {
-      await topUpKeyPackages().catch(() => {});
+      if (device.suite !== core.ciphersuiteName()) {
+        // Packages published under the old suite would make every add fail; replace them.
+        await topUpKeyPackages(true).catch(() => {});
+        device.suite = core.ciphersuiteName();
+        persist();
+      } else {
+        await topUpKeyPackages().catch(() => {});
+      }
       return true;
     }
     client = null; device = null;
@@ -103,26 +110,31 @@ export async function init(me, identity) {
     method: 'POST',
     body: { device_id: deviceId, label, mls_signature_public: mlsPublic, registration_signature: signature },
   });
-  device = { device_id: deviceId, row: registered.id, label, mlsSign: mlsPublic };
+  device = { device_id: deviceId, row: registered.id, label, mlsSign: mlsPublic, suite: core.ciphersuiteName() };
   await topUpKeyPackages();
   persist();
   return true;
 }
 
-export async function topUpKeyPackages() {
+export async function topUpKeyPackages(replace = false) {
   const mine = await api('/api/devices');
-  const have = mine.devices.find((d) => d.device_id === device.device_id)?.packages ?? 0;
+  const have = replace ? 0 : (mine.devices.find((d) => d.device_id === device.device_id)?.packages ?? 0);
   if (have >= MIN_KEY_PACKAGES) return;
   const packages = [];
   for (let i = have; i < MIN_KEY_PACKAGES * 2; i++) packages.push(client.keyPackage());
-  await api(`/api/devices/${device.device_id}/key-packages`, { method: 'POST', body: { key_packages: packages } });
+  await api(`/api/devices/${device.device_id}/key-packages`, { method: 'POST', body: { key_packages: packages, replace } });
   persist();
 }
 
 /** Claim one key package per device of each user. Returns [{id, user_id, device_id, key_package}] for devices that had one. */
 async function claim(usernames) {
   const { devices } = await api('/api/mls/key-packages/claim', { method: 'POST', body: { usernames } });
-  const packages = devices.filter((d) => d.key_package);
+  // A device that has not signed in since the ciphersuite changed still has old packages
+  // on the server. It joins once it comes back and republishes.
+  const packages = devices.filter((d) => {
+    if (!d.key_package) return false;
+    try { return client.keyPackageCiphersuite(d.key_package) === core.ciphersuiteName(); } catch { return false; }
+  });
   if (!packages.length) throw new Error('None of those people have an MLS-capable device online yet.');
   return packages;
 }

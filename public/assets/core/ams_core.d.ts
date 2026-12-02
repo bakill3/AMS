@@ -26,9 +26,6 @@ export class InboundResult {
 export class MlsClient {
     free(): void;
     [Symbol.dispose](): void;
-    /**
-     * Returns an object with commit and welcome (both base64 MLS messages).
-     */
     addMembers(group_id: string, key_packages: string[]): any;
     clearPendingCommit(group_id: string): void;
     createGroup(group_id: string): void;
@@ -36,7 +33,12 @@ export class MlsClient {
     epoch(group_id: string): bigint;
     exportSecret(group_id: string, label: string, length: number): Uint8Array;
     static fromSnapshot(bytes: Uint8Array | number[]): MlsClient;
+    groupCiphersuite(group_id: string): string;
     joinFromWelcome(welcome: string): string;
+    /**
+     * Returns an object with commit and welcome (both base64 MLS messages).
+     */
+    keyPackageCiphersuite(key_package: string): string;
     keyPackage(): string;
     members(group_id: string): any;
     mergePendingCommit(group_id: string): void;
@@ -97,6 +99,8 @@ export class OutboundGroupSession {
     sessionKey(): string;
 }
 
+export function ciphersuiteName(): string;
+
 export function verifyEd25519(public_key: string, message: Uint8Array | number[], signature: string): boolean;
 
 export function version(): string;
@@ -111,6 +115,7 @@ export interface InitOutput {
     readonly __wbg_olmaccount_free: (a: number, b: number) => void;
     readonly __wbg_olmsession_free: (a: number, b: number) => void;
     readonly __wbg_outboundgroupsession_free: (a: number, b: number) => void;
+    readonly ciphersuiteName: () => [number, number];
     readonly inboundgroup_decrypt: (a: number, b: number, c: number) => [number, number, number];
     readonly inboundgroup_firstKnownIndex: (a: number) => number;
     readonly inboundgroup_fromPickle: (a: number, b: number, c: number, d: number) => [number, number, number];
@@ -126,8 +131,10 @@ export interface InitOutput {
     readonly mlsclient_epoch: (a: number, b: number, c: number) => [bigint, number, number];
     readonly mlsclient_exportSecret: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
     readonly mlsclient_fromSnapshot: (a: number, b: number) => [number, number, number];
+    readonly mlsclient_groupCiphersuite: (a: number, b: number, c: number) => [number, number, number, number];
     readonly mlsclient_joinFromWelcome: (a: number, b: number, c: number) => [number, number, number, number];
     readonly mlsclient_keyPackage: (a: number) => [number, number, number, number];
+    readonly mlsclient_keyPackageCiphersuite: (a: number, b: number, c: number) => [number, number, number, number];
     readonly mlsclient_members: (a: number, b: number, c: number) => [number, number, number];
     readonly mlsclient_mergePendingCommit: (a: number, b: number, c: number) => [number, number];
     readonly mlsclient_new: (a: number, b: number) => [number, number, number];

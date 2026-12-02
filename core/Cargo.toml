@@ -11,8 +11,8 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 vodozemac = { version = "0.12", default-features = false }
-openmls = { version = "0.9", default-features = false }
-openmls_rust_crypto = "0.6"
+openmls = { version = "0.9", default-features = false, features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_rust_crypto = { version = "0.6", features = ["draft-ietf-mls-pq-ciphersuites"] }
 openmls_basic_credential = "0.6"
 openmls_memory_storage = "0.6"
 openmls_traits = "0.6"
