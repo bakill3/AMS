@@ -1,19 +1,43 @@
-# cargo audit reads Cargo.lock, which lists every crate any feature combination could
-# pull in. The ignores below are either crates that never reach our build or advisories
-# whose fix sits in an upstream major bump we cannot take yet. Revisit each on upgrade.
+# cargo audit reads Cargo.lock, which lists every crate any feature of any dependency could
+# pull in, not only what we compile. Checked 2026-12-02 with `cargo tree -i <crate>` on the
+# native host, on wasm32-unknown-unknown and with `--target all -e features`.
+#
+# Every fix below lives in the same upstream move: openmls 0.10 / openmls_rust_crypto 0.7 /
+# openmls_basic_credential 0.7 (currently 0.10.0-rc.1 / 0.7.0-rc.1, prerelease only). That
+# release bumps ed25519-dalek 3, p256/p384 0.14 and hpke-rs 0.8, and hpke-rs 0.8 changes
+# DeriveKeyPair for the ML-KEM KEMs (draft-ietf-hpke-pq), so key packages and groups on our
+# MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519 ciphersuite are not compatible with 0.9.
+# Take the bump when a stable 0.10 ships and a migration for existing groups is planned.
 [advisories]
 ignore = [
-    # libsqlite3-sys: only behind openmls' optional sqlite storage; we use the memory store.
+    # libsqlite3-sys 0.35 (bundled SQLite WAL bug). Lockfile-only: reached solely through
+    # openmls' optional `sqlite-provider` feature -> openmls_sqlite_storage -> rusqlite 0.37.
+    # No path on native, wasm32 or `--target all`; we use openmls_memory_storage.
+    # Clears with openmls 0.10 (openmls_sqlite_storage 0.4 -> rusqlite 0.41 -> libsqlite3-sys 0.39).
     "RUSTSEC-2026-0459",
-    # libcrux-kem 0.0.9 / libcrux-hmac-drbg 0.0.1: lockfile residue of hpke-rs-libcrux,
-    # which openmls_rust_crypto does not enable (cargo tree -i shows no path).
+    # libcrux-kem 0.0.9 (panics on short hybrid key / seed). Lockfile-only: pinned `=0.0.9`
+    # by hpke-rs-libcrux 0.7, which only hpke-rs' optional `libcrux` feature and openmls'
+    # optional `libcrux-provider` feature pull in. No path on native, wasm32 or `--target all`;
+    # openmls_rust_crypto uses hpke-rs-rust-crypto. Clears with openmls 0.10 (hpke-rs-libcrux 0.8.1 pins 0.0.11).
     "RUSTSEC-2026-0330",
     "RUSTSEC-2026-0331",
+    # libcrux-hmac-drbg 0.0.1 (fill_bytes panic at multiples of 65536). Lockfile-only: a
+    # dependency of openmls_libcrux_crypto 0.4, behind openmls' optional `libcrux-provider`
+    # feature. No path on native, wasm32 or `--target all`. Clears with openmls 0.10 (0.0.3).
     "RUSTSEC-2026-0329",
-    # crypto-bigint 0.5 via p256 in openmls_rust_crypto. Only the P-256 suites touch it
-    # and we use none; the fix needs p256 0.14, which waits on openmls.
+    # crypto-bigint 0.5.5 (timing variability in constant-time ops). Compiled on native and
+    # wasm32 via elliptic-curve 0.13 <- p256/p384/k256 0.13 <- hpke-rs-rust-crypto 0.7,
+    # openmls_rust_crypto 0.6, openmls_basic_credential 0.6. Only the P-256/P-384/K-256 code
+    # paths use it; this crate hard-codes the X25519+MLKEM768/Ed25519 suite, so no P-curve
+    # secret is ever generated or used here. Fix needs p256 0.14 (crypto-bigint 0.7), which
+    # arrives with openmls_rust_crypto 0.7 / openmls_basic_credential 0.7.
     "RUSTSEC-2026-0387",
-    # curve25519-dalek 4.1.3 via openmls_rust_crypto (ed25519/x25519-dalek 2). The bug is
-    # in the AVX-512 backend, which wasm cannot use. vodozemac already sits on 5.1.
+    # curve25519-dalek 4.1.3 (wrong results in the AVX-512 backend). Compiled on native and
+    # wasm32 via ed25519-dalek 2.2 (openmls_rust_crypto 0.6, openmls_basic_credential 0.6) and
+    # x25519-dalek 2.0 (hpke-rs-rust-crypto 0.7). In 4.1.x the AVX-512 code exists only under
+    # cfg(nightly), which its build.rs emits for a nightly rustc; CI and releases build on
+    # stable, and wasm32 gets the serial backend. x25519 is unaffected per the advisory.
+    # vodozemac is already on curve25519-dalek 5.1. Fix needs ed25519-dalek 3 / x25519-dalek 3,
+    # which arrive with openmls_rust_crypto 0.7 / openmls_basic_credential 0.7 / hpke-rs 0.8.
     "RUSTSEC-2026-0620",
 ]
