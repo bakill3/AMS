@@ -4,6 +4,7 @@ import * as C from './crypto.js';
 import * as Vault from './vault.js';
 import * as Passkeys from './passkeys.js';
 import { audit } from './transparency.js';
+import * as Mls from './mls.js';
 import { api, apiBytes, setCsrf } from './api.js';
 import {
   $, h, icon, avatar, toast, debounce, timeFmt, dateTimeFmt, shortTime, dayLabel, number, bytes, fpFormat, scramble,
@@ -40,6 +41,8 @@ const state = {
   receipts: new Map(),
   attachment: null,
   objectUrls: new Map(),
+  mls: false,
+  sentMls: new Map(),
 };
 const rendered = new Set();
 let tempSeq = 0;
@@ -99,6 +102,33 @@ function decode(env) {
   if (state.decoded.has(env.id)) return state.decoded.get(env.id);
   const c = state.conversations.get(env.conversation_id);
   const msg = { ...env, payload: null, status: 'ok' };
+
+  // MLS envelopes: the group ratchet authenticates and decrypts. Each is processed
+  // exactly once, in id order, which is why decode() caches by id.
+  if (env.version === 4) {
+    const own = env.sender_id === me.id && env.device_id === Mls.deviceInfo()?.row;
+    if (own) {
+      // Our own ciphertext cannot be decrypted by our own ratchet (that is the point);
+      // the plaintext was kept when we sent it. Commits we made were merged then.
+      const kept = state.sentMls.get(env.id);
+      if (kept) msg.payload = kept;
+      else if (env.kind === 'message') { msg.status = 'no-key'; return msg; } // stream beat the POST reply
+      else msg.status = 'handshake';
+    } else if (!c || !c.group_id || !state.mls || !Mls.haveGroup(c)) {
+      // The welcome may still be on its way; leave this one uncached so it is retried.
+      msg.status = 'no-key';
+      return msg;
+    } else {
+      const out = Mls.process(c, env);
+      if (out.kind === 'message') msg.payload = out.payload;
+      else if (out.kind === 'error') { msg.status = 'undecryptable'; msg.reason = out.error; }
+      else msg.status = 'handshake';
+      if (out.kind === 'commit' && c) refreshConversation(c.id).catch(() => {});
+    }
+    state.decoded.set(env.id, msg);
+    return msg;
+  }
+
   const signKey = signKeyOf(env.sender_id);
   const nonce = C.unb64(env.nonce);
   const ct = C.unb64(env.ciphertext);
@@ -140,6 +170,24 @@ function addEnvelope(env) {
   t.messages.push(msg);
   t.messages.sort((a, b) => a.id - b.id);
   return msg;
+}
+
+// MLS messages that arrived before the Welcome were left as no-key. Once the group
+// exists, run them through the ratchet in the order the server assigned.
+function retryUndecoded(conversationId) {
+  const t = state.threads.get(conversationId);
+  if (!t) return;
+  let changed = false;
+  t.messages = t.messages.map((m) => {
+    if (m.status !== 'no-key' || m.version !== 4) return m;
+    const again = decode(m);
+    if (again.status !== 'no-key') changed = true;
+    return again;
+  });
+  if (changed) {
+    if (state.activeId === conversationId) renderMessages();
+    renderList();
+  }
 }
 
 function rememberMembers(c) {
@@ -187,6 +235,19 @@ async function startDirect(user) {
   if (existing) return openConversation(existing.id);
 
   await vetRecipients([user]);
+  if (state.mls) {
+    // Prefer MLS when the other side has a device with key packages; fall back to v3 otherwise.
+    try {
+      const { conversation } = await Mls.create('direct', [user.username], null);
+      upsert(conversation);
+      renderList();
+      await openConversation(conversation.id);
+      toast('Conversation started with MLS: every message gets its own key.', 'ok');
+      return;
+    } catch (e) {
+      if (!/MLS-capable device/.test(e.message)) throw e;
+    }
+  }
   const { key, draw, verified } = await freshKey();
   const { conversation, created } = await api('/api/conversations', {
     method: 'POST',
@@ -201,6 +262,18 @@ async function startDirect(user) {
 
 async function createGroup(title, users) {
   await vetRecipients(users);
+  if (state.mls) {
+    try {
+      const { conversation } = await Mls.create('group', users.map((u) => u.username), title);
+      upsert(conversation);
+      renderList();
+      await openConversation(conversation.id);
+      toast('Group started with MLS (RFC 9420).', 'ok');
+      return;
+    } catch (e) {
+      if (!/MLS-capable device/.test(e.message)) throw e;
+    }
+  }
   const { key, draw, verified } = await freshKey();
   const { conversation } = await api('/api/conversations', {
     method: 'POST',
@@ -217,6 +290,13 @@ async function createGroup(title, users) {
 async function rotate(c, addUsers = []) {
   const recipients = [...c.members, ...addUsers];
   await vetRecipients(recipients);
+  if (c.protocol === 'mls') {
+    const { conversation } = await Mls.commitMembership(c, { add: addUsers.map((u) => u.username) });
+    upsert(conversation);
+    if (state.activeId === c.id) renderHeader();
+    renderList();
+    return { conversation, verified: false, draw: null };
+  }
   const { key, draw, verified } = await freshKey();
   const { conversation } = await api(`/api/conversations/${c.id}/epochs`, {
     method: 'POST',
@@ -247,6 +327,7 @@ function previewText(c) {
   if (!c.last_message) return c.kind === 'group' ? `${c.members.length} members · say hi 👋` : 'New conversation · say hi 👋';
   const msg = decode(c.last_message);
   const who = msg.sender_id === me.id ? 'You: ' : c.kind === 'group' ? `${userName(msg.sender_id).split(' ')[0]}: ` : '';
+  if (msg.status === 'handshake') return c.protocol === 'mls' ? '🔐 Group keys updated' : '';
   if (msg.status !== 'ok') return '⚠ Unverified message';
   const att = msg.payload.att?.[0];
   return who + (msg.payload.text?.replace(/\s+/g, ' ') || (att ? `📎 ${att.name}` : ''));
@@ -416,6 +497,7 @@ function renderMessages({ scroll = 'auto' } = {}) {
   let prev = null;
   let lastEpoch = null;
   for (const m of [...t.messages, ...t.pending]) {
+    if (m.status === 'handshake') continue; // MLS commits and proposals: ratchet traffic, nothing to show
     const d = new Date(m.created_at);
     if (d.toDateString() !== lastDay) {
       frag.append(h('div', { class: 'day' }, dayLabel(d)));
@@ -484,6 +566,7 @@ function fillBubble(c, m, text, meta, media, cipher) {
 
   if (m.status && m.status !== 'ok') {
     text.textContent = STATUS_TEXT[m.status];
+    if (m.reason) text.title = m.reason;
   } else {
     text.textContent = m.payload?.text ?? '';
     for (const att of m.payload?.att ?? []) media.append(attachmentNode(c, att));
@@ -620,6 +703,20 @@ async function send(retried = false) {
   renderMessages({ scroll: 'bottom' });
 
   try {
+    if (c.protocol === 'mls') {
+      if (!state.mls || !Mls.haveGroup(c)) throw new Error('This device has not joined the group yet. Reload to pick up the welcome.');
+      const { message } = await Mls.send(c, payload);
+      state.sentMls.set(message.id, payload);
+      rendered.add(message.id);
+      t.pending = t.pending.filter((p) => p !== temp);
+      const msg = addEnvelope(message) ?? decode(message);
+      retryUndecoded(c.id);
+      const conv = state.conversations.get(c.id);
+      if (conv && msg) conv.last_message = message;
+      if (state.activeId === c.id) renderMessages({ scroll: 'bottom' });
+      renderList();
+      return;
+    }
     c = await ensureFreshEpoch(c);
     const key = epochKey(c, c.current_epoch);
     if (!key) throw new Error('You do not hold the current key for this conversation.');
@@ -815,7 +912,20 @@ function connect() {
     if (conv && message.sender_id === me.id && message.epoch === conv.current_epoch) conv.next_counter = Math.max(conv.next_counter || 1, message.counter + 1);
     onMessage(message);
   });
-  on('conversation.created', ({ conversation_id: id }) => refreshConversation(id));
+  on('conversation.created', async ({ conversation_id: id }) => {
+    // An MLS conversation arrives with a Welcome for this device; join before showing it.
+    if (state.mls) await Mls.drainWelcomes().catch(() => []);
+    await refreshConversation(id);
+    retryUndecoded(id);
+  });
+  on('mls.welcome', async () => {
+    if (!state.mls) return;
+    const joined = await Mls.drainWelcomes().catch(() => []);
+    for (const { conversation_id: id } of joined) {
+      await refreshConversation(id);
+      retryUndecoded(id);
+    }
+  });
   on('conversation.updated', ({ conversation_id: id }) => refreshConversation(id));
   on('conversation.left', ({ conversation_id: id }) => removeConversation(id));
   on('typing', onTyping);
@@ -859,6 +969,16 @@ async function runAudit() {
         problems.push('The log contains keys for your account that you never registered!');
       }
     }
+    // Devices bound to my account. This tab knows its own; anything else was added
+    // from another browser or by someone holding my identity key.
+    const myDevices = result.devices.get(me.id) ?? [];
+    const thisDevice = Mls.deviceInfo();
+    for (const d of myDevices) {
+      if (thisDevice && d.deviceId === thisDevice.device_id && d.mlsSign !== thisDevice.mlsSign) {
+        problems.push('The log binds a different MLS key to this device than the one it holds!');
+      }
+    }
+    state.trust.devices = myDevices.length;
     for (const user of state.users.values()) {
       if (user.id === me.id) continue;
       const latest = state.trust.keys.get(user.id)?.at(-1);
@@ -1307,6 +1427,8 @@ function wire() {
 
   wire();
   try { if (localStorage.getItem('ams.cipher') === '1') setCipher(true, false); } catch { /* ignore */ }
+  state.mls = await Mls.init(me, state.identity).catch((e) => { console.warn('MLS init failed', e); return false; });
+  if (state.mls) await Mls.drainWelcomes().catch(() => []);
   await Promise.all([loadConversations().catch((e) => toast(e.message)), refreshEntropy(), refreshPresence()]);
   connect();
   runAudit().then(refreshEntropy);

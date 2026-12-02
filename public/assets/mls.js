@@ -1,0 +1,217 @@
+// MLS (RFC 9420) for the browser, on top of the ams-core wasm module.
+//
+// One MlsClient per device. Its state (signature key, key packages, every group's
+// ratchet tree and secrets) lives inside the wasm heap and is snapshotted into
+// sessionStorage, encrypted with a key derived from the unlocked identity, after
+// every operation that changes it. Closing the tab forgets it; the next sign-in
+// registers a fresh device.
+import * as C from './crypto.js';
+import { api } from './api.js';
+
+const SNAPSHOT_KEY = 'ams.mls';
+const DEVICE_KEY = 'ams.mls.device';
+const MIN_KEY_PACKAGES = 10;
+
+let core = null;
+let client = null;
+let device = null;      // {device_id, row, label}
+let wrapKey = null;     // 32 bytes, derived from the identity
+
+export const available = () => client !== null;
+export const deviceInfo = () => device;
+
+async function loadCore() {
+  if (core) return core;
+  const mod = await import('./core/ams_core.js');
+  await mod.default({ module_or_path: new URL('./core/ams_core_bg.wasm', import.meta.url) });
+  core = mod;
+  return core;
+}
+
+function snapshotKey(identity) {
+  // Domain-separated from everything else the identity signs or seals.
+  return C.blake2b(C.concat(C.utf8('ams:mls-snapshot:v1:'), identity.signSecret), 32);
+}
+
+function persist() {
+  if (!client || !wrapKey) return;
+  const bytes = client.snapshot();
+  const nonce = C.random(C.NONCE_BYTES);
+  const sealed = C.aeadEncrypt(bytes, C.utf8('ams:mls-snapshot'), nonce, wrapKey);
+  try {
+    sessionStorage.setItem(SNAPSHOT_KEY, C.b64(C.concat(nonce, sealed)));
+    sessionStorage.setItem(DEVICE_KEY, JSON.stringify(device));
+  } catch { /* storage full or disabled: next load re-registers */ }
+}
+
+function restore() {
+  try {
+    const blob = sessionStorage.getItem(SNAPSHOT_KEY);
+    const dev = sessionStorage.getItem(DEVICE_KEY);
+    if (!blob || !dev) return false;
+    const raw = C.unb64(blob);
+    const plain = C.aeadDecrypt(raw.slice(C.NONCE_BYTES), C.utf8('ams:mls-snapshot'), raw.slice(0, C.NONCE_BYTES), wrapKey);
+    client = core.MlsClient.fromSnapshot(plain);
+    device = JSON.parse(dev);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Boot the MLS layer for this tab: restore the device if the snapshot is intact,
+ * otherwise create a new device, bind it to the account with the identity key,
+ * and publish key packages. Returns false if the wasm module cannot load.
+ */
+export async function init(me, identity) {
+  try { await loadCore(); } catch (e) { console.warn('ams-core failed to load; MLS conversations are unavailable', e); return false; }
+  wrapKey = snapshotKey(identity);
+  if (restore()) {
+    await topUpKeyPackages().catch(() => {});
+    return true;
+  }
+
+  const deviceId = C.hex(C.random(16));
+  client = new core.MlsClient(`${me.username}/${deviceId}`);
+  const mlsPublic = client.signaturePublicKey();
+  const binding = C.utf8(`ams:device:v1:${me.id}:${deviceId}:${mlsPublic}`);
+  const signature = C.b64(C.signDetached(binding, identity.signSecret));
+  const label = `${navigator.platform || 'Browser'} · ${new Date().toLocaleDateString()}`;
+  const { device: registered } = await api('/api/devices', {
+    method: 'POST',
+    body: { device_id: deviceId, label, mls_signature_public: mlsPublic, registration_signature: signature },
+  });
+  device = { device_id: deviceId, row: registered.id, label, mlsSign: mlsPublic };
+  await topUpKeyPackages();
+  persist();
+  return true;
+}
+
+export async function topUpKeyPackages() {
+  const mine = await api('/api/devices');
+  const have = mine.devices.find((d) => d.device_id === device.device_id)?.key_packages ?? 0;
+  if (have >= MIN_KEY_PACKAGES) return;
+  const packages = [];
+  for (let i = have; i < MIN_KEY_PACKAGES * 2; i++) packages.push(client.keyPackage());
+  await api(`/api/devices/${device.device_id}/key-packages`, { method: 'POST', body: { key_packages: packages } });
+  persist();
+}
+
+/** Claim one key package per device of each user. Returns [{id, user_id, device_id, key_package}] for devices that had one. */
+async function claim(usernames) {
+  const { devices } = await api('/api/mls/key-packages/claim', { method: 'POST', body: { usernames } });
+  const packages = devices.filter((d) => d.key_package);
+  if (!packages.length) throw new Error('None of those people have an MLS-capable device online yet.');
+  return packages;
+}
+
+const groupIdFor = () => C.hex(C.random(16));
+
+/** Start an MLS conversation. Server allocates the conversation; we build the group. */
+export async function create(kind, usernames, title) {
+  const packages = await claim(usernames);
+  const groupId = groupIdFor();
+  client.createGroup(groupId);
+  const { commit, welcome } = client.addMembers(groupId, packages.map((p) => p.key_package));
+  const welcomes = Object.fromEntries(packages.map((p) => [p.id, welcome]));
+  try {
+    const result = await api('/api/mls/conversations', {
+      method: 'POST',
+      body: { device_id: device.device_id, kind, usernames, title, group_id: groupId, commit, welcomes },
+    });
+    client.mergePendingCommit(groupId);
+    persist();
+    return result;
+  } catch (e) {
+    client.clearPendingCommit(groupId);
+    throw e;
+  }
+}
+
+/** Add and/or remove people. Removing uses the leaf index of each of their devices. */
+export async function commitMembership(c, { add = [], remove = [] } = {}) {
+  const groupId = c.group_id;
+  let commit; let welcome = null; let packages = [];
+  if (add.length) {
+    packages = await claim(add);
+    ({ commit, welcome } = client.addMembers(groupId, packages.map((p) => p.key_package)));
+  }
+  if (remove.length) {
+    if (commit) throw new Error('Add and remove in separate steps.');
+    const members = client.members(groupId);
+    const leaves = members.filter((m) => remove.some((u) => m.identity.startsWith(`${u}/`))).map((m) => m.index);
+    if (!leaves.length) throw new Error('None of those people are in the group.');
+    ({ commit } = client.removeMembers(groupId, leaves));
+  }
+  if (!commit) {
+    ({ commit } = client.selfUpdate(groupId));
+  }
+  const welcomes = welcome ? Object.fromEntries(packages.map((p) => [p.id, welcome])) : {};
+  try {
+    const result = await api(`/api/mls/conversations/${c.id}/commits`, {
+      method: 'POST',
+      body: { device_id: device.device_id, epoch: c.current_epoch, commit, welcomes, add_usernames: add, remove_usernames: remove },
+    });
+    client.mergePendingCommit(groupId);
+    persist();
+    return result;
+  } catch (e) {
+    client.clearPendingCommit(groupId);
+    throw e;
+  }
+}
+
+export async function send(c, payload) {
+  const bytes = C.utf8(JSON.stringify(payload));
+  const message = client.encrypt(c.group_id, bytes);
+  const result = await api(`/api/mls/conversations/${c.id}/messages`, {
+    method: 'POST',
+    body: { device_id: device.device_id, epoch: c.current_epoch, message },
+  });
+  persist();
+  return result;
+}
+
+/**
+ * Feed an incoming MLS envelope through the group. Returns
+ *   {kind: 'message', payload} for application data,
+ *   {kind: 'commit'|'proposal'|'own'|'own-commit'} for handshake traffic,
+ *   {kind: 'error', error} when the group rejects it.
+ */
+export function process(c, env) {
+  if (!client || !c.group_id) return { kind: 'error', error: 'no group state' };
+  try {
+    const out = client.process(c.group_id, env.ciphertext);
+    persist();
+    if (out.kind === 'message' && out.plaintext) {
+      return { kind: 'message', payload: JSON.parse(new TextDecoder().decode(out.plaintext)), sender: out.sender };
+    }
+    return { kind: out.kind };
+  } catch (e) {
+    return { kind: 'error', error: String(e) };
+  }
+}
+
+/** Pull and apply pending Welcomes. Returns the conversation ids we joined. */
+export async function drainWelcomes() {
+  if (!client) return [];
+  const { welcomes } = await api(`/api/devices/${device.device_id}/welcomes`);
+  const joined = [];
+  for (const w of welcomes) {
+    try {
+      const groupId = client.joinFromWelcome(w.welcome);
+      joined.push({ conversation_id: w.conversation_id, group_id: groupId });
+    } catch (e) {
+      console.warn('welcome rejected', w.conversation_id, e);
+    }
+    // Acknowledge either way: a welcome that failed once will fail again.
+    await api(`/api/devices/${device.device_id}/welcomes/${w.conversation_id}/ack`, { method: 'POST', body: {} }).catch(() => {});
+  }
+  if (joined.length) persist();
+  return joined;
+}
+
+export const epochOf = (c) => (client && c.group_id ? Number(client.epoch(c.group_id)) : null);
+export const membersOf = (c) => (client && c.group_id ? client.members(c.group_id) : []);
+export const haveGroup = (c) => { try { return epochOf(c) !== null; } catch { return false; } };
