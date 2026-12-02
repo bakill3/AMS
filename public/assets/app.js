@@ -107,20 +107,24 @@ function decode(env) {
   // exactly once, in id order, which is why decode() caches by id.
   if (env.version === 4) {
     const own = env.sender_id === me.id && env.device_id === Mls.deviceInfo()?.row;
-    if (own) {
-      // Our own ciphertext cannot be decrypted by our own ratchet (that is the point);
-      // the plaintext was kept when we sent it. Commits we made were merged then.
-      const kept = state.sentMls.get(env.id);
-      if (kept) msg.payload = kept;
-      else if (env.kind === 'message') { msg.status = 'no-key'; return msg; } // stream beat the POST reply
-      else msg.status = 'handshake';
+    // A message key is deleted once used, so anything already opened on this device
+    // comes from the local plaintext store (which is also how our own messages show).
+    const kept = state.sentMls.get(env.id) ?? Mls.recall(env.id);
+    if (kept) {
+      msg.payload = kept;
+    } else if (own) {
+      if (env.kind === 'message') { msg.status = 'no-key'; return msg; } // stream beat the POST reply
+      msg.status = 'handshake';
     } else if (!c || !c.group_id || !state.mls || !Mls.haveGroup(c)) {
       // The welcome may still be on its way; leave this one uncached so it is retried.
       msg.status = 'no-key';
       return msg;
+    } else if (env.kind !== 'message' && env.epoch < Mls.epochOf(c)) {
+      // A commit we already applied: the Welcome put us at this epoch, or we merged it.
+      msg.status = 'handshake';
     } else {
       const out = Mls.process(c, env);
-      if (out.kind === 'message') msg.payload = out.payload;
+      if (out.kind === 'message') { msg.payload = out.payload; Mls.remember(env.id, out.payload); }
       else if (out.kind === 'error') { msg.status = 'undecryptable'; msg.reason = out.error; }
       else msg.status = 'handshake';
       if (out.kind === 'commit' && c) refreshConversation(c.id).catch(() => {});
@@ -707,6 +711,7 @@ async function send(retried = false) {
       if (!state.mls || !Mls.haveGroup(c)) throw new Error('This device has not joined the group yet. Reload to pick up the welcome.');
       const { message } = await Mls.send(c, payload);
       state.sentMls.set(message.id, payload);
+      Mls.remember(message.id, payload);
       rendered.add(message.id);
       t.pending = t.pending.filter((p) => p !== temp);
       const msg = addEnvelope(message) ?? decode(message);
@@ -1199,6 +1204,7 @@ function openKeyDrawer() {
 async function openSettings() {
   const safety = C.safetyNumber(state.identity.signPublic, state.identity.boxPublic);
   const passkeyList = h('div', { class: 'members' }, h('span', { class: 'fine' }, 'Loading…'));
+  const deviceList = h('div', { class: 'members' }, h('span', { class: 'fine' }, 'Loading…'));
   const addPasskey = h('button', { class: 'btn btn-ghost btn-block', type: 'button', onclick: registerPasskey }, icon('passkey'), 'Add a passkey');
   if (!Passkeys.supported()) { addPasskey.disabled = true; addPasskey.lastChild.textContent = 'Passkeys are not supported in this browser'; }
 
@@ -1211,6 +1217,9 @@ async function openSettings() {
     passkeyList,
     addPasskey,
     h('p', { class: 'fine' }, 'With the WebAuthn PRF extension, a passkey both signs you in and unlocks your end-to-end keys - no password needed.'),
+    h('div', { class: 'section-title' }, 'Devices'),
+    deviceList,
+    h('p', { class: 'fine' }, 'Each device holds its own MLS signature key, bound to your account key and recorded in the transparency log. A device you do not recognise means someone holds your identity key: revoke it and change your password.'),
     h('div', { class: 'section-title' }, 'Key transparency'),
     h('div', { class: `source-card${state.trust.ok ? '' : ' local'}` },
       h('span', { class: 'pillar-icon' }, icon(state.trust.ok ? 'tree' : 'alert')),
@@ -1230,6 +1239,33 @@ async function openSettings() {
     const { passkeys } = await api('/api/passkeys');
     renderPasskeys(passkeyList, passkeys);
   } catch (e) { passkeyList.replaceChildren(h('span', { class: 'fine' }, e.message)); }
+  renderDevices(deviceList).catch((e) => deviceList.replaceChildren(h('span', { class: 'fine' }, e.message)));
+}
+
+async function renderDevices(container) {
+  const { devices } = await api('/api/devices');
+  const mine = Mls.deviceInfo()?.device_id;
+  if (!devices.length) { container.replaceChildren(h('span', { class: 'fine' }, state.mls ? 'No devices.' : 'MLS is unavailable in this browser.')); return; }
+  container.replaceChildren(...devices.map((d) => {
+    const current = d.device_id === mine;
+    const seen = d.last_seen_at ? dateTimeFmt.format(new Date(`${d.last_seen_at}Z`.replace(' ', 'T'))) : 'never';
+    return h('div', { class: 'member' },
+      h('span', { class: 'pillar-icon small' }, icon('key')),
+      h('div', { class: 'member-main' },
+        h('strong', {}, d.label + (current ? ' (this one)' : '')),
+        h('span', {}, `${d.device_id.slice(0, 8)} · last seen ${seen} · ${d.packages ?? 0} key packages`)),
+      h('button', {
+        class: 'icon-btn', type: 'button', title: current ? 'Revoke this device and leave its groups' : 'Revoke device',
+        onclick: async () => {
+          if (!confirm(current ? 'Revoke this device? You will drop out of every MLS conversation on this browser.' : `Revoke ${d.label}? It will no longer be able to send or join conversations.`)) return;
+          try {
+            await Mls.revoke(d.device_id);
+            if (current) state.mls = false;
+            await renderDevices(container);
+          } catch (err) { toast(err.message); }
+        },
+      }, icon('trash')));
+  }));
 }
 
 function renderPasskeys(container, passkeys) {

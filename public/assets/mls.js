@@ -1,21 +1,23 @@
 // MLS (RFC 9420) for the browser, on top of the ams-core wasm module.
 //
 // One MlsClient per device. Its state (signature key, key packages, every group's
-// ratchet tree and secrets) lives inside the wasm heap and is snapshotted into
-// sessionStorage, encrypted with a key derived from the unlocked identity, after
-// every operation that changes it. Closing the tab forgets it; the next sign-in
-// registers a fresh device.
+// ratchet tree and secrets) lives inside the wasm heap and is snapshotted after
+// every operation that changes it, encrypted with a key derived from the unlocked
+// identity. The first tab for an account owns the browser's device and keeps the
+// snapshot in localStorage, so the device survives closing the tab. A second tab
+// opened at the same time cannot share a ratchet, so it becomes a throwaway device
+// that lives only as long as that tab.
 import * as C from './crypto.js';
 import { api } from './api.js';
 
-const SNAPSHOT_KEY = 'ams.mls';
-const DEVICE_KEY = 'ams.mls.device';
 const MIN_KEY_PACKAGES = 10;
 
 let core = null;
 let client = null;
-let device = null;      // {device_id, row, label}
+let device = null;      // {device_id, row, label, mlsSign}
 let wrapKey = null;     // 32 bytes, derived from the identity
+let store = null;       // localStorage for the owning tab, sessionStorage otherwise
+let keys = null;        // {snapshot, device} storage keys, per account
 
 export const available = () => client !== null;
 export const deviceInfo = () => device;
@@ -33,21 +35,33 @@ function snapshotKey(identity) {
   return C.blake2b(C.concat(C.utf8('ams:mls-snapshot:v1:'), identity.signSecret), 32);
 }
 
+// Only one tab may drive a device: two copies of the same ratchet would diverge.
+// Web Locks are released when the tab closes. Without the API, assume ownership.
+async function claimOwnership(userId) {
+  if (!navigator.locks) return true;
+  return new Promise((resolve) => {
+    navigator.locks.request(`ams.mls.${userId}`, { ifAvailable: true }, (lock) => {
+      resolve(lock !== null);
+      return lock ? new Promise(() => {}) : undefined;
+    }).catch(() => resolve(true));
+  });
+}
+
 function persist() {
   if (!client || !wrapKey) return;
   const bytes = client.snapshot();
   const nonce = C.random(C.NONCE_BYTES);
   const sealed = C.aeadEncrypt(bytes, C.utf8('ams:mls-snapshot'), nonce, wrapKey);
   try {
-    sessionStorage.setItem(SNAPSHOT_KEY, C.b64(C.concat(nonce, sealed)));
-    sessionStorage.setItem(DEVICE_KEY, JSON.stringify(device));
+    store.setItem(keys.snapshot, C.b64(C.concat(nonce, sealed)));
+    store.setItem(keys.device, JSON.stringify(device));
   } catch { /* storage full or disabled: next load re-registers */ }
 }
 
 function restore() {
   try {
-    const blob = sessionStorage.getItem(SNAPSHOT_KEY);
-    const dev = sessionStorage.getItem(DEVICE_KEY);
+    const blob = store.getItem(keys.snapshot);
+    const dev = store.getItem(keys.device);
     if (!blob || !dev) return false;
     const raw = C.unb64(blob);
     const plain = C.aeadDecrypt(raw.slice(C.NONCE_BYTES), C.utf8('ams:mls-snapshot'), raw.slice(0, C.NONCE_BYTES), wrapKey);
@@ -67,9 +81,16 @@ function restore() {
 export async function init(me, identity) {
   try { await loadCore(); } catch (e) { console.warn('ams-core failed to load; MLS conversations are unavailable', e); return false; }
   wrapKey = snapshotKey(identity);
+  keys = { snapshot: `ams.mls.${me.id}`, device: `ams.mls.${me.id}.device` };
+  store = (await claimOwnership(me.id)) ? localStorage : sessionStorage;
   if (restore()) {
-    await topUpKeyPackages().catch(() => {});
-    return true;
+    // The server may have revoked us while we were away.
+    const mine = await api('/api/devices').catch(() => null);
+    if (mine && mine.devices.some((d) => d.device_id === device.device_id)) {
+      await topUpKeyPackages().catch(() => {});
+      return true;
+    }
+    client = null; device = null;
   }
 
   const deviceId = C.hex(C.random(16));
@@ -77,7 +98,7 @@ export async function init(me, identity) {
   const mlsPublic = client.signaturePublicKey();
   const binding = C.utf8(`ams:device:v1:${me.id}:${deviceId}:${mlsPublic}`);
   const signature = C.b64(C.signDetached(binding, identity.signSecret));
-  const label = `${navigator.platform || 'Browser'} · ${new Date().toLocaleDateString()}`;
+  const label = `${navigator.platform || 'Browser'} · ${new Date().toLocaleDateString()}${store === sessionStorage ? ' · extra tab' : ''}`;
   const { device: registered } = await api('/api/devices', {
     method: 'POST',
     body: { device_id: deviceId, label, mls_signature_public: mlsPublic, registration_signature: signature },
@@ -90,7 +111,7 @@ export async function init(me, identity) {
 
 export async function topUpKeyPackages() {
   const mine = await api('/api/devices');
-  const have = mine.devices.find((d) => d.device_id === device.device_id)?.key_packages ?? 0;
+  const have = mine.devices.find((d) => d.device_id === device.device_id)?.packages ?? 0;
   if (have >= MIN_KEY_PACKAGES) return;
   const packages = [];
   for (let i = have; i < MIN_KEY_PACKAGES * 2; i++) packages.push(client.keyPackage());
@@ -215,3 +236,42 @@ export async function drainWelcomes() {
 export const epochOf = (c) => (client && c.group_id ? Number(client.epoch(c.group_id)) : null);
 export const membersOf = (c) => (client && c.group_id ? client.members(c.group_id) : []);
 export const haveGroup = (c) => { try { return epochOf(c) !== null; } catch { return false; } };
+// MLS deletes a message key once it has been used, so a message can be decrypted
+// exactly once. The plaintext is kept here, encrypted under the identity-derived
+// key, so history is still readable after a reload. Attachments are references, so
+// entries stay small. Cleared when the device is revoked.
+export function remember(messageId, payload) {
+  if (!wrapKey || !store) return;
+  try {
+    const nonce = C.random(C.NONCE_BYTES);
+    const sealed = C.aeadEncrypt(C.utf8(JSON.stringify(payload)), C.utf8(`ams:mls-plain:${messageId}`), nonce, wrapKey);
+    store.setItem(`${keys.snapshot}.m.${messageId}`, C.b64(C.concat(nonce, sealed)));
+  } catch { /* storage full: history for this message is lost on reload */ }
+}
+
+export function recall(messageId) {
+  if (!wrapKey || !store) return null;
+  try {
+    const raw = store.getItem(`${keys.snapshot}.m.${messageId}`);
+    if (!raw) return null;
+    const bytes = C.unb64(raw);
+    return JSON.parse(new TextDecoder().decode(C.aeadDecrypt(bytes.slice(C.NONCE_BYTES), C.utf8(`ams:mls-plain:${messageId}`), bytes.slice(0, C.NONCE_BYTES), wrapKey)));
+  } catch {
+    return null;
+  }
+}
+
+function forgetAll() {
+  try {
+    for (const k of Object.keys(store)) if (k.startsWith(keys.snapshot)) store.removeItem(k);
+  } catch { /* ignore */ }
+}
+
+/** Revoke a device on the server. Revoking this one also wipes its local state. */
+export async function revoke(deviceId) {
+  await api(`/api/devices/${deviceId}/revoke`, { method: 'POST', body: {} });
+  if (device && deviceId === device.device_id) {
+    forgetAll();
+    client = null; device = null;
+  }
+}
