@@ -252,7 +252,7 @@ final class ConversationRepository
     {
         $directKey = $kind === 'direct' ? self::directKey($memberIds[0], $memberIds[1]) : null;
 
-        $this->pdo->beginTransaction();
+        $own = $this->begin();
         try {
             $this->pdo->prepare('INSERT INTO conversations (kind, protocol, title, direct_key, created_by, current_epoch) VALUES (?, ?, ?, ?, ?, 1)')
                 ->execute([$kind, 'mls', $title, $directKey, $creatorId]);
@@ -264,11 +264,15 @@ final class ConversationRepository
             foreach ($memberIds as $userId) {
                 $member->execute([$id, $userId, $userId === $creatorId ? 'owner' : 'member']);
             }
-            $this->pdo->commit();
+            if ($own) {
+                $this->pdo->commit();
+            }
 
             return $id;
         } catch (PDOException $e) {
-            $this->pdo->rollBack();
+            if ($own) {
+                $this->pdo->rollBack();
+            }
             if ($directKey !== null && (int) ($e->errorInfo[1] ?? 0) === 1062 && ($existing = $this->findDirectId($memberIds[0], $memberIds[1])) !== null) {
                 return $existing;
             }
@@ -285,16 +289,18 @@ final class ConversationRepository
      */
     public function advanceMlsEpoch(int $conversationId, int $expectedEpoch, array $addIds, array $removeIds): int
     {
-        $this->pdo->beginTransaction();
+        $own = $this->begin();
         try {
             $stmt = $this->pdo->prepare('SELECT current_epoch FROM conversations WHERE id = ? FOR UPDATE');
             $stmt->execute([$conversationId]);
             if ((int) $stmt->fetchColumn() !== $expectedEpoch) {
-                $this->pdo->rollBack();
+                if ($own) {
+                    $this->pdo->rollBack();
+                }
                 throw new \DomainException('The group moved to a new epoch meanwhile. Process it and try again.');
             }
             $epoch = $expectedEpoch + 1;
-            $this->pdo->prepare('UPDATE conversations SET current_epoch = ?, rotation_required = 0 WHERE id = ?')->execute([$epoch, $conversationId]);
+            $this->pdo->prepare('UPDATE conversations SET current_epoch = ? WHERE id = ?')->execute([$epoch, $conversationId]);
             $this->pdo->prepare('INSERT INTO conversation_epochs (conversation_id, epoch, key_source, created_by) VALUES (?, ?, ?, ?)')
                 ->execute([$conversationId, $epoch, 'mls', 0]);
 
@@ -306,13 +312,137 @@ final class ConversationRepository
                 $marks = implode(',', array_fill(0, count($removeIds), '?'));
                 $this->pdo->prepare("DELETE FROM conversation_members WHERE conversation_id = ? AND user_id IN ($marks)")->execute([$conversationId, ...$removeIds]);
             }
-            $this->pdo->commit();
+            if ($own) {
+                $this->pdo->commit();
+            }
 
             return $epoch;
         } catch (PDOException $e) {
-            $this->pdo->rollBack();
+            if ($own) {
+                $this->pdo->rollBack();
+            }
             throw $e;
         }
+    }
+
+    /** Start a transaction unless the caller already holds one. Returns whether we own it. */
+    public function begin(): bool
+    {
+        if ($this->pdo->inTransaction()) {
+            return false;
+        }
+        $this->pdo->beginTransaction();
+
+        return true;
+    }
+
+    /**
+     * Run $fn inside one transaction, joining the caller's if there is one. The MLS
+     * service uses it so an epoch advance, its welcomes and its commit row land together.
+     *
+     * @template T
+     * @param callable(): T $fn
+     * @return T
+     */
+    public function transaction(callable $fn): mixed
+    {
+        $own = $this->begin();
+        try {
+            $out = $fn();
+            if ($own) {
+                $this->pdo->commit();
+            }
+
+            return $out;
+        } catch (\Throwable $e) {
+            if ($own && $this->pdo->inTransaction()) {
+                $this->pdo->rollBack();
+            }
+            throw $e;
+        }
+    }
+
+    /* ---- Device ledger for MLS groups ----------------------------------------- */
+
+    /** @param list<int> $deviceRowIds */
+    public function addDevices(int $conversationId, array $deviceRowIds, int $epoch): void
+    {
+        $stmt = $this->pdo->prepare(
+            'INSERT INTO conversation_devices (conversation_id, device_id, joined_epoch, removed_epoch) VALUES (?, ?, ?, NULL)
+             ON DUPLICATE KEY UPDATE joined_epoch = VALUES(joined_epoch), removed_epoch = NULL'
+        );
+        foreach ($deviceRowIds as $id) {
+            $stmt->execute([$conversationId, $id, $epoch]);
+        }
+    }
+
+    /** @param list<int> $deviceRowIds */
+    public function removeDevices(int $conversationId, array $deviceRowIds, int $epoch): void
+    {
+        if ($deviceRowIds === []) {
+            return;
+        }
+        $marks = implode(',', array_fill(0, count($deviceRowIds), '?'));
+        $this->pdo->prepare("UPDATE conversation_devices SET removed_epoch = ? WHERE conversation_id = ? AND removed_epoch IS NULL AND device_id IN ($marks)")
+            ->execute([$epoch, $conversationId, ...$deviceRowIds]);
+    }
+
+    /**
+     * Devices still in the tree that should not be: revoked ones, and those of people
+     * who are no longer members. A commit has to remove them before anyone sends.
+     *
+     * @return list<array{id: int, user_id: int, device_id: string, username: string, reason: string}>
+     */
+    public function staleDevices(int $conversationId): array
+    {
+        $stmt = $this->pdo->prepare(
+            'SELECT d.id, d.user_id, d.device_id, u.username, d.revoked_at, m.user_id AS member
+             FROM conversation_devices cd
+             JOIN devices d ON d.id = cd.device_id
+             JOIN users u ON u.id = d.user_id
+             LEFT JOIN conversation_members m ON m.conversation_id = cd.conversation_id AND m.user_id = d.user_id
+             WHERE cd.conversation_id = ? AND cd.removed_epoch IS NULL AND (d.revoked_at IS NOT NULL OR m.user_id IS NULL)
+             ORDER BY d.id'
+        );
+        $stmt->execute([$conversationId]);
+
+        return array_values(array_map(static fn (array $r) => [
+            'id' => (int) $r['id'],
+            'user_id' => (int) $r['user_id'],
+            'device_id' => (string) $r['device_id'],
+            'username' => (string) $r['username'],
+            'reason' => $r['revoked_at'] !== null ? 'revoked' : 'left',
+        ], $stmt->fetchAll()));
+    }
+
+    /**
+     * Every device still in the tree, with its owner.
+     *
+     * @return list<array{id: int, user_id: int, device_id: string}>
+     */
+    public function devicesIn(int $conversationId): array
+    {
+        $stmt = $this->pdo->prepare(
+            'SELECT d.id, d.user_id, d.device_id FROM conversation_devices cd JOIN devices d ON d.id = cd.device_id
+             WHERE cd.conversation_id = ? AND cd.removed_epoch IS NULL ORDER BY d.id'
+        );
+        $stmt->execute([$conversationId]);
+
+        return array_values(array_map(static fn (array $r) => ['id' => (int) $r['id'], 'user_id' => (int) $r['user_id'], 'device_id' => (string) $r['device_id']], $stmt->fetchAll()));
+    }
+
+    /** @return list<int> MLS conversation ids this device currently sits in */
+    public function conversationsOfDevice(int $deviceRowId): array
+    {
+        $stmt = $this->pdo->prepare('SELECT conversation_id FROM conversation_devices WHERE device_id = ? AND removed_epoch IS NULL');
+        $stmt->execute([$deviceRowId]);
+
+        return array_values(array_map('intval', $stmt->fetchAll(PDO::FETCH_COLUMN)));
+    }
+
+    public function setRotationRequired(int $conversationId, bool $required): void
+    {
+        $this->pdo->prepare('UPDATE conversations SET rotation_required = ? WHERE id = ?')->execute([$required ? 1 : 0, $conversationId]);
     }
 
     /** @param array<int, string> $welcomes device row id => raw welcome */
@@ -340,6 +470,11 @@ final class ConversationRepository
             'title' => $r['title'],
             'welcome' => base64_encode($r['welcome']),
         ], $stmt->fetchAll()));
+    }
+
+    public function deleteWelcomesForDevice(int $deviceId): void
+    {
+        $this->pdo->prepare('DELETE FROM mls_welcomes WHERE device_id = ?')->execute([$deviceId]);
     }
 
     public function deleteWelcome(int $conversationId, int $deviceId): void

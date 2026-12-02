@@ -25,7 +25,7 @@ final class DeviceRepository
     {
         $this->pdo->prepare(
             'INSERT INTO devices (user_id, device_id, label, mls_signature_public, registration_signature) VALUES (?, ?, ?, ?, ?)
-             ON DUPLICATE KEY UPDATE label = VALUES(label), last_seen_at = NOW(3), revoked_at = NULL'
+             ON DUPLICATE KEY UPDATE label = VALUES(label), last_seen_at = NOW(3)'
         )->execute([$userId, $deviceId, $label, $mlsSignaturePublic, $registrationSignature]);
 
         return $this->find($userId, $deviceId)['id'] ?? throw new \RuntimeException('Device vanished after insert.');
@@ -39,6 +39,14 @@ final class DeviceRepository
         $row = $stmt->fetch();
 
         return $row ? self::present($row) : null;
+    }
+
+    public function isRevoked(int $userId, string $deviceId): bool
+    {
+        $stmt = $this->pdo->prepare('SELECT 1 FROM devices WHERE user_id = ? AND device_id = ? AND revoked_at IS NOT NULL');
+        $stmt->execute([$userId, $deviceId]);
+
+        return (bool) $stmt->fetchColumn();
     }
 
     /** @return array<string, mixed>|null */
@@ -78,6 +86,35 @@ final class DeviceRepository
         $stmt->execute([$userId, $deviceId]);
 
         return $stmt->rowCount() === 1;
+    }
+
+    public function storeSync(int $toDevice, int $fromDevice, int $conversationId, string $blob): void
+    {
+        $this->pdo->prepare('INSERT INTO device_sync (to_device, from_device, conversation_id, payload) VALUES (?, ?, ?, ?)')
+            ->execute([$toDevice, $fromDevice, $conversationId, $blob]);
+    }
+
+    /**
+     * Hand over and delete every sync blob addressed to a device.
+     *
+     * @return list<array{id: int, from_device: int, conversation_id: int, blob: string}>
+     */
+    public function takeSync(int $toDevice): array
+    {
+        $stmt = $this->pdo->prepare('SELECT id, from_device, conversation_id, payload FROM device_sync WHERE to_device = ? ORDER BY id');
+        $stmt->execute([$toDevice]);
+        $rows = array_values(array_map(static fn (array $r) => [
+            'id' => (int) $r['id'],
+            'from_device' => (int) $r['from_device'],
+            'conversation_id' => (int) $r['conversation_id'],
+            'blob' => base64_encode($r['payload']),
+        ], $stmt->fetchAll()));
+        if ($rows !== []) {
+            $marks = implode(',', array_fill(0, count($rows), '?'));
+            $this->pdo->prepare("DELETE FROM device_sync WHERE id IN ($marks)")->execute(array_column($rows, 'id'));
+        }
+
+        return $rows;
     }
 
     public function touch(int $id): void

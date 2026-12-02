@@ -290,6 +290,10 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width:
 .key-chip svg { width: 15px; height: 15px; }
 .key-chip.noise svg { color: var(--teal); }
 .key-chip.local svg { color: var(--amber); }
+.key-chip.mls svg { color: var(--indigo); }
+.proto-tag { font-size: 10.5px; padding: 1px 5px; border-radius: 6px; background: rgba(129, 140, 248, 0.16); color: var(--indigo); }
+.member.stale { border-color: rgba(251, 191, 36, 0.4); }
+.fine.warn { color: var(--amber); }
 
 .cipher-toggle {
   display: inline-flex; align-items: center; gap: 8px; height: 32px; padding: 0 12px; border-radius: 10px; cursor: pointer;

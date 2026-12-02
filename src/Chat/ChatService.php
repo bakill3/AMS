@@ -10,6 +10,7 @@ use Deost\Ams\Http\HttpError;
 use Deost\Ams\Realtime\EventBus;
 use Deost\Ams\Repository\AttachmentRepository;
 use Deost\Ams\Repository\ConversationRepository;
+use Deost\Ams\Repository\DeviceRepository;
 use Deost\Ams\Repository\MessageRepository;
 use Deost\Ams\Repository\UserRepository;
 
@@ -31,6 +32,7 @@ final class ChatService
         private readonly AttachmentRepository $attachments,
         private readonly EntropyPool $entropy,
         private readonly EventBus $events,
+        private readonly DeviceRepository $devices,
         private readonly int $rotateEveryMessages = 500,
         private readonly int $rotateEverySeconds = 7 * 86400,
     ) {
@@ -96,6 +98,7 @@ final class ChatService
         }
 
         $memberIds = [$userId, ...$otherIds];
+        $this->refuseDowngrade($memberIds);
         $sealed = $this->validateSealedKeys($sealedKeys, $memberIds);
         $entropy = $this->claimDraw($drawId, $userId);
 
@@ -114,7 +117,7 @@ final class ChatService
      */
     public function rotate(int $userId, int $conversationId, int $expectedEpoch, string $drawId, array $sealedKeys, array $addUsernames = []): array
     {
-        $conversation = $this->requireMembership($userId, $conversationId);
+        $conversation = $this->requireV3($userId, $conversationId);
         $memberIds = $this->conversations->memberIds($conversationId);
 
         $newIds = [];
@@ -165,7 +168,7 @@ final class ChatService
      */
     public function send(int $userId, int $conversationId, int $epoch, int $counter, string $nonce, string $ciphertext, string $signature): array
     {
-        $conversation = $this->requireMembership($userId, $conversationId);
+        $conversation = $this->requireV3($userId, $conversationId);
 
         if ((int) $conversation['rotation_required'] === 1) {
             throw new HttpError(409, 'Someone left this group: the key must be rotated before sending.');
@@ -281,6 +284,41 @@ final class ChatService
     }
 
     /** @return array<string, mixed> */
+    /**
+     * A conversation keeps the protocol it was created with. A v3 envelope posted to an
+     * MLS conversation is a downgrade, whoever sends it, so it is refused here rather
+     * than left to clients to notice.
+     *
+     * @return array<string, mixed>
+     */
+    private function requireV3(int $userId, int $conversationId): array
+    {
+        $conversation = $this->requireMembership($userId, $conversationId);
+        if (($conversation['protocol'] ?? 'v3') !== 'v3') {
+            throw new HttpError(422, 'This conversation uses MLS; legacy envelopes are not accepted.');
+        }
+
+        return $conversation;
+    }
+
+    /**
+     * v3 is only for people who cannot run MLS. When everyone involved has a registered
+     * device, a v3 conversation would be a downgrade, so the server refuses to create it.
+     * Clients see the same device bindings in the transparency log, which is what stops
+     * a server from pretending nobody has a device.
+     *
+     * @param list<int> $memberIds
+     */
+    /** @param list<int> $memberIds */
+    private function refuseDowngrade(array $memberIds): void
+    {
+        $withDevice = array_unique(array_column($this->devices->forUsers($memberIds), 'user_id'));
+        if (count($withDevice) === count($memberIds)) {
+            throw new HttpError(409, 'Everyone here has an MLS device; start this conversation with MLS instead.');
+        }
+    }
+
+    /** @return array<string, mixed> */
     private function requireMembership(int $userId, int $conversationId): array
     {
         $conversation = $this->conversations->find($conversationId);
@@ -386,6 +424,8 @@ final class ChatService
             'rotation_required' => (int) $row['rotation_required'] === 1,
             'rotation_due' => $rotationDue,
             'members' => $this->conversations->members($id),
+            'devices' => ($row['protocol'] ?? 'v3') === 'mls' ? $this->conversations->devicesIn($id) : [],
+            'stale_devices' => ($row['protocol'] ?? 'v3') === 'mls' ? $this->conversations->staleDevices($id) : [],
             'keys' => $keys,
             'last_message' => $last,
             'unread' => (int) $row['unread'],

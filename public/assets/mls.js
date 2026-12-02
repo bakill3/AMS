@@ -110,7 +110,7 @@ export async function init(me, identity) {
     method: 'POST',
     body: { device_id: deviceId, label, mls_signature_public: mlsPublic, registration_signature: signature },
   });
-  device = { device_id: deviceId, row: registered.id, label, mlsSign: mlsPublic, suite: core.ciphersuiteName() };
+  device = { device_id: deviceId, row: registered.id, label, mlsSign: mlsPublic, suite: core.ciphersuiteName(), me: me.username };
   await topUpKeyPackages();
   persist();
   return true;
@@ -162,19 +162,24 @@ export async function create(kind, usernames, title) {
   }
 }
 
-/** Add and/or remove people. Removing uses the leaf index of each of their devices. */
-export async function commitMembership(c, { add = [], remove = [] } = {}) {
+/**
+ * Add and/or remove people. Removing uses the leaf index of each of their devices.
+ * `removeDevices` drops single leaves ({id, device_id, username}, as the server lists
+ * stale devices) without touching the person's membership.
+ */
+export async function commitMembership(c, { add = [], remove = [], removeDevices = [] } = {}) {
   const groupId = c.group_id;
   let commit; let welcome = null; let packages = [];
   if (add.length) {
     packages = await claim(add);
     ({ commit, welcome } = client.addMembers(groupId, packages.map((p) => p.key_package)));
   }
-  if (remove.length) {
+  if (remove.length || removeDevices.length) {
     if (commit) throw new Error('Add and remove in separate steps.');
     const members = client.members(groupId);
-    const leaves = members.filter((m) => remove.some((u) => m.identity.startsWith(`${u}/`))).map((m) => m.index);
-    if (!leaves.length) throw new Error('None of those people are in the group.');
+    const leaves = members.filter((m) => remove.some((u) => m.identity.startsWith(`${u}/`))
+      || removeDevices.some((d) => m.identity === `${d.username}/${d.device_id}`)).map((m) => m.index);
+    if (!leaves.length) throw new Error('None of those devices are in the group.');
     ({ commit } = client.removeMembers(groupId, leaves));
   }
   if (!commit) {
@@ -184,7 +189,7 @@ export async function commitMembership(c, { add = [], remove = [] } = {}) {
   try {
     const result = await api(`/api/mls/conversations/${c.id}/commits`, {
       method: 'POST',
-      body: { device_id: device.device_id, epoch: c.current_epoch, commit, welcomes, add_usernames: add, remove_usernames: remove },
+      body: { device_id: device.device_id, epoch: c.current_epoch, commit, welcomes, add_usernames: add, remove_usernames: remove, remove_devices: removeDevices.map((d) => d.id) },
     });
     client.mergePendingCommit(groupId);
     persist();
@@ -193,6 +198,52 @@ export async function commitMembership(c, { add = [], remove = [] } = {}) {
     client.clearPendingCommit(groupId);
     throw e;
   }
+}
+
+/** Bring another device of my own into a group I am in. `row` is its server id. */
+export async function addOwnDevice(c, row) {
+  const { devices } = await api('/api/mls/key-packages/claim', { method: 'POST', body: { usernames: [device.me] } });
+  const mine = devices.find((d) => d.id === row && d.key_package);
+  if (!mine) throw new Error('That device has no key package yet.');
+  const groupId = c.group_id;
+  const { commit, welcome } = client.addMembers(groupId, [mine.key_package]);
+  try {
+    const result = await api(`/api/mls/conversations/${c.id}/commits`, {
+      method: 'POST',
+      body: { device_id: device.device_id, epoch: c.current_epoch, commit, welcomes: { [row]: welcome }, add_usernames: [], remove_usernames: [] },
+    });
+    client.mergePendingCommit(groupId);
+    persist();
+    return result;
+  } catch (e) {
+    client.clearPendingCommit(groupId);
+    throw e;
+  }
+}
+
+/** Hand sealed history for one conversation to another of my devices. */
+export async function pushHistory(c, toRow, sealedB64) {
+  await api(`/api/devices/${device.device_id}/sync`, { method: 'POST', body: { to_device: toRow, conversation_id: c.id, blob: sealedB64 } });
+}
+
+/** Sealed history blobs waiting for this device. Each comes once. */
+export async function pullSync() {
+  if (!client) return [];
+  const { sync } = await api(`/api/devices/${device.device_id}/sync`);
+  return sync;
+}
+
+/** Every plaintext this device kept for a conversation, keyed by message id. */
+export function exportHistory(conversationId) {
+  const out = {};
+  if (!store) return out;
+  const prefix = `${keys.snapshot}.m.`;
+  for (const k of Object.keys(store)) {
+    if (!k.startsWith(prefix)) continue;
+    const kept = recallRaw(k.slice(prefix.length));
+    if (kept && kept.c === conversationId) out[k.slice(prefix.length)] = kept.p;
+  }
+  return out;
 }
 
 export async function send(c, payload) {
@@ -227,7 +278,16 @@ export function process(c, env) {
 }
 
 /** Pull and apply pending Welcomes. Returns the conversation ids we joined. */
-export async function drainWelcomes() {
+let draining = null;
+export function drainWelcomes() {
+  // Two triggers can fire together (the stream opening and an mls.welcome event);
+  // a welcome fetched twice fails the second time because its key package is spent.
+  if (draining) return draining;
+  draining = drainOnce().finally(() => { draining = null; });
+  return draining;
+}
+
+async function drainOnce() {
   if (!client) return [];
   const { welcomes } = await api(`/api/devices/${device.device_id}/welcomes`);
   const joined = [];
@@ -246,31 +306,44 @@ export async function drainWelcomes() {
 }
 
 export const epochOf = (c) => (client && c.group_id ? Number(client.epoch(c.group_id)) : null);
+export const exportSecret = (c, label, length) => client.exportSecret(c.group_id, label, length);
 export const membersOf = (c) => (client && c.group_id ? client.members(c.group_id) : []);
 export const haveGroup = (c) => { try { return epochOf(c) !== null; } catch { return false; } };
 // MLS deletes a message key once it has been used, so a message can be decrypted
 // exactly once. The plaintext is kept here, encrypted under the identity-derived
 // key, so history is still readable after a reload. Attachments are references, so
 // entries stay small. Cleared when the device is revoked.
-export function remember(messageId, payload) {
+export function remember(messageId, payload, conversationId = null) {
   if (!wrapKey || !store) return;
   try {
     const nonce = C.random(C.NONCE_BYTES);
-    const sealed = C.aeadEncrypt(C.utf8(JSON.stringify(payload)), C.utf8(`ams:mls-plain:${messageId}`), nonce, wrapKey);
+    const sealed = C.aeadEncrypt(C.utf8(JSON.stringify({ c: conversationId, p: payload })), C.utf8(`ams:mls-plain:${messageId}`), nonce, wrapKey);
     store.setItem(`${keys.snapshot}.m.${messageId}`, C.b64(C.concat(nonce, sealed)));
   } catch { /* storage full: history for this message is lost on reload */ }
 }
 
 export function recall(messageId) {
+  return recallRaw(messageId)?.p ?? null;
+}
+
+function recallRaw(messageId) {
   if (!wrapKey || !store) return null;
   try {
     const raw = store.getItem(`${keys.snapshot}.m.${messageId}`);
     if (!raw) return null;
     const bytes = C.unb64(raw);
-    return JSON.parse(new TextDecoder().decode(C.aeadDecrypt(bytes.slice(C.NONCE_BYTES), C.utf8(`ams:mls-plain:${messageId}`), bytes.slice(0, C.NONCE_BYTES), wrapKey)));
+    const parsed = JSON.parse(new TextDecoder().decode(C.aeadDecrypt(bytes.slice(C.NONCE_BYTES), C.utf8(`ams:mls-plain:${messageId}`), bytes.slice(0, C.NONCE_BYTES), wrapKey)));
+    // Entries written before history sync existed hold the bare payload.
+    return parsed && typeof parsed === 'object' && 'p' in parsed && 'c' in parsed ? parsed : { c: null, p: parsed };
   } catch {
     return null;
   }
+}
+
+/** Drop this device's local state (after the server revoked it). */
+export function forget() {
+  if (store && keys) forgetAll();
+  client = null; device = null;
 }
 
 function forgetAll() {

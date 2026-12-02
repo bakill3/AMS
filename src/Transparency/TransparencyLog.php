@@ -168,6 +168,19 @@ final class TransparencyLog
         ]);
     }
 
+    /** A device binding withdrawn. Auditors drop the device from the owner's set from here on. */
+    public function appendDeviceRevocation(int $userId, string $username, string $deviceId): int
+    {
+        return $this->appendPayload($userId, [
+            'v' => 1,
+            'type' => 'device-revoked',
+            'user_id' => $userId,
+            'username' => $username,
+            'device_id' => $deviceId,
+            'logged_at' => gmdate('Y-m-d\TH:i:s\Z'),
+        ]);
+    }
+
     /**
      * The signed tree head for the current log.
      *

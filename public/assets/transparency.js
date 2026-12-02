@@ -113,6 +113,7 @@ export async function audit(sodium, api, userIds) {
         const p = JSON.parse(entry.payload);
         if (p.user_id !== Number(userId)) continue;
         if (p.type === 'device') bound.push({ deviceId: p.device_id, mlsSign: p.mls_signature_public, index: entry.index });
+        else if (p.type === 'device-revoked') { for (const b of bound) if (b.deviceId === p.device_id) b.revoked = entry.index; }
         else verified.push({ box: p.box_public, sign: p.sign_public, index: entry.index });
       } else {
         problems.push(`An inclusion proof for user #${userId} is invalid.`);

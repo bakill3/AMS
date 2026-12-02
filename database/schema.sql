@@ -194,6 +194,37 @@ CREATE TABLE IF NOT EXISTS mls_welcomes (
     CONSTRAINT fk_welcomes_device FOREIGN KEY (device_id) REFERENCES devices (id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+-- Which devices sit in which MLS group tree. The server cannot read the tree, so it
+-- keeps its own ledger from the welcomes it delivered and the removals clients report.
+-- A device that is revoked, or whose owner left, is "stale" until a member commits
+-- its removal; messages are refused until then, like rotation_required for v3.
+CREATE TABLE IF NOT EXISTS conversation_devices (
+    conversation_id INT UNSIGNED NOT NULL,
+    device_id       INT UNSIGNED NOT NULL,
+    joined_epoch    INT UNSIGNED NOT NULL,
+    removed_epoch   INT UNSIGNED NULL,
+    PRIMARY KEY (conversation_id, device_id),
+    KEY idx_conversation_devices_device (device_id),
+    CONSTRAINT fk_conversation_devices_conversation FOREIGN KEY (conversation_id) REFERENCES conversations (id) ON DELETE CASCADE,
+    CONSTRAINT fk_conversation_devices_device FOREIGN KEY (device_id) REFERENCES devices (id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- Encrypted history handed from one of a person's devices to another. The blob is
+-- sealed to the account's X25519 key in the browser; the server only routes it.
+CREATE TABLE IF NOT EXISTS device_sync (
+    id              BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    to_device       INT UNSIGNED    NOT NULL,
+    from_device     INT UNSIGNED    NOT NULL,
+    conversation_id INT UNSIGNED    NOT NULL,
+    payload         MEDIUMBLOB      NOT NULL,
+    created_at      DATETIME(3)     NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    PRIMARY KEY (id),
+    KEY idx_device_sync_to (to_device),
+    CONSTRAINT fk_device_sync_to FOREIGN KEY (to_device) REFERENCES devices (id) ON DELETE CASCADE,
+    CONSTRAINT fk_device_sync_from FOREIGN KEY (from_device) REFERENCES devices (id) ON DELETE CASCADE,
+    CONSTRAINT fk_device_sync_conversation FOREIGN KEY (conversation_id) REFERENCES conversations (id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 -- Key transparency: an append-only Merkle log (RFC 9162) of every public-key binding.
 CREATE TABLE IF NOT EXISTS transparency_log (
     idx        BIGINT UNSIGNED NOT NULL,

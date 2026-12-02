@@ -61,6 +61,10 @@ final class DeliveryService
             throw new HttpError(422, 'The device binding is not signed by your identity key.');
         }
 
+        // A revoked id stays revoked: the binding signature is public, so replaying it must not revive the device.
+        if ($this->devices->isRevoked($userId, $deviceId)) {
+            throw new HttpError(403, 'That device was revoked. Set the app up again to get a new device.');
+        }
         $existing = $this->devices->find($userId, $deviceId);
         if ($existing !== null && base64_decode($existing['mls_signature_public']) !== $signPublic) {
             throw new HttpError(409, 'That device id is already bound to a different key.');
@@ -91,8 +95,14 @@ final class DeliveryService
         foreach ($packages as $b64) {
             $raw[] = self::blob($b64, 'key package');
         }
-        $room = self::MAX_KEY_PACKAGES - $this->devices->unclaimedCount($device['id']);
+        $had = $this->devices->unclaimedCount($device['id']);
+        $room = self::MAX_KEY_PACKAGES - $had;
         $raw = array_slice($raw, 0, max(0, $room));
+        if ($had === 0 && $raw !== [] && $this->conversations->conversationsOfDevice($device['id']) === []) {
+            // First packages of a device that sits in no group yet: my other sessions can
+            // now add it to our groups and hand it history.
+            $this->events->publish([$userId], 'device.added', ['device' => ['id' => $device['id'], 'device_id' => $deviceId, 'label' => $device['label']]]);
+        }
         if ($raw !== []) {
             $this->devices->addKeyPackages($device['id'], $raw);
         }
@@ -171,11 +181,16 @@ final class DeliveryService
         $welcomeRows = $this->validateWelcomes($welcomes, $memberIds, $device['id']);
         $commitRaw = self::blob($commit, 'commit');
 
-        $id = $this->conversations->createMls($kind, $title, $userId, $memberIds, $groupId);
-        $this->conversations->storeWelcomes($id, 1, $welcomeRows);
-        // The founding commit is made in epoch 0, before anyone else exists; members learn
-        // the group from their Welcome, so nobody needs to replay it.
-        $this->messages->createMls($id, 0, $userId, $device['id'], 'commit', $commitRaw);
+        $id = $this->conversations->transaction(function () use ($kind, $title, $userId, $memberIds, $groupId, $welcomeRows, $device, $commitRaw): int {
+            $id = $this->conversations->createMls($kind, $title, $userId, $memberIds, $groupId);
+            $this->conversations->storeWelcomes($id, 1, $welcomeRows);
+            $this->conversations->addDevices($id, [$device['id'], ...array_keys($welcomeRows)], 1);
+            // The founding commit is made in epoch 0, before anyone else exists; members learn
+            // the group from their Welcome, so nobody needs to replay it.
+            $this->messages->createMls($id, 0, $userId, $device['id'], 'commit', $commitRaw);
+
+            return $id;
+        });
         $this->events->publish($memberIds, 'conversation.created', ['conversation_id' => $id]);
 
         return ['conversation' => $this->chat->conversation($userId, $id), 'created' => true];
@@ -187,9 +202,10 @@ final class DeliveryService
      * @param array<string, string> $welcomes device row id => base64 Welcome, for devices this commit adds
      * @param list<string>          $addUsernames
      * @param list<string>          $removeUsernames
+     * @param list<int>             $removeDevices  device row ids this commit drops from the tree
      * @return array<string, mixed>
      */
-    public function commit(int $userId, string $deviceId, int $conversationId, int $epoch, string $commit, array $welcomes, array $addUsernames, array $removeUsernames): array
+    public function commit(int $userId, string $deviceId, int $conversationId, int $epoch, string $commit, array $welcomes, array $addUsernames, array $removeUsernames, array $removeDevices = []): array
     {
         $device = $this->requireDevice($userId, $deviceId);
         $conversation = $this->requireMlsMembership($userId, $conversationId);
@@ -212,20 +228,54 @@ final class DeliveryService
             $removed = $this->users->findManyByUsername(array_map(static fn ($u) => strtolower(trim((string) $u)), $removeUsernames));
             $removeIds = array_values(array_intersect(array_column($removed, 'id'), $memberIds));
         }
-        $welcomeRows = $this->validateWelcomes($welcomes, [...$memberIds, ...$addIds], $device['id']);
+        $welcomeRows = $this->validateWelcomes($welcomes, [...$memberIds, ...$addIds], $device['id'], $conversationId);
+
+        // A commit may drop devices that are stale (revoked, or their owner left), devices
+        // of the people it removes, and the committer's own other devices. Nothing else.
+        $inTree = $this->conversations->devicesIn($conversationId);
+        $droppable = [];
+        foreach ($inTree as $d) {
+            if (in_array($d['user_id'], $removeIds, true) || $d['user_id'] === $userId) {
+                $droppable[$d['id']] = true;
+            }
+        }
+        foreach ($this->conversations->staleDevices($conversationId) as $d) {
+            $droppable[$d['id']] = true;
+        }
+        foreach ($removeDevices as $id) {
+            if (!isset($droppable[$id])) {
+                throw new HttpError(422, 'That device cannot be removed by this commit.');
+            }
+        }
+        foreach ($inTree as $d) {
+            if (in_array($d['user_id'], $removeIds, true)) {
+                $removeDevices[] = $d['id'];
+            }
+        }
 
         try {
-            $newEpoch = $this->conversations->advanceMlsEpoch($conversationId, $epoch, $addIds, $removeIds);
+            [$newEpoch, $row] = $this->conversations->transaction(function () use ($conversationId, $epoch, $addIds, $removeIds, $welcomeRows, $removeDevices, $userId, $device, $commitRaw): array {
+                $newEpoch = $this->conversations->advanceMlsEpoch($conversationId, $epoch, $addIds, $removeIds);
+                $this->conversations->storeWelcomes($conversationId, $newEpoch, $welcomeRows);
+                $this->conversations->addDevices($conversationId, array_keys($welcomeRows), $newEpoch);
+                $this->conversations->removeDevices($conversationId, array_values(array_unique($removeDevices)), $newEpoch);
+                $row = $this->messages->createMls($conversationId, $epoch, $userId, $device['id'], 'commit', $commitRaw);
+                // Sending stays blocked until every stale device is out of the tree.
+                $this->conversations->setRotationRequired($conversationId, $this->conversations->staleDevices($conversationId) !== []);
+
+                return [$newEpoch, $row];
+            });
         } catch (\DomainException $e) {
             throw new HttpError(409, $e->getMessage());
         }
-        $this->conversations->storeWelcomes($conversationId, $newEpoch, $welcomeRows);
-        $row = $this->messages->createMls($conversationId, $epoch, $userId, $device['id'], 'commit', $commitRaw);
 
         $envelope = MessageRepository::envelope($row);
         $this->events->publish([...$memberIds, ...$addIds], 'message.created', ['message' => $envelope]);
-        if ($addIds !== []) {
-            $this->events->publish($addIds, 'mls.welcome', ['conversation_id' => $conversationId]);
+        if ($welcomeRows !== []) {
+            // Whoever owns a welcomed device needs to know, including a member whose new
+            // device was just added; "new member" is not the same set.
+            $owners = array_column(array_filter($this->devices->forUsers([...$memberIds, ...$addIds]), static fn (array $d) => isset($welcomeRows[$d['id']])), 'user_id');
+            $this->events->publish(array_values(array_unique($owners)), 'mls.welcome', ['conversation_id' => $conversationId]);
         }
         $this->events->publish([...$memberIds, ...$addIds], 'conversation.updated', ['conversation_id' => $conversationId, 'epoch' => $newEpoch]);
         foreach ($removeIds as $removedId) {
@@ -242,6 +292,11 @@ final class DeliveryService
         $conversation = $this->requireMlsMembership($userId, $conversationId);
         if ($epoch !== (int) $conversation['current_epoch']) {
             throw new HttpError(409, 'The group moved to a new epoch. Process pending commits and try again.');
+        }
+        if ((int) $conversation['rotation_required'] === 1) {
+            // Same rule as v3's "someone left": the tree still holds a device that must not
+            // read what comes next. Whoever sends first has to commit its removal.
+            throw new HttpError(409, 'A revoked or departed device is still in the group: remove it with a commit before sending.');
         }
         $row = $this->messages->createMls($conversationId, $epoch, $userId, $device['id'], 'message', self::blob($message, 'message'));
         $this->conversations->markRead($conversationId, $userId, (int) $row['id']);
@@ -278,11 +333,57 @@ final class DeliveryService
         return $this->devices->forUsers([$userId]);
     }
 
-    public function revokeDevice(int $userId, string $deviceId): void
+    /**
+     * Revoke a device. The row is marked, its unused key packages and pending welcomes
+     * go, the revocation is logged next to the binding, and every MLS group it sits in
+     * is blocked for sending until a member commits the leaf out of the tree.
+     *
+     * @return list<int> conversations that now need a removal commit
+     */
+    public function revokeDevice(int $userId, string $deviceId): array
     {
-        if (!$this->devices->revoke($userId, $deviceId)) {
+        $device = $this->devices->find($userId, $deviceId);
+        if ($device === null || !$this->devices->revoke($userId, $deviceId)) {
             throw new HttpError(404, 'Device not found.');
         }
+        $user = $this->users->findById($userId) ?? throw new HttpError(401, 'Unknown user.');
+        $this->devices->discardUnclaimed($device['id']);
+        $this->conversations->deleteWelcomesForDevice($device['id']);
+        $this->log->appendDeviceRevocation($userId, $user['username'], $deviceId);
+
+        $affected = $this->conversations->conversationsOfDevice($device['id']);
+        foreach ($affected as $conversationId) {
+            $this->conversations->setRotationRequired($conversationId, true);
+            $this->events->publish($this->conversations->memberIds($conversationId), 'conversation.updated', ['conversation_id' => $conversationId]);
+        }
+        $this->events->publish([$userId], 'device.revoked', ['device' => ['id' => $device['id'], 'device_id' => $deviceId]]);
+
+        return $affected;
+    }
+
+    /**
+     * Encrypted history from one of my devices to another. The blob is sealed in the
+     * browser to the account's X25519 key; the server checks only that both devices
+     * are mine and that I am in the conversation.
+     */
+    public function pushSync(int $userId, string $fromDeviceId, int $toDeviceRow, int $conversationId, string $blob): void
+    {
+        $from = $this->requireDevice($userId, $fromDeviceId);
+        $to = $this->devices->findById($toDeviceRow);
+        if ($to === null || $to['user_id'] !== $userId || $to['id'] === $from['id']) {
+            throw new HttpError(422, 'History can only be handed to another one of your own devices.');
+        }
+        $this->requireMlsMembership($userId, $conversationId);
+        $this->devices->storeSync($to['id'], $from['id'], $conversationId, self::blob($blob, 'sync'));
+        $this->events->publish([$userId], 'device.sync', ['device' => $to['id'], 'conversation_id' => $conversationId]);
+    }
+
+    /** @return list<array<string, mixed>> blobs waiting for this device; each is handed out once */
+    public function pullSync(int $userId, string $deviceId): array
+    {
+        $device = $this->requireDevice($userId, $deviceId);
+
+        return $this->devices->takeSync($device['id']);
     }
 
     /** @return array<string, mixed> */
@@ -310,14 +411,19 @@ final class DeliveryService
      * @param list<int>                $memberIds
      * @return array<int, string> device row id => raw welcome
      */
-    private function validateWelcomes(array $welcomes, array $memberIds, int $senderDeviceId): array
+    private function validateWelcomes(array $welcomes, array $memberIds, int $senderDeviceId, int $conversationId = 0): array
     {
         $allowed = array_flip(array_column($this->devices->forUsers($memberIds), 'id'));
+        $inTree = $conversationId > 0 ? array_flip(array_column($this->conversations->devicesIn($conversationId), 'id')) : [];
         $out = [];
         foreach ($welcomes as $deviceRowId => $b64) {
             $id = (int) $deviceRowId;
             if (!isset($allowed[$id]) || $id === $senderDeviceId) {
                 throw new HttpError(422, 'A welcome was addressed to a device that is not in this conversation.');
+            }
+            if (isset($inTree[$id])) {
+                // Two of my tabs raced to add the same new device; the second would add a second leaf.
+                throw new HttpError(409, 'That device is already in the group.');
             }
             $out[$id] = self::blob(is_string($b64) ? $b64 : '', 'welcome');
         }

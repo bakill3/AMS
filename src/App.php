@@ -191,6 +191,7 @@ final class App
             $this->attachments(),
             $this->entropy(),
             $this->events(),
+            $this->devices(),
             Env::int('ROTATE_EVERY_MESSAGES', 500),
             Env::int('ROTATE_EVERY_SECONDS', 7 * 86400),
         ));

@@ -32,9 +32,9 @@ final class MlsController extends Controller
     /** @param array<string, string> $params */
     public function revokeDevice(Request $request, array $params): Response
     {
-        $this->app->mls()->revokeDevice($this->userId(), (string) ($params['device'] ?? ''));
+        $affected = $this->app->mls()->revokeDevice($this->userId(), (string) ($params['device'] ?? ''));
 
-        return Response::json(['ok' => true]);
+        return Response::json(['ok' => true, 'conversations' => $affected]);
     }
 
     /** @param array<string, string> $params */
@@ -97,9 +97,43 @@ final class MlsController extends Controller
             self::welcomeMap($request->input('welcomes')),
             self::stringList($request->input('add_usernames')),
             self::stringList($request->input('remove_usernames')),
+            self::intList($request->input('remove_devices')),
         );
 
         return Response::json($result);
+    }
+
+    /** @param array<string, string> $params */
+    public function pushSync(Request $request, array $params): Response
+    {
+        $this->app->mls()->pushSync(
+            $this->userId(),
+            (string) ($params['device'] ?? ''),
+            (int) $request->input('to_device', 0),
+            (int) $request->input('conversation_id', 0),
+            $request->string('blob'),
+        );
+
+        return Response::json(['ok' => true], 201);
+    }
+
+    /** @param array<string, string> $params */
+    public function pullSync(Request $request, array $params): Response
+    {
+        return Response::json(['sync' => $this->app->mls()->pullSync($this->userId(), (string) ($params['device'] ?? ''))]);
+    }
+
+    /** @return list<int> */
+    private static function intList(mixed $value): array
+    {
+        if ($value === null) {
+            return [];
+        }
+        if (!is_array($value)) {
+            throw new HttpError(422, 'Expected a list.');
+        }
+
+        return array_values(array_map(static fn (mixed $v): int => is_int($v) && $v > 0 ? $v : throw new HttpError(422, 'Expected ids.'), $value));
     }
 
     /** @param array<string, string> $params */

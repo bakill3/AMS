@@ -102,6 +102,13 @@ function decode(env) {
   if (state.decoded.has(env.id)) return state.decoded.get(env.id);
   const c = state.conversations.get(env.conversation_id);
   const msg = { ...env, payload: null, status: 'ok' };
+  // A conversation has one protocol. An envelope in the other one is a downgrade
+  // attempt by whoever controls the server, never something a member sent.
+  if (c && (c.protocol === 'mls' ? env.version < 4 : env.version === 4)) {
+    msg.status = 'downgrade';
+    state.decoded.set(env.id, msg);
+    return msg;
+  }
 
   // MLS envelopes: the group ratchet authenticates and decrypts. Each is processed
   // exactly once, in id order, which is why decode() caches by id.
@@ -124,7 +131,7 @@ function decode(env) {
       msg.status = 'handshake';
     } else {
       const out = Mls.process(c, env);
-      if (out.kind === 'message') { msg.payload = out.payload; Mls.remember(env.id, out.payload); }
+      if (out.kind === 'message') { msg.payload = out.payload; Mls.remember(env.id, out.payload, env.conversation_id); }
       else if (out.kind === 'error') { msg.status = 'undecryptable'; msg.reason = out.error; }
       else msg.status = 'handshake';
       if (out.kind === 'commit' && c) refreshConversation(c.id).catch(() => {});
@@ -183,9 +190,12 @@ function retryUndecoded(conversationId) {
   if (!t) return;
   let changed = false;
   t.messages = t.messages.map((m) => {
-    if (m.status !== 'no-key' || m.version !== 4) return m;
+    if (m.version !== 4 || m.payload) return m;
+    if (m.status === 'undecryptable' && !Mls.recall(m.id)) return m;
+    if (m.status !== 'no-key' && m.status !== 'undecryptable') return m;
+    state.decoded.delete(m.id);
     const again = decode(m);
-    if (again.status !== 'no-key') changed = true;
+    if (again.status !== m.status) changed = true;
     return again;
   });
   if (changed) {
@@ -295,8 +305,15 @@ async function rotate(c, addUsers = []) {
   const recipients = [...c.members, ...addUsers];
   await vetRecipients(recipients);
   if (c.protocol === 'mls') {
-    const { conversation } = await Mls.commitMembership(c, { add: addUsers.map((u) => u.username) });
-    upsert(conversation);
+    let conversation = c;
+    if (c.stale_devices?.length) {
+      ({ conversation } = await Mls.commitMembership(c, { removeDevices: c.stale_devices }));
+      upsert(conversation);
+    }
+    if (addUsers.length || !c.stale_devices?.length) {
+      ({ conversation } = await Mls.commitMembership(conversation, { add: addUsers.map((u) => u.username) }));
+      upsert(conversation);
+    }
     if (state.activeId === c.id) renderHeader();
     renderList();
     return { conversation, verified: false, draw: null };
@@ -447,9 +464,14 @@ function renderHeader() {
   const key = epochKey(c, c.current_epoch);
   els.peerAvatar.replaceChildren(convAvatar(c, 'sm'));
   els.peerName.textContent = nameOf(c);
-  els.keyChip.className = `key-chip ${info?.source === NOISE ? 'noise' : 'local'}`;
-  els.keyChip.replaceChildren(icon(info?.source === NOISE ? 'cloud' : 'key'), h('span', { class: 'fp-short' }, key ? fpFormat(C.fingerprint(key)).slice(0, 9) : 'locked'), h('span', { class: 'epoch-tag' }, `e${c.current_epoch}`));
-  els.keyChip.title = 'Conversation key: fingerprint, entropy receipt, members and safety numbers';
+  const mls = c.protocol === 'mls';
+  els.keyChip.className = `key-chip ${mls ? 'mls' : info?.source === NOISE ? 'noise' : 'local'}`;
+  els.keyChip.replaceChildren(
+    icon(mls ? 'shield' : info?.source === NOISE ? 'cloud' : 'key'),
+    h('span', { class: 'fp-short' }, mls ? (state.mls && Mls.haveGroup(c) ? `${Mls.membersOf(c).length} leaves` : 'no group') : key ? fpFormat(C.fingerprint(key)).slice(0, 9) : 'locked'),
+    h('span', { class: 'proto-tag' }, mls ? 'MLS' : 'v3'),
+    h('span', { class: 'epoch-tag' }, `e${c.current_epoch}`));
+  els.keyChip.title = mls ? 'MLS group: ciphersuite, epoch, devices in the tree, members and safety numbers' : 'Conversation key: fingerprint, entropy receipt, members and safety numbers';
   updatePeerStatus();
 }
 
@@ -528,6 +550,7 @@ const STATUS_TEXT = {
   'bad-signature': '⚠ Signature invalid: this message was not sent by who it claims to be from.',
   undecryptable: '⚠ Failed authentication: tampered with or corrupted.',
   'no-key': '🔒 Encrypted to an epoch you were not part of.',
+  downgrade: '⛔ Refused: this message uses a different protocol than the conversation. The server may be trying a downgrade.',
   'unknown-sender': '⚠ From a sender whose key could not be verified.',
   replayed: '⚠ Replayed: this message was already delivered once.',
 };
@@ -684,7 +707,7 @@ function updateComposer() {
 async function ensureFreshEpoch(c) {
   if (!c.rotation_required && !c.rotation_due) return c;
   const { conversation } = await rotate(c);
-  toast(c.rotation_required ? 'Someone left: rotated to a key they never had 🔁' : 'Key rotated on schedule 🔁', 'ok');
+  toast(c.protocol === 'mls' ? 'Removed stale devices from the group 🔁' : c.rotation_required ? 'Someone left: rotated to a key they never had 🔁' : 'Key rotated on schedule 🔁', 'ok');
   return conversation;
 }
 
@@ -709,9 +732,10 @@ async function send(retried = false) {
   try {
     if (c.protocol === 'mls') {
       if (!state.mls || !Mls.haveGroup(c)) throw new Error('This device has not joined the group yet. Reload to pick up the welcome.');
+      c = await ensureFreshEpoch(c);
       const { message } = await Mls.send(c, payload);
       state.sentMls.set(message.id, payload);
-      Mls.remember(message.id, payload);
+      Mls.remember(message.id, payload, c.id);
       rendered.add(message.id);
       t.pending = t.pending.filter((p) => p !== temp);
       const msg = addEnvelope(message) ?? decode(message);
@@ -899,6 +923,9 @@ function connect() {
     clearTimeout(downTimer);
     setConn('live');
     if (outage) { outage = false; resync(); }
+    // Anything my other devices did for this one while the stream was not open yet
+    // (a Welcome, a history blob) was published to a stream nobody was reading.
+    catchUpDevices();
   });
   source.addEventListener('error', () => {
     clearTimeout(downTimer);
@@ -932,6 +959,15 @@ function connect() {
     }
   });
   on('conversation.updated', ({ conversation_id: id }) => refreshConversation(id));
+  on('device.added', ({ device }) => welcomeOwnDevice(device).catch((e) => console.warn('device sync', e)));
+  on('device.revoked', ({ device }) => {
+    if (device.device_id === Mls.deviceInfo()?.device_id) {
+      Mls.forget();
+      state.mls = false;
+      toast('This device was revoked from another session. MLS conversations are closed here.');
+    }
+  });
+  on('device.sync', ({ device }) => { if (device === Mls.deviceInfo()?.row) applySync().catch(() => {}); });
   on('conversation.left', ({ conversation_id: id }) => removeConversation(id));
   on('typing', onTyping);
   on('read', onRead);
@@ -939,6 +975,16 @@ function connect() {
     if (online) state.online.add(userId); else state.online.delete(userId);
     refreshPresenceUI();
   });
+}
+
+async function catchUpDevices() {
+  if (!state.mls) return;
+  const joined = await Mls.drainWelcomes().catch(() => []);
+  for (const { conversation_id: id } of joined) {
+    await refreshConversation(id);
+    retryUndecoded(id);
+  }
+  await applySync().catch(() => {});
 }
 
 async function resync() {
@@ -953,6 +999,48 @@ async function resync() {
     renderMessages();
     markRead(id);
   } catch { /* ignore */ }
+}
+
+/* -------------------------------------------------------------------------- */
+/* My other devices                                                            */
+/* -------------------------------------------------------------------------- */
+
+// A new device of mine registered. The tab that owns a ratchet adds it to every group
+// it is in and hands over what it has read, sealed to our own account key.
+async function welcomeOwnDevice(device) {
+  if (!state.mls || device.device_id === Mls.deviceInfo()?.device_id) return;
+  for (const c of [...state.conversations.values()]) {
+    if (c.protocol !== 'mls' || !Mls.haveGroup(c)) continue;
+    const fresh = await api(`/api/conversations/${c.id}`).then((r) => r.conversation).catch(() => null);
+    if (!fresh || fresh.devices?.some((d) => d.id === device.id)) continue;
+    try {
+      const { conversation } = await Mls.addOwnDevice(fresh, device.id);
+      upsert(conversation);
+      const history = Mls.exportHistory(c.id);
+      if (Object.keys(history).length) {
+        const sealed = C.sealKey(C.utf8(JSON.stringify({ conversation_id: c.id, messages: history })), state.identity.boxPublic);
+        await Mls.pushHistory(c, device.id, C.b64(sealed));
+      }
+    } catch (e) {
+      if (e.status !== 409) throw e; // another tab of mine got there first
+    }
+  }
+  renderList();
+}
+
+// History another of my devices sealed to our account key.
+async function applySync() {
+  if (!state.mls) return;
+  const touched = new Set();
+  for (const item of await Mls.pullSync()) {
+    try {
+      const plain = JSON.parse(new TextDecoder().decode(C.openKey(C.unb64(item.blob), state.identity.boxPublic, state.identity.boxSecret)));
+      if (plain.conversation_id !== item.conversation_id) continue;
+      for (const [id, payload] of Object.entries(plain.messages)) Mls.remember(Number(id), payload, item.conversation_id);
+      touched.add(item.conversation_id);
+    } catch (e) { console.warn('sync blob rejected', e); }
+  }
+  for (const id of touched) retryUndecoded(id);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -979,11 +1067,11 @@ async function runAudit() {
     const myDevices = result.devices.get(me.id) ?? [];
     const thisDevice = Mls.deviceInfo();
     for (const d of myDevices) {
-      if (thisDevice && d.deviceId === thisDevice.device_id && d.mlsSign !== thisDevice.mlsSign) {
+      if (thisDevice && d.deviceId === thisDevice.device_id && d.mlsSign !== thisDevice.mlsSign && !d.revoked) {
         problems.push('The log binds a different MLS key to this device than the one it holds!');
       }
     }
-    state.trust.devices = myDevices.length;
+    state.trust.devices = myDevices.filter((d) => !d.revoked).length;
     for (const user of state.users.values()) {
       if (user.id === me.id) continue;
       const latest = state.trust.keys.get(user.id)?.at(-1);
@@ -1141,9 +1229,70 @@ function memberRow(m) {
       icon(inLog ? 'tree' : 'alert'), inLog ? `#${logged.index}` : '!'));
 }
 
+function openMlsDrawer(c) {
+  const inTree = state.mls && Mls.haveGroup(c);
+  const leaves = inTree ? Mls.membersOf(c) : [];
+  const stale = c.stale_devices ?? [];
+  const mine = Mls.deviceInfo();
+  const leafRow = (l) => {
+    const [username, deviceId] = l.identity.split('/');
+    const user = [...state.users.values()].find((u) => u.username === username);
+    const bad = stale.find((d) => d.device_id === deviceId);
+    const isMe = mine && deviceId === mine.device_id;
+    return h('div', { class: `member${bad ? ' stale' : ''}` },
+      h('span', { class: 'pillar-icon small' }, icon(bad ? 'alert' : 'key')),
+      h('div', { class: 'member-main' },
+        h('strong', {}, `${user?.display_name ?? username}${isMe ? ' (this device)' : ''}`),
+        h('span', {}, `leaf #${l.index} · device ${deviceId.slice(0, 8)}${bad ? (bad.reason === 'revoked' ? ' · revoked, waiting to be removed' : ' · owner left, waiting to be removed') : ''}`)));
+  };
+  const actions = h('div', { class: 'actions' },
+    h('button', {
+      class: 'btn btn-ghost', type: 'button', disabled: !inTree,
+      onclick: async (e) => {
+        e.currentTarget.disabled = true;
+        try { await rotate(c); toast(stale.length ? 'Stale devices removed; new epoch' : 'Fresh leaf keys; new epoch', 'ok'); openKeyDrawer(); } catch (err) { toast(err.message); }
+      },
+    }, icon('rotate'), stale.length ? 'Remove stale devices' : 'Rotate my keys'),
+    c.kind === 'group' ? h('button', { class: 'btn btn-ghost', type: 'button', onclick: () => { closeDrawer(); openAddPeople(c); } }, icon('plus'), 'Add people') : null,
+    c.kind === 'group' ? h('button', {
+      class: 'btn btn-danger', type: 'button',
+      onclick: async () => {
+        if (!confirm(`Leave ${c.title}? The others will remove your devices from the tree.`)) return;
+        try { await api(`/api/conversations/${c.id}/leave`, { method: 'POST', body: {} }); closeDrawer(); removeConversation(c.id); } catch (err) { toast(err.message); }
+      },
+    }, icon('door'), 'Leave group') : null);
+
+  openDrawer(c.kind === 'group' ? c.title : 'MLS group', [
+    h('div', { class: 'fp' },
+      h('div', { class: 'fp-label' }, `MLS group · epoch ${c.current_epoch}`),
+      h('div', { class: 'fp-value' }, inTree ? C.hex(Mls.exportSecret(c, 'ams:fingerprint', 8)).replace(/(.{4})/g, '$1 ').trim() : 'not joined'),
+      h('div', { class: 'fp-hint' }, 'Exported from the group epoch secret in your browser. Everyone in the same epoch sees the same value; the server never has it.')),
+    h('div', { class: 'source-card' },
+      h('span', { class: 'pillar-icon' }, icon('shield')),
+      h('div', {},
+        h('strong', {}, mine?.suite ?? 'MLS'),
+        h('span', {}, 'RFC 9420 via OpenMLS. Key establishment is hybrid ML-KEM-768 + X25519 (X-Wing), AEAD AES-128-GCM, signatures Ed25519. Every message is encrypted under a key used once.'))),
+    h('div', { class: 'section-title' }, `Devices in the tree · ${leaves.length}`),
+    h('div', { class: 'members' }, ...(leaves.length ? leaves.map(leafRow) : [h('span', { class: 'fine' }, 'This device has not joined the group.')])),
+    stale.length ? h('p', { class: 'fine warn' }, `${stale.length} stale device${stale.length === 1 ? '' : 's'} must be removed before anyone can send.`) : null,
+    h('div', { class: 'section-title' }, `Members · ${c.members.length}`),
+    h('div', { class: 'members' }, ...c.members.map(memberRow)),
+    h('p', { class: 'fine' }, 'Compare safety numbers in person or over a call to rule out a key swap. The badge shows where each key sits in the transparency log; device keys are logged there too.'),
+    actions,
+    h('div', { class: 'section-title' }, 'How this conversation is protected'),
+    h('div', { class: 'flow' },
+      step(1, 'Devices, not accounts', 'Each device has its own MLS signature key, bound to the account key and recorded in the transparency log.'),
+      step(2, 'Hybrid key establishment', 'Joining uses an ML-KEM-768 + X25519 key package, so a recording of the traffic stays sealed even against a future quantum computer.'),
+      step(3, 'A key per message', 'The sender ratchet derives a fresh AES-128-GCM key for every message and deletes it after use (forward secrecy).'),
+      step(4, 'Commits heal', 'Adding, removing or rotating a leaf starts a new epoch that a past compromise cannot follow (post-compromise security).'),
+      step(5, 'Stale leaves are blocked', 'A revoked device, or one whose owner left, blocks sending until a member commits its removal. The server only sees opaque MLS messages.')),
+  ]);
+}
+
 function openKeyDrawer() {
   const c = current();
   if (!c) return;
+  if (c.protocol === 'mls') return openMlsDrawer(c);
   const info = epochInfo(c);
   const key = epochKey(c, c.current_epoch);
   const noise = info?.source === NOISE;
@@ -1465,6 +1614,7 @@ function wire() {
   try { if (localStorage.getItem('ams.cipher') === '1') setCipher(true, false); } catch { /* ignore */ }
   state.mls = await Mls.init(me, state.identity).catch((e) => { console.warn('MLS init failed', e); return false; });
   if (state.mls) await Mls.drainWelcomes().catch(() => []);
+  if (state.mls) await applySync().catch(() => {});
   await Promise.all([loadConversations().catch((e) => toast(e.message)), refreshEntropy(), refreshPresence()]);
   connect();
   runAudit().then(refreshEntropy);
