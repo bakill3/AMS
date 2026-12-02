@@ -36,6 +36,7 @@ const state = {
   keyCache: new Map(),
   users: new Map(),
   decoded: new Map(),
+  sequence: new Map(),
   receipts: new Map(),
   attachment: null,
   objectUrls: new Map(),
@@ -104,17 +105,31 @@ function decode(env) {
 
   if (!signKey) {
     msg.status = 'unknown-sender';
-  } else if (!C.verifySignature(env.conversation_id, env.epoch, env.sender_id, nonce, ct, C.unb64(env.signature), C.unb64(signKey))) {
+  } else if (!C.verifySignature(env.conversation_id, env.epoch, env.sender_id, env.counter, nonce, ct, C.unb64(env.signature), C.unb64(signKey), env.version)) {
     msg.status = 'bad-signature';
   } else {
     const key = c ? epochKey(c, env.epoch) : null;
     if (!key) msg.status = 'no-key';
     else {
-      try { msg.payload = C.decryptMessage(nonce, ct, key, env.conversation_id, env.epoch, env.sender_id); } catch { msg.status = 'undecryptable'; }
+      try { msg.payload = C.decryptMessage(nonce, ct, key, env.conversation_id, env.epoch, env.sender_id, env.counter, env.version); } catch { msg.status = 'undecryptable'; }
     }
   }
+  if (msg.status === 'ok' && env.version >= 3) checkSequence(env, msg);
   if (msg.status !== 'unknown-sender') state.decoded.set(env.id, msg);
   return msg;
+}
+
+// Highest counter seen per sender and epoch. A message that repeats a counter is a
+// replay; one that skips ahead means something between was withheld. Both are flagged
+// but the message still shows, since the signature is fine.
+function checkSequence(env, msg) {
+  const k = `${env.conversation_id}:${env.epoch}:${env.sender_id}`;
+  const seen = state.sequence.get(k) ?? { max: 0, counters: new Set() };
+  if (seen.counters.has(env.counter)) msg.status = 'replayed';
+  else if (env.counter > seen.max + 1 && seen.max > 0) msg.gap = env.counter - seen.max - 1;
+  seen.counters.add(env.counter);
+  seen.max = Math.max(seen.max, env.counter);
+  state.sequence.set(k, seen);
 }
 
 function addEnvelope(env) {
@@ -428,6 +443,7 @@ const STATUS_TEXT = {
   undecryptable: '⚠ Failed authentication: tampered with or corrupted.',
   'no-key': '🔒 Encrypted to an epoch you were not part of.',
   'unknown-sender': '⚠ From a sender whose key could not be verified.',
+  replayed: '⚠ Replayed: this message was already delivered once.',
 };
 
 function messageNode(c, m, { cont, gap, seen }) {
@@ -462,7 +478,7 @@ function fillBubble(c, m, text, meta, media, cipher) {
       h('span', { class: 'cipher-body' }, m.ciphertext),
       h('span', { class: 'cipher-sig' }, `ed25519 ${C.hex(C.unb64(m.signature)).slice(0, 32)}…`),
     );
-    meta.append(icon('lock'), ` ${m.bytes} B · epoch ${m.epoch} · padded`);
+    meta.append(icon('lock'), ` ${m.bytes} B · epoch ${m.epoch}${m.version >= 3 ? ` · #${m.counter}` : ''} · padded`);
     return;
   }
 
@@ -475,6 +491,7 @@ function fillBubble(c, m, text, meta, media, cipher) {
   meta.append(timeFmt.format(new Date(m.created_at)));
   if (m.pending) meta.append(' · encrypting…');
   else if (m.status === 'ok') meta.append(h('span', { class: 'verified', title: 'Signature verified · decrypted locally' }, icon('shield')));
+  if (m.gap) meta.append(h('span', { class: 'gap', title: `${m.gap} earlier message${m.gap > 1 ? 's' : ''} from this sender never arrived` }, ` · ${m.gap} missing`));
 }
 
 function attachmentNode(c, att) {
@@ -606,16 +623,20 @@ async function send(retried = false) {
     c = await ensureFreshEpoch(c);
     const key = epochKey(c, c.current_epoch);
     if (!key) throw new Error('You do not hold the current key for this conversation.');
-    const sealed = C.encryptMessage(payload, key, c.id, c.current_epoch, me.id, state.identity.signSecret);
+    const counter = c.next_counter || 1;
+    const sealed = C.encryptMessage(payload, key, c.id, c.current_epoch, me.id, counter, state.identity.signSecret);
     const { message } = await api(`/api/conversations/${c.id}/messages`, {
       method: 'POST',
-      body: { epoch: c.current_epoch, nonce: C.b64(sealed.nonce), ciphertext: C.b64(sealed.ciphertext), signature: C.b64(sealed.signature) },
+      body: { epoch: c.current_epoch, counter, nonce: C.b64(sealed.nonce), ciphertext: C.b64(sealed.ciphertext), signature: C.b64(sealed.signature) },
     });
     rendered.add(message.id);
     t.pending = t.pending.filter((p) => p !== temp);
     const msg = addEnvelope(message);
     const conv = state.conversations.get(c.id);
-    if (conv && msg) conv.last_message = message;
+    if (conv) {
+      conv.next_counter = counter + 1;
+      if (msg) conv.last_message = message;
+    }
   } catch (e) {
     t.pending = t.pending.filter((p) => p !== temp);
     if (e.status === 409 && !retried) {
@@ -788,7 +809,12 @@ function connect() {
   const on = (type, fn) => source.addEventListener(type, (e) => {
     try { fn(JSON.parse(e.data)); } catch (err) { console.error(type, err); }
   });
-  on('message.created', ({ message }) => onMessage(message));
+  on('message.created', ({ message }) => {
+    // Sent from another tab of mine: keep this tab's counter ahead of it.
+    const conv = state.conversations.get(message.conversation_id);
+    if (conv && message.sender_id === me.id && message.epoch === conv.current_epoch) conv.next_counter = Math.max(conv.next_counter || 1, message.counter + 1);
+    onMessage(message);
+  });
   on('conversation.created', ({ conversation_id: id }) => refreshConversation(id));
   on('conversation.updated', ({ conversation_id: id }) => refreshConversation(id));
   on('conversation.left', ({ conversation_id: id }) => removeConversation(id));
