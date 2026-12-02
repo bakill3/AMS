@@ -56,7 +56,8 @@ final class DeliveryService
         $signature = self::bytes($registrationSignature, 64, 'registration signature');
 
         $user = $this->users->findById($userId) ?? throw new HttpError(401, 'Unknown user.');
-        if (!sodium_crypto_sign_verify_detached($signature, self::bindingMessage($userId, $deviceId, $signPublic), self::bytes($user['sign_public'], SODIUM_CRYPTO_SIGN_PUBLICKEYBYTES, 'identity key'))) {
+        // The binding names the MLS key in its base64 form, the same form the transparency log and the browser use.
+        if (!sodium_crypto_sign_verify_detached($signature, self::bindingMessage($userId, $deviceId, base64_encode($signPublic)), self::bytes($user['sign_public'], SODIUM_CRYPTO_SIGN_PUBLICKEYBYTES, 'identity key'))) {
             throw new HttpError(422, 'The device binding is not signed by your identity key.');
         }
 
@@ -218,6 +219,9 @@ final class DeliveryService
 
         $envelope = MessageRepository::envelope($row);
         $this->events->publish([...$memberIds, ...$addIds], 'message.created', ['message' => $envelope]);
+        if ($addIds !== []) {
+            $this->events->publish($addIds, 'mls.welcome', ['conversation_id' => $conversationId]);
+        }
         $this->events->publish([...$memberIds, ...$addIds], 'conversation.updated', ['conversation_id' => $conversationId, 'epoch' => $newEpoch]);
         foreach ($removeIds as $removedId) {
             $this->events->publish([$removedId], 'conversation.left', ['conversation_id' => $conversationId]);

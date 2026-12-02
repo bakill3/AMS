@@ -20,7 +20,7 @@ final class MlsDeliveryTest extends IntegrationTestCase
         $deviceId = bin2hex(random_bytes(16));
         $mlsKey = sodium_crypto_sign_keypair();
         $mlsPublic = sodium_crypto_sign_publickey($mlsKey);
-        $sig = sodium_crypto_sign_detached(DeliveryService::bindingMessage($user['id'], $deviceId, $mlsPublic), $user['sign_secret']);
+        $sig = sodium_crypto_sign_detached(DeliveryService::bindingMessage($user['id'], $deviceId, base64_encode($mlsPublic)), $user['sign_secret']);
         $device = $this->appWithDatabase()->mls()->registerDevice($user['id'], $deviceId, $label, base64_encode($mlsPublic), base64_encode($sig));
 
         return ['id' => $user['id'], 'device_id' => $deviceId, 'row' => $device['id']];
@@ -38,7 +38,7 @@ final class MlsDeliveryTest extends IntegrationTestCase
         $mallory = $this->makeUser('mallory');
         $deviceId = bin2hex(random_bytes(16));
         $mlsPublic = sodium_crypto_sign_publickey(sodium_crypto_sign_keypair());
-        $wrong = sodium_crypto_sign_detached(DeliveryService::bindingMessage($alice['id'], $deviceId, $mlsPublic), $mallory['sign_secret']);
+        $wrong = sodium_crypto_sign_detached(DeliveryService::bindingMessage($alice['id'], $deviceId, base64_encode($mlsPublic)), $mallory['sign_secret']);
 
         $this->assertHttpError(422, fn () => $app->mls()->registerDevice($alice['id'], $deviceId, 'x', base64_encode($mlsPublic), base64_encode($wrong)));
 

@@ -51,7 +51,7 @@ final class MlsController extends Controller
 
     public function claimKeyPackages(Request $request): Response
     {
-        return Response::json(['devices' => $this->app->mls()->claimKeyPackages($this->userId(), self::stringList($request->input('usernames')))]);
+        return Response::json($this->app->mls()->claimKeyPackages($this->userId(), self::stringList($request->input('usernames'))));
     }
 
     /** @param array<string, string> $params */
