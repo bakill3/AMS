@@ -57,7 +57,13 @@ and **blocked** mean what they say. PROGRESS.md has the running log.
 
 ## 5. Metadata resistance
 
-All planned. Sealed sender is the first candidate once device identities exist.
+| Item | Status | Notes |
+|---|---|---|
+| Sealed sender | done for MLS groups | Application messages are posted with no session; the stored row has no sender or device. Membership is proved with an HMAC under a per-epoch key exported from the group, so an outsider cannot post and a departed member loses the key at the next commit. Recipients attribute from the MLS credential. Commits still carry a session, because the server has to keep its device ledger. |
+| Hide the poster's network address | planned | A sealed post still comes from the sender's IP. Needs a relay or Tor (below). |
+| Private contact discovery | planned | |
+| Tor / relay transport | planned | |
+| Traffic shaping against timing analysis | planned | |
 
 ## 6. Federation, 7. Mesh, 8. Native apps, 9. Local AI, 10. Calls, 11. Communities, 12. Plugins
 

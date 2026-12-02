@@ -307,6 +307,81 @@ final class DeliveryService
         return ['message' => $envelope];
     }
 
+    /** What a sealed tag authenticates: the group, the epoch and the exact blob. */
+    public static function sealedMessage(int $conversationId, int $epoch, string $message): string
+    {
+        return "ams:sealed:v1:{$conversationId}:{$epoch}:{$message}";
+    }
+
+    /**
+     * Members derive the epoch's delivery key from the MLS exporter and the first one
+     * to reach the epoch registers it here. The server can verify sealed tags with it
+     * and nothing else: it is not a message key and does not come from one.
+     *
+     * @return array{epoch: int, sealed: bool}
+     */
+    public function registerDeliveryKey(int $userId, int $conversationId, int $epoch, string $key): array
+    {
+        $conversation = $this->requireMlsMembership($userId, $conversationId);
+        if ($epoch !== (int) $conversation['current_epoch']) {
+            throw new HttpError(409, 'The group moved to a new epoch. Process pending commits and try again.');
+        }
+        $raw = base64_decode($key, true);
+        if ($raw === false || strlen($raw) !== SODIUM_CRYPTO_AUTH_KEYBYTES) {
+            throw new HttpError(422, 'Malformed delivery key.');
+        }
+        if (!$this->conversations->setDeliveryKey($conversationId, $epoch, $raw)) {
+            // Another member registered a different key. Everyone derives the same value
+            // from the group, so one of them is not running the group this server sees.
+            throw new HttpError(409, 'Another member registered a different delivery key for this epoch.');
+        }
+
+        return ['epoch' => $epoch, 'sealed' => true];
+    }
+
+    /**
+     * Sealed sender: store an MLS message without knowing who in the group sent it.
+     * The route has no session; the tag is HMAC(delivery key, group:epoch:blob), so
+     * only a member of this epoch can produce it, and the same blob cannot be posted
+     * twice. Recipients learn the sender from the MLS credential inside the blob.
+     *
+     * @return array<string, mixed> the stored envelope
+     */
+    public function sendSealed(int $conversationId, int $epoch, string $message, string $tag): array
+    {
+        $conversation = $this->conversations->find($conversationId);
+        $key = $this->conversations->deliveryKey($conversationId, $epoch);
+        // One answer for "no such group", "not MLS" and "no key yet": a stranger learns nothing.
+        if ($conversation === null || ($conversation['protocol'] ?? 'v3') !== 'mls' || $key === null) {
+            throw new HttpError(404, 'Conversation not found.');
+        }
+        $rawTag = base64_decode($tag, true);
+        if ($rawTag === false || strlen($rawTag) !== SODIUM_CRYPTO_AUTH_BYTES
+            || !sodium_crypto_auth_verify($rawTag, self::sealedMessage($conversationId, $epoch, $message), $key)) {
+            throw new HttpError(403, 'The delivery tag does not match this group and epoch.');
+        }
+        if ($epoch !== (int) $conversation['current_epoch']) {
+            throw new HttpError(409, 'The group moved to a new epoch. Process pending commits and try again.');
+        }
+        if ((int) $conversation['rotation_required'] === 1) {
+            throw new HttpError(409, 'A revoked or departed device is still in the group: remove it with a commit before sending.');
+        }
+
+        try {
+            $row = $this->messages->createSealed($conversationId, $epoch, self::blob($message, 'message'), $rawTag);
+        } catch (\PDOException $e) {
+            if ((string) $e->getCode() === '23000') {
+                throw new HttpError(409, 'That message was already delivered.');
+            }
+            throw $e;
+        }
+
+        $envelope = MessageRepository::envelope($row);
+        $this->events->publish($this->conversations->memberIds($conversationId), 'message.created', ['message' => $envelope]);
+
+        return ['message' => $envelope];
+    }
+
     /**
      * Welcomes waiting for this device, oldest first. Each is deleted once fetched
      * and acknowledged by the client with `ackWelcome`.

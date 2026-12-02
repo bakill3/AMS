@@ -162,7 +162,9 @@ openssl dgst -sha512 -verify randomorg.pub -signature sig.bin random.json
 | Past messages after a stolen identity key | ✅ in MLS conversations (per-message keys from the group ratchet) · ❌ in older v3 conversations |
 | Someone with your identity key quietly adding a device | ✅ Device bindings are in the transparency log; your client checks they are all yours |
 
-AMS is not as secure as Signal, which has sealed sender, native apps and years of independent audits. AMS hasn't been audited at all. Where it does something Signal doesn't is that you can check where the randomness behind your keys came from. More in [SECURITY.md](SECURITY.md).
+| The server learning who wrote a message | ✅ in MLS conversations (sealed sender: the stored row has no sender) · ❌ in older v3 conversations, and the poster's IP address is still visible |
+
+AMS is not as secure as Signal, which has native apps and years of independent audits. AMS hasn't been audited at all. Where it does something Signal doesn't is that you can check where the randomness behind your keys came from. More in [SECURITY.md](SECURITY.md).
 
 ## What you could use it for
 
@@ -238,8 +240,8 @@ AMS_URL=http://localhost:8080 npm test
 - move the older v3 conversations onto MLS
 - history for a device added while no other session of the account is open
 - a signed desktop client (Tauri), so the server can't change the code that does the cryptography
-- witnesses that gossip with each other, and someone outside the project running one
-- sealed sender, so the server can't see who sent each message
+- someone outside the project running a transparency witness
+- hiding the sender's network address too, which needs a relay
 - reproducible builds
 - a real load test of the realtime server
 

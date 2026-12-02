@@ -210,10 +210,11 @@ final class ConversationRepository
         $sql = 'SELECT c.id, c.kind, c.protocol, c.title, c.created_by, c.current_epoch, c.rotation_required, c.created_at,
                        me.last_read_message_id AS my_last_read, me.joined_epoch AS my_joined_epoch,
                        (SELECT key_source FROM conversation_epochs WHERE conversation_id = c.id AND epoch = 1) AS first_source,
+                       (SELECT delivery_key IS NOT NULL FROM conversation_epochs WHERE conversation_id = c.id AND epoch = c.current_epoch) AS sealed,
                        m.id AS last_id, m.epoch AS last_epoch, m.sender_id AS last_sender_id, m.device_id AS last_device_id, m.version AS last_version, m.counter AS last_counter, m.kind AS last_kind, m.nonce AS last_nonce,
-                       m.ciphertext AS last_ciphertext, m.signature AS last_signature, m.created_at AS last_created_at,
+                       m.ciphertext AS last_ciphertext, m.signature AS last_signature, m.sealed_tag AS last_sealed_tag, m.created_at AS last_created_at,
                        (SELECT COUNT(*) FROM messages mx
-                         WHERE mx.conversation_id = c.id AND mx.id > me.last_read_message_id AND mx.sender_id <> me.user_id) AS unread
+                         WHERE mx.conversation_id = c.id AND mx.id > me.last_read_message_id AND (mx.sender_id IS NULL OR mx.sender_id <> me.user_id)) AS unread
                 FROM conversation_members me
                 JOIN conversations c ON c.id = me.conversation_id
                 LEFT JOIN messages m ON m.id = (SELECT MAX(id) FROM messages WHERE conversation_id = c.id)
@@ -278,6 +279,30 @@ final class ConversationRepository
             }
             throw $e;
         }
+    }
+
+    /** The delivery key members registered for this epoch, or null while nobody has. */
+    public function deliveryKey(int $conversationId, int $epoch): ?string
+    {
+        $stmt = $this->pdo->prepare('SELECT delivery_key FROM conversation_epochs WHERE conversation_id = ? AND epoch = ?');
+        $stmt->execute([$conversationId, $epoch]);
+        $key = $stmt->fetchColumn();
+
+        return is_string($key) ? $key : null;
+    }
+
+    /**
+     * Register the delivery key for an epoch. The first registration wins; a later
+     * one is accepted only if it says the same thing, since every member derives
+     * the same value from the group.
+     */
+    public function setDeliveryKey(int $conversationId, int $epoch, string $key): bool
+    {
+        $this->pdo->prepare('UPDATE conversation_epochs SET delivery_key = ? WHERE conversation_id = ? AND epoch = ? AND delivery_key IS NULL')
+            ->execute([$key, $conversationId, $epoch]);
+        $stored = $this->deliveryKey($conversationId, $epoch);
+
+        return $stored !== null && hash_equals($stored, $key);
     }
 
     /**

@@ -170,6 +170,21 @@ the witnessed size, and the proof forbids exactly that. A witness that sees a ro
 that does not extend its own prefix, a shrinking log or a different log key stops and
 reports instead of cosigning.
 
+**Gossip.** The head endpoint is also the gossip channel. Each witness reads the other
+witnesses' cosignatures from it, verifies each signature with the peer's key (so the
+server cannot forge a claim, only relay or withhold one), and recomputes its own root at
+the peer's tree size. A different root there is a split view and the witness stops and
+reports it, the same as for its own contradiction. A peer that is ahead is compared on
+the next pass. The server can still withhold a peer's cosignature from one witness, but
+it cannot show two witnesses two consistent histories without one of them noticing the
+moment the other's cosignature appears.
+
+**Quorum.** The head and audit endpoints list the public keys the deployment trusts
+(`witness_keys`). A client pins that set alongside the log key on first use and the set
+may only grow: a pinned key that disappears is reported. Of the pinned witnesses, a
+majority (floor(n/2)+1) must have a valid cosignature on a prefix of the current head,
+verified as above, before the client treats keys from the log as confirmed.
+
 ## 7. Realtime events
 
 Each user has a Redis Stream `ams:events:{user}`. Events: `message.created` (the full
@@ -250,6 +265,36 @@ identity key, stores the plaintexts under its own snapshot key and renders them.
 device fetches pending Welcomes and sync blobs as soon as its event stream opens, so
 nothing published before it connected is lost.
 
+**Sealed sender.** An application message in an MLS group is posted without a
+session: no cookie, no CSRF token, no `device_id`. The row the server stores has
+`sender_id` and `device_id` null, so the server knows which group a message belongs
+to and when it arrived, and nothing about who in the group wrote it. Recipients learn
+the sender from the credential inside the MLS message (`username/device_id`), which
+the group's own signature check already authenticates.
+
+What stops an outsider from posting into a group is a per-epoch delivery key that
+only members can derive:
+
+```
+delivery_key = MLS-Exporter("ams:sealed-sender:v1", "", 32)       (RFC 9420 §8.5)
+tag          = HMAC-SHA-256(delivery_key, "ams:sealed:v1:" ‖ conversation_id ‖ ":" ‖ epoch ‖ ":" ‖ message)
+```
+
+The first member to send in an epoch registers the key through
+`POST /api/mls/conversations/{id}/delivery-key` (authenticated, so only a member can,
+and a value that differs from one already stored is refused: every member derives the
+same bytes). A sealed post carries `epoch`, `message` and `tag`; the server recomputes
+the tag with the stored key and refuses a mismatch (403), an epoch other than the
+current one (409) or an epoch with no key yet (404). The tag is unique per
+conversation, so the same blob cannot be delivered twice. Rate limits for the sealed
+endpoint are per group and per address, since there is no account to charge.
+
+The delivery key proves membership of one epoch and nothing more: it is not a message
+key, it changes with every commit, and a member who leaves cannot derive the next one.
+Commits and proposals are still posted with a session, because the server has to
+update its device ledger from them. Timing, message size (padded) and the group itself
+remain visible to the server; see §9.
+
 **Client state.** The browser keeps one MLS client per device inside the wasm heap.
 Its snapshot, and the plaintext of every message it has opened (MLS deletes a message
 key after use), are stored in `localStorage` sealed with XChaCha20-Poly1305 under
@@ -281,9 +326,13 @@ device for its own lifetime, since two copies of a ratchet would diverge.
   because it sits inside the signature.
 - **Web delivery.** The server serves the JavaScript that does the cryptography. Subresource
   Integrity protects against tampering in transit, not against a malicious server.
-- **Metadata.** The server sees who talks to whom and when. Padding hides message length,
-  not timing.
-- **Log monitoring.** Witnesses exist but do not gossip with each other, so a server
-  could keep a separate consistent history per witness. Nobody runs a public witness
-  for this project yet.
+- **Metadata.** The server sees who is in which group, when each group receives a
+  message, and which account posts commits. In MLS groups it no longer sees who wrote
+  an application message (sealed sender, §8), though it can still guess from timing
+  and from the IP address of the poster when members are on different networks. Padding
+  hides message length, not timing. v3 conversations name their sender.
+- **Log monitoring.** Witnesses cross-check each other through the server, which can
+  withhold a cosignature from a witness but not forge one. Nobody runs a public
+  witness for this project yet, so in practice there is one witness and it belongs to
+  the operator.
 - **Not audited.** Nobody outside the project has reviewed any of this.

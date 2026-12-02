@@ -11,8 +11,9 @@ export class ApiError extends Error {
   }
 }
 
-export async function api(path, { method = 'GET', body, raw, redirectOn401 = true } = {}) {
-  const headers = { Accept: 'application/json', 'X-CSRF-Token': csrf };
+// `anonymous` sends no cookie and no CSRF token: for routes that must not learn who we are.
+export async function api(path, { method = 'GET', body, raw, redirectOn401 = true, anonymous = false } = {}) {
+  const headers = anonymous ? { Accept: 'application/json' } : { Accept: 'application/json', 'X-CSRF-Token': csrf };
   let payload;
   if (raw !== undefined) {
     headers['Content-Type'] = 'application/octet-stream';
@@ -22,8 +23,8 @@ export async function api(path, { method = 'GET', body, raw, redirectOn401 = tru
     payload = JSON.stringify(body);
   }
 
-  const res = await fetch(path, { method, credentials: 'same-origin', headers, body: payload });
-  if (res.status === 401 && redirectOn401) {
+  const res = await fetch(path, { method, credentials: anonymous ? 'omit' : 'same-origin', headers, body: payload });
+  if (res.status === 401 && redirectOn401 && !anonymous) {
     location.href = '/login';
     throw new ApiError('Signed out', 401);
   }

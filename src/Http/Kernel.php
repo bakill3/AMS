@@ -87,6 +87,9 @@ final class Kernel
             ->post('/api/mls/conversations', [MlsController::class, 'create'], $auth)
             ->post('/api/mls/conversations/{id}/commits', [MlsController::class, 'commit'], $auth)
             ->post('/api/mls/conversations/{id}/messages', [MlsController::class, 'send'], $auth)
+            ->post('/api/mls/conversations/{id}/delivery-key', [MlsController::class, 'deliveryKey'], $auth)
+            // No session, no cookie: the server learns the group, not the member.
+            ->post('/api/mls/conversations/{id}/sealed', [MlsController::class, 'sendSealed'], $public)
             ->get('/api/stream', [StreamController::class, 'stream'], $auth);
     }
 

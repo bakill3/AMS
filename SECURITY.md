@@ -30,8 +30,8 @@ The full construction is specified in [docs/PROTOCOL.md](docs/PROTOCOL.md).
 
 ## How AMS compares
 
-AMS does **not** claim to be as secure as Signal. Signal has sealed sender, signed native
-apps, and years of formal analysis. AMS now gets its ratchets from the same kind of
+AMS does **not** claim to be as secure as Signal. Signal has signed native apps and
+years of formal analysis. AMS now gets its ratchets from the same kind of
 reviewed libraries (OpenMLS, vodozemac) instead of writing its own, but the glue around
 them is new and unaudited. AMS goes further in one narrow area: the randomness behind
 every key is **auditable**, with random.org signatures you can verify in your browser

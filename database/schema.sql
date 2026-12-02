@@ -155,6 +155,15 @@ ALTER TABLE conversation_epochs MODIFY key_source VARCHAR(40) NOT NULL;
 -- MLS rows are one opaque MlsMessage blob in `ciphertext`; nonce and signature live inside it.
 ALTER TABLE messages MODIFY nonce BINARY(24) NULL;
 ALTER TABLE messages MODIFY signature BINARY(64) NULL;
+-- Sealed sender: an MLS message posted without a session. The server knows the group it
+-- belongs to but not which member sent it, so sender_id and device_id stay NULL. The tag is
+-- an HMAC under the epoch's delivery key; it proves membership and blocks replays.
+ALTER TABLE messages MODIFY sender_id INT UNSIGNED NULL;
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS sealed_tag BINARY(32) NULL AFTER signature;
+ALTER TABLE messages ADD UNIQUE KEY IF NOT EXISTS uq_messages_sealed (conversation_id, sealed_tag);
+-- Derived by members from the MLS exporter for that epoch and registered by the first one
+-- to reach it. Verifies sealed tags; says nothing about message keys.
+ALTER TABLE conversation_epochs ADD COLUMN IF NOT EXISTS delivery_key BINARY(32) NULL AFTER key_source;
 
 CREATE TABLE IF NOT EXISTS devices (
     id                     INT UNSIGNED NOT NULL AUTO_INCREMENT,

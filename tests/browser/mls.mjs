@@ -48,12 +48,7 @@ await step('alice creates an MLS group with bob and carol', async () => {
     await alice.page.waitForSelector(`#modal .picker-results .row-name:text-is("${name}")`, { timeout: 15000 });
     await alice.page.click(`#modal .picker-results .row-name:text-is("${name}")`);
   }
-  console.log('STATE', JSON.stringify(await alice.page.evaluate(() => ({ chips: [...document.querySelectorAll('#modal .chip')].map((c) => c.textContent), disabled: document.querySelector('#modal button.btn-primary')?.disabled, title: document.querySelector('#modal input[placeholder^="Group name"]')?.value, results: [...document.querySelectorAll('#modal .picker-results .row-name')].map((r) => r.textContent) }))));
-  alice.page.on('response', (r) => { if (r.url().includes('/api/mls/') || r.url().includes('/api/devices')) r.text().then((t) => console.log('HTTP', r.status(), r.url().replace(/^.*\/api/, '/api'), t.slice(0, 300))); });
   await alice.page.click('#modal button.btn-primary:has-text("Create encrypted group")');
-  await alice.page.waitForTimeout(8000);
-  console.log('TOASTS', await alice.page.evaluate(() => [...document.querySelectorAll('#toasts *')].map((e) => e.textContent).join(' | ')));
-  console.log('MODAL', await alice.page.evaluate(() => document.querySelector('#modal')?.hidden + ' ' + (document.querySelector('#modal button.btn-primary')?.textContent ?? '')));
   await alice.page.waitForSelector(`#peer-name:text-is("${groupName}")`, { timeout: 30000 });
   const c = await alice.page.evaluate(() => { const m = location.hash.match(/#c(\d+)/); return m && Number(m[1]); });
   const info = await alice.page.evaluate(async (id) => (await (await fetch(`/api/conversations/${id}`)).json()).conversation, c);
@@ -84,6 +79,26 @@ await step('server stored ciphertext only', async () => {
   const dump = JSON.stringify(rows);
   if (dump.includes('mls hello')) throw new Error('plaintext leaked');
   if (!rows.some((r) => r.version === 4 && r.kind === 'message')) throw new Error('no v4 message rows: ' + dump.slice(0, 300));
+});
+await step('sealed sender: the stored row names no sender, members still see the name', async () => {
+  const c = await alice.page.evaluate(() => Number(location.hash.match(/#c(\d+)/)[1]));
+  const rows = await alice.page.evaluate(async (id) => (await (await fetch(`/api/conversations/${id}/messages`)).json()).messages, c);
+  const msgs = rows.filter((r) => r.version === 4 && r.kind === 'message');
+  if (msgs.some((r) => r.sender_id !== null || r.device_id !== null)) throw new Error('a sealed message row names its sender: ' + JSON.stringify(msgs));
+  if (msgs.some((r) => !r.sealed_tag)) throw new Error('a message row has no sealed tag');
+  const conv = await alice.page.evaluate(async (id) => (await (await fetch(`/api/conversations/${id}`)).json()).conversation, c);
+  if (conv.sealed !== true) throw new Error('conversation is not marked sealed');
+  // Bob attributes alice's message from the MLS credential, not from the server.
+  const sender = await bob.page.evaluate((s) => [...document.querySelectorAll('#messages .msg.peer')].find((n) => n.textContent.includes(`mls hello ${s}`))?.querySelector('.sender')?.textContent ?? null, suffix);
+  if (!sender || !sender.startsWith('Alice')) throw new Error(`bob sees sender ${JSON.stringify(sender)}, expected Alice`);
+  // Replaying a stored blob with its tag is refused, and a cookie-less post with a bad tag is too.
+  const replay = await alice.page.evaluate(async ({ id, row }) => {
+    const r = await fetch(`/api/mls/conversations/${id}/sealed`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, credentials: 'omit', body: JSON.stringify({ epoch: row.epoch, message: row.ciphertext, tag: row.sealed_tag }) });
+    const bad = await fetch(`/api/mls/conversations/${id}/sealed`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, credentials: 'omit', body: JSON.stringify({ epoch: row.epoch, message: row.ciphertext, tag: btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32)))) }) });
+    return [r.status, bad.status];
+  }, { id: c, row: msgs[0] });
+  if (replay[0] !== 409) throw new Error(`replay returned ${replay[0]}, expected 409`);
+  if (replay[1] !== 403) throw new Error(`bad tag returned ${replay[1]}, expected 403`);
 });
 await step('bob replies; alice and carol decrypt', async () => {
   const text = `bob replies ${suffix}`;

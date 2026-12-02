@@ -3,6 +3,38 @@
 Newest first. Each entry says what was built, how it was verified, and what it
 did not do. ROADMAP.md has the status of every roadmap item.
 
+## 2026-12-03: Sealed sender for MLS groups
+
+**Built.** An application message in an MLS group is now posted with no session
+at all: no cookie, no CSRF token, no device id. The row the server stores has a
+null sender and device, so the server knows which group got a message and when,
+not who wrote it. Membership is proved with an HMAC over the blob under a
+32-byte key every member exports from the group epoch (RFC 9420 exporter, label
+`ams:sealed-sender:v1`); the first sender in an epoch registers it through an
+authenticated endpoint, a differing value is refused, and the key dies with the
+epoch. The tag is unique per conversation, so a captured blob cannot be posted
+twice. Recipients take the sender from the MLS credential, which the group
+already authenticates, and the UI shows the name from that; someone who has left
+keeps their name but has no account to click. Own messages are matched by tag,
+so a stream event arriving before the POST reply still renders as sent.
+Commits keep their session because the server maintains the device ledger from
+them. The inspector drawer says whether the current epoch is sealed.
+
+**Verified.** PHPUnit 67 tests / 2,586 assertions on `ams_test`, with a new
+test covering key registration (first wins, conflict refused, outsider 404,
+wrong epoch 409), tag checks (random tag, tag over another blob, tag for another
+group, epoch without a key), replay refusal and the loss of the key at the next
+commit. PHPStan level 8 clean. The MLS browser scenario gained a step that reads
+the stored rows back (no sender, no device, tag present), checks that Bob still
+sees Alice's name, and replays a blob and posts a bad tag without a cookie
+(409 and 403). All 16 steps pass; the v3 scenario still passes.
+
+**Not done.** The poster's IP address still reaches the server, so a group
+whose members sit on different networks leaks the sender that way; a relay or
+Tor is the fix and is on the roadmap. v3 conversations still name their sender.
+The sealed endpoint is rate limited per group and per address, which is coarser
+than per user; a flood from inside a group is throttled, not attributed.
+
 ## 2026-12-03: Witness gossip and client quorum
 
 **Built.** Witnesses now cross-check each other: on every pass a witness reads the

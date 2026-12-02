@@ -66,6 +66,10 @@ const convAvatar = (c, size = '') => (c.kind === 'group'
   : avatar(peerOf(c).username, peerOf(c).display_name, size, peerOf(c).id, state.online.has(peerOf(c).id)));
 const epochInfo = (c, epoch = c.current_epoch) => c.keys.find((k) => k.epoch === epoch);
 const userName = (id) => (id === me.id ? 'You' : state.users.get(id)?.display_name ?? `User #${id}`);
+// Sealed MLS envelopes carry no sender id; the name comes from the credential inside.
+const senderName = (m) => (m.sender_id != null ? userName(m.sender_id) : (m.sender_name ?? 'Former member'));
+const sameSender = (a, b) => (a.sender_id ?? a.sender_name) === (b.sender_id ?? b.sender_name);
+const userIdByName = (username) => [...state.users.values()].find((u) => u.username === username)?.id ?? null;
 
 function thread(id) {
   if (!state.threads.has(id)) state.threads.set(id, { messages: [], pending: [], ids: new Set(), loaded: false, hasMore: false, loading: false });
@@ -88,6 +92,14 @@ function epochKey(c, epoch) {
   } catch {
     return null;
   }
+}
+
+// The MLS credential names the sender as `username/device`. Map it back to a member;
+// someone who has since left keeps their name but has no id to click on.
+function attributeMls(msg, username) {
+  if (username == null) return;
+  msg.sender_name = username;
+  msg.sender_id = username === me.username ? me.id : (userIdByName(username) ?? msg.sender_id ?? null);
 }
 
 function signKeyOf(userId) {
@@ -113,12 +125,15 @@ function decode(env) {
   // MLS envelopes: the group ratchet authenticates and decrypts. Each is processed
   // exactly once, in id order, which is why decode() caches by id.
   if (env.version === 4) {
+    // Commits still name their sender. Sealed messages do not, and our own are matched
+    // by the tag we computed before posting, so the stream can never beat the POST reply.
     const own = env.sender_id === me.id && env.device_id === Mls.deviceInfo()?.row;
     // A message key is deleted once used, so anything already opened on this device
     // comes from the local plaintext store (which is also how our own messages show).
-    const kept = state.sentMls.get(env.id) ?? Mls.recall(env.id);
+    const kept = state.sentMls.get(env.id) ?? (env.sealed_tag ? state.sentMls.get(env.sealed_tag) : undefined) ?? Mls.recall(env.id);
     if (kept) {
-      msg.payload = kept;
+      msg.payload = kept.p;
+      attributeMls(msg, kept.s);
     } else if (own) {
       if (env.kind === 'message') { msg.status = 'no-key'; return msg; } // stream beat the POST reply
       msg.status = 'handshake';
@@ -131,8 +146,13 @@ function decode(env) {
       msg.status = 'handshake';
     } else {
       const out = Mls.process(c, env);
-      if (out.kind === 'message') { msg.payload = out.payload; Mls.remember(env.id, out.payload, env.conversation_id); }
-      else if (out.kind === 'error') { msg.status = 'undecryptable'; msg.reason = out.error; }
+      if (out.kind === 'message') {
+        const who = out.sender?.split('/')[0] ?? null;
+        msg.payload = out.payload;
+        attributeMls(msg, who);
+        Mls.remember(env.id, out.payload, env.conversation_id, who);
+      } else if (out.kind === 'error') { msg.status = 'undecryptable'; msg.reason = out.error; }
+      else if (out.kind === 'own') { msg.status = 'undecryptable'; msg.reason = 'Sent from this device, but its text was not kept.'; }
       else msg.status = 'handshake';
       if (out.kind === 'commit' && c) refreshConversation(c.id).catch(() => {});
     }
@@ -347,7 +367,7 @@ function previewText(c) {
   if (state.typing.has(c.id)) return 'typing…';
   if (!c.last_message) return c.kind === 'group' ? `${c.members.length} members · say hi 👋` : 'New conversation · say hi 👋';
   const msg = decode(c.last_message);
-  const who = msg.sender_id === me.id ? 'You: ' : c.kind === 'group' ? `${userName(msg.sender_id).split(' ')[0]}: ` : '';
+  const who = msg.sender_id === me.id ? 'You: ' : c.kind === 'group' ? `${senderName(msg).split(' ')[0]}: ` : '';
   if (msg.status === 'handshake') return c.protocol === 'mls' ? '🔐 Group keys updated' : '';
   if (msg.status !== 'ok') return '⚠ Unverified message';
   const att = msg.payload.att?.[0];
@@ -535,7 +555,7 @@ function renderMessages({ scroll = 'auto' } = {}) {
       prev = null;
     }
     if (m.epoch) lastEpoch = m.epoch;
-    const cont = prev && prev.sender_id === m.sender_id && d - new Date(prev.created_at) < 5 * 60e3;
+    const cont = prev && sameSender(prev, m) && d - new Date(prev.created_at) < 5 * 60e3;
     frag.append(messageNode(c, m, { cont, gap: prev && !cont, seen: seen?.id === m.id ? seen.text : null }));
     prev = m;
   }
@@ -570,7 +590,7 @@ function messageNode(c, m, { cont, gap, seen }) {
   fillBubble(c, m, text, meta, media, state.cipher);
 
   const node = h('div', { class: classes.join(' '), dataset: { id: String(m.id) } },
-    !mine && c.kind === 'group' && !cont ? h('span', { class: 'sender' }, userName(m.sender_id)) : null,
+    !mine && c.kind === 'group' && !cont ? h('span', { class: 'sender' }, senderName(m)) : null,
     h('div', { class: 'bubble' }, media, text, meta));
   if (seen) node.append(h('span', { class: 'seen' }, icon('checks'), seen));
   return node;
@@ -711,6 +731,16 @@ async function ensureFreshEpoch(c) {
   return conversation;
 }
 
+// Make sure this epoch has a delivery key on the server. Every member derives the same
+// one from the group, so whoever gets here first registers it and the rest just see
+// `sealed` on the conversation. A 409 means the epoch moved under us; the caller refreshes.
+async function ensureSealed(c) {
+  if (c.sealed) return c;
+  await Mls.registerDeliveryKey(c);
+  c.sealed = true;
+  return c;
+}
+
 async function send(retried = false) {
   let c = current();
   const text = els.input.value.trim();
@@ -733,15 +763,21 @@ async function send(retried = false) {
     if (c.protocol === 'mls') {
       if (!state.mls || !Mls.haveGroup(c)) throw new Error('This device has not joined the group yet. Reload to pick up the welcome.');
       c = await ensureFreshEpoch(c);
-      const { message } = await Mls.send(c, payload);
-      state.sentMls.set(message.id, payload);
-      Mls.remember(message.id, payload, c.id);
+      c = await ensureSealed(c);
+      const { message: blob, tag } = Mls.seal(c, payload);
+      const kept = { p: payload, s: me.username };
+      state.sentMls.set(tag, kept);
+      const { message } = await Mls.postSealed(c, blob, tag);
+      state.sentMls.set(message.id, kept);
+      Mls.remember(message.id, payload, c.id, me.username);
       rendered.add(message.id);
       t.pending = t.pending.filter((p) => p !== temp);
       const msg = addEnvelope(message) ?? decode(message);
       retryUndecoded(c.id);
       const conv = state.conversations.get(c.id);
       if (conv && msg) conv.last_message = message;
+      // The server could not mark this read for us: it does not know we sent it.
+      if (state.activeId === c.id && !document.hidden) markRead(c.id);
       if (state.activeId === c.id) renderMessages({ scroll: 'bottom' });
       renderList();
       return;
@@ -845,7 +881,10 @@ function sendTyping() {
 
 function onMessage(env) {
   const t = thread(env.conversation_id);
-  if (env.sender_id === me.id && t.pending.length) {
+  // Sealed envelopes do not say who sent them; decode() works it out from the tag or
+  // the credential, and caches, so asking first costs nothing.
+  const mine = decode(env).sender_id === me.id;
+  if (mine && t.pending.length) {
     const msg = decode(env);
     const i = t.pending.findIndex((p) => p.payload.id === msg.payload?.id);
     if (i !== -1) { t.pending.splice(i, 1); rendered.add(env.id); }
@@ -856,7 +895,7 @@ function onMessage(env) {
   if (!c) { loadConversations().catch(() => {}); return; }
   c.last_message = env;
 
-  if (env.sender_id !== me.id) {
+  if (!mine) {
     clearTyping(env.conversation_id);
     if (state.activeId === env.conversation_id && !document.hidden) markRead(env.conversation_id);
     else c.unread = (c.unread || 0) + 1;
@@ -1036,7 +1075,11 @@ async function applySync() {
     try {
       const plain = JSON.parse(new TextDecoder().decode(C.openKey(C.unb64(item.blob), state.identity.boxPublic, state.identity.boxSecret)));
       if (plain.conversation_id !== item.conversation_id) continue;
-      for (const [id, payload] of Object.entries(plain.messages)) Mls.remember(Number(id), payload, item.conversation_id);
+      for (const [id, kept] of Object.entries(plain.messages)) {
+        // Blobs from before sealed sender hold the bare payload.
+        const rec = kept && typeof kept === 'object' && 'p' in kept ? kept : { p: kept, s: null };
+        Mls.remember(Number(id), rec.p, item.conversation_id, rec.s);
+      }
       touched.add(item.conversation_id);
     } catch (e) { console.warn('sync blob rejected', e); }
   }
@@ -1266,7 +1309,10 @@ function openMlsDrawer(c) {
     h('div', { class: 'fp' },
       h('div', { class: 'fp-label' }, `MLS group · epoch ${c.current_epoch}`),
       h('div', { class: 'fp-value' }, inTree ? C.hex(Mls.exportSecret(c, 'ams:fingerprint', 8)).replace(/(.{4})/g, '$1 ').trim() : 'not joined'),
-      h('div', { class: 'fp-hint' }, 'Exported from the group epoch secret in your browser. Everyone in the same epoch sees the same value; the server never has it.')),
+      h('div', { class: 'fp-hint' }, 'Exported from the group epoch secret in your browser. Everyone in the same epoch sees the same value; the server never has it.'),
+      h('div', { class: 'fp-hint' }, c.sealed
+        ? 'Sealed sender is on for this epoch: messages are posted with no session, and the server stores which group they belong to, not who wrote them.'
+        : 'Sealed sender turns on with the first message of this epoch, when a member registers its delivery key.')),
     h('div', { class: 'source-card' },
       h('span', { class: 'pillar-icon' }, icon('shield')),
       h('div', {},

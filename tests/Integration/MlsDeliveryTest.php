@@ -139,6 +139,68 @@ final class MlsDeliveryTest extends IntegrationTestCase
         self::assertSame($cDev['row'], $history['messages'][0]['device_id']);
     }
 
+    public function testSealedSendsProveMembershipWithoutNamingTheSender(): void
+    {
+        $app = $this->appWithDatabase();
+        $alice = $this->makeUser('alice');
+        $bob = $this->makeUser('bob');
+        $carol = $this->makeUser('carol');
+        $mallory = $this->makeUser('mallory');
+        $aDev = $this->addDevice($alice);
+        $bDev = $this->addDevice($bob);
+        $cDev = $this->addDevice($carol);
+        $created = $app->mls()->create($alice['id'], $aDev['device_id'], 'group', [$bob['username']], 'Quiet room', bin2hex(random_bytes(16)), self::blob(), [(string) $bDev['row'] => self::blob(200)]);
+        $cid = $created['conversation']['id'];
+        $app->mls()->ackWelcome($bob['id'], $bDev['device_id'], $cid);
+        self::assertFalse($created['conversation']['sealed'], 'no delivery key until a member registers one');
+
+        // Nobody has registered a key: a probe learns nothing, whatever it sends.
+        $this->assertHttpError(404, fn () => $app->mls()->sendSealed($cid, 1, self::blob(), base64_encode(random_bytes(32))));
+
+        // Bob reaches the epoch first and registers. Alice derives the same bytes, so her
+        // registration is a no-op; a different key means someone is not in this group.
+        $key = random_bytes(32);
+        self::assertSame(['epoch' => 1, 'sealed' => true], $app->mls()->registerDeliveryKey($bob['id'], $cid, 1, base64_encode($key)));
+        self::assertTrue($app->mls()->registerDeliveryKey($alice['id'], $cid, 1, base64_encode($key))['sealed']);
+        $this->assertHttpError(409, fn () => $app->mls()->registerDeliveryKey($alice['id'], $cid, 1, base64_encode(random_bytes(32))), 'a conflicting key');
+        $this->assertHttpError(409, fn () => $app->mls()->registerDeliveryKey($alice['id'], $cid, 2, base64_encode($key)), 'an epoch the group is not at');
+        $this->assertHttpError(422, fn () => $app->mls()->registerDeliveryKey($alice['id'], $cid, 1, base64_encode('short')));
+        $this->assertHttpError(404, fn () => $app->mls()->registerDeliveryKey($mallory['id'], $cid, 1, base64_encode($key)), 'an outsider');
+        self::assertTrue($app->chat()->conversation($bob['id'], $cid)['sealed']);
+
+        // The tag covers group, epoch and the exact blob.
+        $blob = self::blob();
+        $tag = static fn (int $c, int $e, string $m) => base64_encode(sodium_crypto_auth(DeliveryService::sealedMessage($c, $e, $m), $key));
+        $this->assertHttpError(403, fn () => $app->mls()->sendSealed($cid, 1, $blob, base64_encode(random_bytes(32))), 'random tag');
+        $this->assertHttpError(403, fn () => $app->mls()->sendSealed($cid, 1, $blob, $tag($cid, 1, self::blob())), 'tag over another blob');
+        $this->assertHttpError(403, fn () => $app->mls()->sendSealed($cid, 1, $blob, $tag($cid + 1, 1, $blob)), 'tag for another group');
+        $this->assertHttpError(404, fn () => $app->mls()->sendSealed($cid, 2, $blob, $tag($cid, 2, $blob)), 'an epoch with no key');
+
+        $sent = $app->mls()->sendSealed($cid, 1, $blob, $tag($cid, 1, $blob))['message'];
+        self::assertNull($sent['sender_id']);
+        self::assertNull($sent['device_id']);
+        self::assertSame($tag($cid, 1, $blob), $sent['sealed_tag']);
+        self::assertSame(4, $sent['version']);
+        self::assertSame('message', $sent['kind']);
+        $this->assertHttpError(409, fn () => $app->mls()->sendSealed($cid, 1, $blob, $tag($cid, 1, $blob)), 'the same blob again');
+
+        // Members read it like any other row, and it counts as unread for everyone,
+        // because the server cannot tell whose it is.
+        $history = $app->chat()->history($alice['id'], $cid, null, null);
+        $rows = array_values(array_filter($history['messages'], static fn (array $m) => $m['kind'] === 'message'));
+        self::assertCount(1, $rows);
+        self::assertNull($rows[0]['sender_id']);
+        self::assertSame(1, $app->chat()->conversation($alice['id'], $cid)['unread']);
+        self::assertSame(2, $app->chat()->conversation($bob['id'], $cid)['unread'], 'the creation commit and the sealed message');
+
+        // A new epoch starts without a key; the old key's tags no longer deliver.
+        $app->mls()->commit($alice['id'], $aDev['device_id'], $cid, 1, self::blob(), [(string) $cDev['row'] => self::blob()], [$carol['username']], []);
+        self::assertFalse($app->chat()->conversation($alice['id'], $cid)['sealed']);
+        $other = self::blob();
+        $this->assertHttpError(409, fn () => $app->mls()->sendSealed($cid, 1, $other, $tag($cid, 1, $other)), 'the group moved on');
+        $this->assertHttpError(404, fn () => $app->mls()->sendSealed($cid, 2, $other, $tag($cid, 2, $other)), 'no key for the new epoch yet');
+    }
+
     public function testRevokedDevicesCannotAct(): void
     {
         $app = $this->appWithDatabase();

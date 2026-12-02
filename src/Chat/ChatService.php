@@ -408,6 +408,7 @@ final class ChatService
                 'nonce' => $row['last_nonce'],
                 'ciphertext' => $row['last_ciphertext'],
                 'signature' => $row['last_signature'],
+                'sealed_tag' => $row['last_sealed_tag'],
                 'created_at' => $row['last_created_at'],
             ]);
         }
@@ -423,6 +424,7 @@ final class ChatService
             'next_counter' => $this->messages->nextCounter($id, $currentEpoch, $userId),
             'rotation_required' => (int) $row['rotation_required'] === 1,
             'rotation_due' => $rotationDue,
+            'sealed' => (int) ($row['sealed'] ?? 0) === 1,
             'members' => $this->conversations->members($id),
             'devices' => ($row['protocol'] ?? 'v3') === 'mls' ? $this->conversations->devicesIn($id) : [],
             'stale_devices' => ($row['protocol'] ?? 'v3') === 'mls' ? $this->conversations->staleDevices($id) : [],

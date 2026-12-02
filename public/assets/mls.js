@@ -241,20 +241,42 @@ export function exportHistory(conversationId) {
   for (const k of Object.keys(store)) {
     if (!k.startsWith(prefix)) continue;
     const kept = recallRaw(k.slice(prefix.length));
-    if (kept && kept.c === conversationId) out[k.slice(prefix.length)] = kept.p;
+    if (kept && kept.c === conversationId) out[k.slice(prefix.length)] = { p: kept.p, s: kept.s ?? null };
   }
   return out;
 }
 
-export async function send(c, payload) {
-  const bytes = C.utf8(JSON.stringify(payload));
-  const message = client.encrypt(c.group_id, bytes);
+// Sealed sender. Every member can export the same 32 bytes from the epoch secret; the
+// first to reach an epoch registers them as its delivery key. A message is then posted
+// with no session and an HMAC tag under that key, so the server can check the poster is
+// in the group without learning which member it is. The key is an exporter output: it
+// says nothing about message keys, and the server could not decrypt anything with it.
+const DELIVERY_LABEL = 'ams:sealed-sender:v1';
+const deliveryKey = (c) => client.exportSecret(c.group_id, DELIVERY_LABEL, 32);
+
+export function registerDeliveryKey(c) {
+  return api(`/api/mls/conversations/${c.id}/delivery-key`, {
+    method: 'POST',
+    body: { epoch: c.current_epoch, key: C.b64(deliveryKey(c)) },
+  });
+}
+
+/** Encrypt for the group and tag it for delivery. Returns {message, tag}; nothing is sent yet. */
+export function seal(c, payload) {
+  const message = client.encrypt(c.group_id, C.utf8(JSON.stringify(payload)));
   // The sender ratchet moved. Save before the network, or a tab closed mid-request
   // would come back and reuse a generation the others have already burned.
   persist();
-  return api(`/api/mls/conversations/${c.id}/messages`, {
+  const tag = C.b64(C.auth(C.utf8(`ams:sealed:v1:${c.id}:${c.current_epoch}:${message}`), deliveryKey(c)));
+  return { message, tag };
+}
+
+/** Post a sealed message without cookie or CSRF token. */
+export function postSealed(c, message, tag) {
+  return api(`/api/mls/conversations/${c.id}/sealed`, {
     method: 'POST',
-    body: { device_id: device.device_id, epoch: c.current_epoch, message },
+    body: { epoch: c.current_epoch, message, tag },
+    anonymous: true,
   });
 }
 
@@ -313,18 +335,21 @@ export const haveGroup = (c) => { try { return epochOf(c) !== null; } catch { re
 // MLS deletes a message key once it has been used, so a message can be decrypted
 // exactly once. The plaintext is kept here, encrypted under the identity-derived
 // key, so history is still readable after a reload. Attachments are references, so
-// entries stay small. Cleared when the device is revoked.
-export function remember(messageId, payload, conversationId = null) {
+// entries stay small. Cleared when the device is revoked. The sender (a username, read
+// from the MLS credential) is kept too: sealed envelopes do not name one.
+export function remember(messageId, payload, conversationId = null, sender = null) {
   if (!wrapKey || !store) return;
   try {
     const nonce = C.random(C.NONCE_BYTES);
-    const sealed = C.aeadEncrypt(C.utf8(JSON.stringify({ c: conversationId, p: payload })), C.utf8(`ams:mls-plain:${messageId}`), nonce, wrapKey);
+    const sealed = C.aeadEncrypt(C.utf8(JSON.stringify({ c: conversationId, p: payload, s: sender })), C.utf8(`ams:mls-plain:${messageId}`), nonce, wrapKey);
     store.setItem(`${keys.snapshot}.m.${messageId}`, C.b64(C.concat(nonce, sealed)));
   } catch { /* storage full: history for this message is lost on reload */ }
 }
 
+/** `{p: payload, s: sender username or null}`, or null when this device never opened it. */
 export function recall(messageId) {
-  return recallRaw(messageId)?.p ?? null;
+  const kept = recallRaw(messageId);
+  return kept ? { p: kept.p, s: kept.s ?? null } : null;
 }
 
 function recallRaw(messageId) {

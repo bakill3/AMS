@@ -150,6 +150,44 @@ final class MlsController extends Controller
         return Response::json($result, 201);
     }
 
+    /** @param array<string, string> $params */
+    public function deliveryKey(Request $request, array $params): Response
+    {
+        $result = $this->app->mls()->registerDeliveryKey(
+            $this->userId(),
+            $this->intParam($params, 'id'),
+            (int) $request->input('epoch', 0),
+            $request->string('key'),
+        );
+
+        return Response::json($result);
+    }
+
+    /**
+     * Sealed sender. Unauthenticated on purpose; the tag proves the poster holds this
+     * epoch's delivery key, which only group members can derive. Limits are per group and
+     * per address because there is no user to charge them to.
+     *
+     * @param array<string, string> $params
+     */
+    public function sendSealed(Request $request, array $params): Response
+    {
+        $id = $this->intParam($params, 'id');
+        $limiter = $this->app->rateLimiter();
+        if (!$limiter->attempt("sealed:{$id}", 300, 10) || !$limiter->attempt('sealed-ip:' . $request->ip(), 120, 10)) {
+            throw new HttpError(429, 'Slow down a little - this group is receiving messages very quickly.');
+        }
+
+        $result = $this->app->mls()->sendSealed(
+            $id,
+            (int) $request->input('epoch', 0),
+            $request->string('message'),
+            $request->string('tag'),
+        );
+
+        return Response::json($result, 201);
+    }
+
     /** @return list<string> */
     private static function stringList(mixed $value): array
     {
