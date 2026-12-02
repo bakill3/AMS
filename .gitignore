@@ -9,3 +9,6 @@ Thumbs.db
 .idea/
 .vscode/
 /.phpstan.cache/
+tests/browser/node_modules/
+tests/browser/out/
+tests/browser/package-lock.json

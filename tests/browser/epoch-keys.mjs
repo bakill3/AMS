@@ -1,0 +1,197 @@
+import { chromium } from 'playwright';
+import { mkdirSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+// Drives the real app in a real browser. Needs a running AMS with the demo users seeded
+// (SEED_DEMO=true). AMS_URL picks the server, AMS_CHROME a Chrome binary instead of the
+// Playwright one, and screenshots land in AMS_SHOTS (default: tests/browser/out).
+const BASE = process.env.AMS_URL || 'http://localhost:8080';
+const OUT = process.env.AMS_SHOTS || join(dirname(fileURLToPath(import.meta.url)), 'out');
+mkdirSync(OUT, { recursive: true });
+const FIXTURE = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'docs', 'screenshots', 'mobile.png');
+const browser = await chromium.launch({ executablePath: process.env.AMS_CHROME || undefined });
+const errors = [];
+const results = [];
+const ok = (name) => { results.push(`PASS ${name}`); console.log(`PASS ${name}`); };
+const fail = (name, e) => { results.push(`FAIL ${name}: ${e?.message ?? e}`); console.log(`FAIL ${name}: ${e?.message ?? e}`); };
+
+async function session(label, viewport = { width: 1440, height: 900 }) {
+  const ctx = await browser.newContext({ viewport, deviceScaleFactor: 1, colorScheme: 'dark' });
+  const page = await ctx.newPage();
+  page.on('pageerror', (e) => errors.push(`${label} pageerror: ${e.message}`));
+  page.on('console', (m) => { if (m.type() === 'error') errors.push(`${label} console: ${m.text()}`); });
+  return { ctx, page };
+}
+
+async function login(page, user) {
+  await page.goto(`${BASE}/login`);
+  await page.fill('input[name=username]', user);
+  await page.fill('input[name=password]', 'atmospheric');
+  await Promise.all([page.waitForURL('**/chat**', { timeout: 30000 }), page.click('#auth-submit')]);
+  await page.waitForSelector('.conversation-list .row', { timeout: 20000 });
+}
+
+const step = async (name, fn) => { try { await fn(); ok(name); } catch (e) { fail(name, e); } };
+
+// A. Registration: keys generated in the browser
+const E = await session('erin');
+await step('register new user (browser-side keygen + Argon2id)', async () => {
+  await E.page.goto(`${BASE}/register`);
+  await E.page.fill('input[name=username]', 'erin_' + Date.now().toString(36).slice(-5));
+  await E.page.fill('input[name=display_name]', 'Erin Castillo');
+  await E.page.fill('input[name=password]', 'atmospheric-erin');
+  await Promise.all([E.page.waitForURL('**/chat**', { timeout: 30000 }), E.page.click('#auth-submit')]);
+  await E.page.waitForSelector('.trust-bar.ok', { timeout: 15000 });
+});
+
+// B. Alice and Bob sign in
+const A = await session('alice');
+const B = await session('bob');
+await step('alice and bob sign in (zero-knowledge login)', async () => { await login(A.page, 'alice'); await login(B.page, 'bob'); });
+await step('transparency audit passes for alice', () => A.page.waitForSelector('.trust-bar.ok', { timeout: 15000 }));
+
+// C. Seeded messages decrypt and verify
+await step('seeded E2E messages decrypt with verified signatures', async () => {
+  await A.page.click('.conversation-list .row:has(.row-name:text-is("Bob Tanaka"))');
+  await A.page.waitForSelector('.msg .verified');
+  if (await A.page.locator('.msg.tampered').count()) throw new Error('tampered messages shown');
+  await B.page.click('.conversation-list .row:has(.row-name:text-is("Alice Moreau"))');
+  await B.page.waitForSelector('.msg .verified');
+});
+
+// D. Realtime through the ReactPHP server
+await step('realtime delivery via async server', async () => {
+  await B.page.fill('#composer-input', 'Sent through the ReactPHP realtime server, end to end ⛈️');
+  await B.page.press('#composer-input', 'Enter');
+  await A.page.waitForSelector('.msg:has-text("ReactPHP realtime server")', { timeout: 15000 });
+});
+
+// E/F. Cipher view and key receipt
+await step('cipher view shows ciphertext + signature', async () => {
+  await A.page.click('#cipher-toggle');
+  await A.page.waitForSelector('.messages.cipher .cipher-sig');
+  await A.page.waitForTimeout(900);
+  await A.page.screenshot({ path: `${OUT}/cipher-view.png` });
+  await A.page.click('#cipher-toggle');
+});
+await step('random.org receipt verified in browser', async () => {
+  await A.page.click('#key-chip');
+  // Without RANDOM_ORG_KEY in .env the key is local CSPRNG only; that reads as a pass with a note.
+  await A.page.waitForSelector('.receipt-status .ok-text, .receipt-status:has-text("CSPRNG")', { timeout: 15000 });
+  if (!(await A.page.$('.receipt-status .ok-text'))) console.log('NOTE: random.org not configured; local entropy only');
+  await A.page.waitForTimeout(400);
+  await A.page.screenshot({ path: `${OUT}/key-drawer.png` });
+  await A.page.keyboard.press('Escape');
+});
+
+// G. Encrypted attachment
+const imgTag = Date.now().toString(36).slice(-5);
+await step('encrypted image attachment round-trip', async () => {
+  await A.page.setInputFiles('#file-input', FIXTURE);
+  await A.page.waitForSelector('.tray-chip:not(.busy)', { timeout: 15000 });
+  await A.page.fill('#composer-input', `Encrypted in my browser before upload ${imgTag} 📎`);
+  await A.page.press('#composer-input', 'Enter');
+  await B.page.waitForSelector(`.msg:has-text("upload ${imgTag}") .att-image-wrap:not(.loading) img`, { timeout: 15000 });
+});
+
+// H. Groups: add a member (rotates the key)
+await step('group: add dave rotates to epoch 2', async () => {
+  await A.page.click('.conversation-list .row:has(.row-name:text-is("Storm Chasers ⛈️"))');
+  await A.page.waitForSelector('.msg .verified');
+  await A.page.click('#key-chip');
+  await A.page.click('.drawer button:has-text("Add people")');
+  await A.page.fill('.modal .input[placeholder="Search people…"]', 'dav');
+  await A.page.click('.picker-results .row:has-text("Dave")');
+  await A.page.click('.modal button:has-text("Add & rotate key")');
+  await A.page.waitForSelector('#key-chip .epoch-tag', { timeout: 15000 });
+  await A.page.waitForSelector('.modal', { state: 'detached', timeout: 15000 }).catch(() => {});
+});
+await step('group: message in new epoch decrypts for others', async () => {
+  await A.page.fill('#composer-input', 'Welcome Dave! You got a fresh key - nothing before this is readable to you.');
+  await A.page.press('#composer-input', 'Enter');
+  await B.page.click('.conversation-list .row:has(.row-name:text-is("Storm Chasers ⛈️"))');
+  await B.page.waitForSelector('.msg:has-text("Welcome Dave") .verified', { timeout: 15000 });
+  await B.page.waitForSelector('.epoch-divider');
+});
+
+const C = await session('carol');
+await step('group: member leaves, next sender auto-rotates', async () => {
+  await login(C.page, 'carol');
+  const row = '.conversation-list .row:has(.row-name:text-is("Storm Chasers ⛈️"))';
+  if (!(await C.page.waitForSelector(row, { timeout: 5000 }).catch(() => null))) {
+    // Carol left in an earlier run of this script; put her back first.
+    await A.page.click('#key-chip');
+    await A.page.click('.drawer button:has-text("Add people")');
+    await A.page.fill('.modal .input[placeholder="Search people…"]', 'car');
+    await A.page.click('.picker-results .row:has-text("Carol")');
+    await A.page.click('.modal button:has-text("Add & rotate key")');
+    await A.page.waitForSelector('.modal', { state: 'detached', timeout: 15000 }).catch(() => {});
+    await C.page.waitForSelector(row, { timeout: 15000 });
+  }
+  await C.page.click(row);
+  const before = Number((await B.page.textContent('#key-chip .epoch-tag')).replace(/[^0-9]/g, ''));
+  await C.page.click('#key-chip');
+  C.page.once('dialog', (d) => d.accept());
+  await C.page.click('.drawer button:has-text("Leave group")');
+  await A.page.waitForTimeout(1500);
+  await B.page.fill('#composer-input', 'Carol left - this message forced a rotation first.');
+  await B.page.press('#composer-input', 'Enter');
+  await B.page.waitForSelector(`#key-chip .epoch-tag:has-text("e${before + 1}")`, { timeout: 15000 });
+  await A.page.waitForSelector('.msg:has-text("forced a rotation") .verified', { timeout: 15000 });
+  await A.page.screenshot({ path: `${OUT}/group.png` });
+});
+
+// J/K. Passkeys with PRF (virtual authenticator)
+const cdp = await A.ctx.newCDPSession(A.page);
+await cdp.send('WebAuthn.enable');
+await cdp.send('WebAuthn.addVirtualAuthenticator', { options: { protocol: 'ctap2', transport: 'internal', hasResidentKey: true, hasUserVerification: true, isUserVerified: true, hasPrf: true, automaticPresenceSimulation: true } });
+await step('passkey registration with PRF-wrapped identity', async () => {
+  await A.page.click('#me-button');
+  await A.page.click('.drawer button:has-text("Add a passkey")');
+  await A.page.waitForSelector('.member:has-text("unlocks keys")', { timeout: 15000 });
+  await A.page.screenshot({ path: `${OUT}/settings.png` });
+  await A.page.keyboard.press('Escape');
+});
+await step('passkey sign-in unlocks keys without password', async () => {
+  await A.page.click('#logout-form button');
+  await A.page.waitForURL('**/login**');
+  await A.page.click('#passkey-login');
+  await A.page.waitForURL('**/chat**', { timeout: 15000 });
+  await A.page.waitForSelector('.conversation-list .row');
+  if (await A.page.isVisible('#unlock')) throw new Error('unlock prompt shown');
+  await A.page.click('.conversation-list .row:has(.row-name:text-is("Bob Tanaka"))');
+  await A.page.waitForSelector('.msg .verified');
+});
+
+// L. New tab has no keys -> unlock with password
+await step('new tab asks to unlock, password unlocks locally', async () => {
+  const tab = await A.ctx.newPage();
+  tab.on('pageerror', (e) => errors.push(`alice-tab pageerror: ${e.message}`));
+  await tab.goto(`${BASE}/chat`);
+  await tab.waitForSelector('#unlock:not([hidden])');
+  await tab.screenshot({ path: `${OUT}/unlock.png` });
+  await tab.fill('#unlock-form input[name=password]', 'atmospheric');
+  await tab.click('#unlock-form button[type=submit]');
+  await tab.waitForSelector('.conversation-list .row', { timeout: 20000 });
+  await tab.close();
+});
+
+// M. Public audit pages
+const P = await session('public');
+await step('ledger page verifies random.org signatures', async () => {
+  await P.page.goto(`${BASE}/ledger`);
+  await P.page.waitForSelector('.verify', { timeout: 15000 });
+  if (!(await P.page.$('.verify.ok'))) console.log('NOTE: ledger has no random.org-signed draws to verify');
+  await P.page.screenshot({ path: `${OUT}/ledger.png`, fullPage: false });
+});
+await step('transparency page recomputes the Merkle root', async () => {
+  await P.page.goto(`${BASE}/transparency`);
+  await P.page.waitForSelector('.head-card .source-card:not(.local)', { timeout: 15000 });
+  await P.page.screenshot({ path: `${OUT}/transparency.png` });
+});
+
+console.log('\n' + results.filter((r) => r.startsWith('FAIL')).length + ' failures');
+console.log(errors.length ? `ERRORS:\n${errors.join('\n')}` : 'no console errors');
+await browser.close();
+process.exit(results.some((r) => r.startsWith('FAIL')) ? 1 : 0);

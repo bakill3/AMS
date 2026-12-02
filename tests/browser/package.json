@@ -1,0 +1,11 @@
+{
+  "name": "ams-browser-tests",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node epoch-keys.mjs && node mls.mjs"
+  },
+  "devDependencies": {
+    "playwright": "^1.49.1"
+  }
+}
