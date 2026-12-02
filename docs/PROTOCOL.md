@@ -152,6 +152,24 @@ users. Clients:
 The full log is public (`GET /api/transparency/entries`, `/transparency`) for external
 monitors.
 
+**Witnesses.** `bin/ams transparency:witness <url>` is such a monitor. It keeps every
+leaf hash it has seen, checks each new signed head against its own recomputed root, and
+on a match posts
+
+```
+cosignature = Ed25519(witness_sk, "ams:witness:v1:{size}:{root}")
+```
+
+to `POST /api/transparency/cosign`. The server accepts cosignatures only from the keys
+listed in `TRANSPARENCY_WITNESSES`, and only for roots it can reproduce at that size.
+The head endpoints return the newest cosignature from each witness together with a
+consistency proof from the witnessed size to the current head. A client that verifies
+the cosignature and the proof knows that the tree it was shown extends one an outside
+party has also seen: to split the view, the server would have to fork history after
+the witnessed size, and the proof forbids exactly that. A witness that sees a root
+that does not extend its own prefix, a shrinking log or a different log key stops and
+reports instead of cosigning.
+
 ## 7. Realtime events
 
 Each user has a Redis Stream `ams:events:{user}`. Events: `message.created` (the full
@@ -227,6 +245,7 @@ device for its own lifetime, since two copies of a ratchet would diverge.
   Integrity protects against tampering in transit, not against a malicious server.
 - **Metadata.** The server sees who talks to whom and when. Padding hides message length,
   not timing.
-- **Log monitoring.** Clients audit the log themselves; there is no independent gossip
-  network of monitors yet.
+- **Log monitoring.** Witnesses exist but do not gossip with each other, so a server
+  could keep a separate consistent history per witness. Nobody runs a public witness
+  for this project yet.
 - **Not audited.** Nobody outside the project has reviewed any of this.

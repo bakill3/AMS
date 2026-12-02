@@ -233,7 +233,7 @@ The PHPUnit suite has 48 tests and 2,426 assertions. Most of those assertions co
 
 - move the older v3 conversations onto MLS, and use vodozemac's Olm for pairwise sessions
 - a signed desktop client (Tauri), so the server can't change the code that does the cryptography
-- outside monitors for the transparency log
+- witnesses that gossip with each other, and someone outside the project running one
 - sealed sender, so the server can't see who sent each message
 - reproducible builds
 - a real load test of the realtime server

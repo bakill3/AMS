@@ -50,7 +50,7 @@ and **blocked** mean what they say. PROGRESS.md has the running log.
 |---|---|
 | RFC 9162 Merkle log, signed tree head, inclusion and consistency proofs | done |
 | Client TOFU of the log key, own-entry audit | done |
-| Independent witnesses, gossip, split-view detection | planned |
+| Independent witnesses, split-view detection | done | `src/Transparency/Witness.php`, `bin/ams transparency:witness`. Witnesses cosign heads they checked against their own copy; clients require a consistency proof from the witnessed size. No gossip between witnesses yet, and no public witness runs for this project. |
 | Device registration in the log | done (`type: device` entries; the audit keeps them apart from identity entries) |
 
 ## 5. Metadata resistance
@@ -79,7 +79,7 @@ Planned. None started. These need the device-identity and ratchet work first.
 
 | Item | Status |
 |---|---|
-| PHPUnit (48 tests), PHPStan level 8, HTTP smoke test, CI on PHP 8.2 to 8.4 | done |
+| PHPUnit (52 tests), PHPStan level 8, HTTP smoke test, CI on PHP 8.2 to 8.4 | done |
 | Browser scenarios (Playwright): v3 flow and MLS flow with three tabs | done, run locally; not in CI yet |
 | Rust tests (6, covering ratchet properties) | done |
 | Rust in CI, cargo audit, SBOM, signed releases | planned |

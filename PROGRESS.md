@@ -3,6 +3,32 @@
 Newest first. Each entry says what was built, how it was verified, and what it
 did not do. ROADMAP.md has the status of every roadmap item.
 
+## 2026-12-02: Transparency witnesses
+
+**Built.** A witness is a process that holds its own copy of every leaf hash of
+the log. Each round it fetches the signed head and the entries it has not seen,
+checks every entry against its leaf hash, recomputes the root and compares. A
+match gets an Ed25519 cosignature over `ams:witness:v1:{size}:{root}`, posted
+to `/api/transparency/cosign`. The server only stores cosignatures from keys in
+`TRANSPARENCY_WITNESSES`, and only after checking the root is real and the
+signature verifies. `/api/transparency/head` and the audit endpoint return the
+newest cosignature per witness with a consistency proof to the current head;
+the browser verifies both and counts the witnesses in the trust bar. A root that
+does not extend the witness's prefix, a shrinking log or a changed log key makes
+the witness exit with an alarm instead of cosigning.
+
+**Verified.** 4 integration tests (cosign and proof round trip, state file
+round trip, untrusted and false cosignatures refused, alarm on split view and on
+a shrinking log). Run against the local server: the witness cosigned size 516,
+the log then grew to 523 through the browser scenario, and Bob's client verified
+the proof from 516 to 523 and showed "1 witness". PHPUnit 52 tests / 2,440
+assertions, PHPStan level 8, both browser scenarios green.
+
+**Not done.** Witnesses do not talk to each other, so a server could show
+different views to different witnesses as long as each is self-consistent;
+clients would notice only if they compare witness sets. Nobody runs a witness
+for this project; the command exists so someone can.
+
 ## 2026-12-02: MLS conversations in the app, devices in the log
 
 **Built.** Three tables (`devices`, `device_key_packages`, `mls_welcomes`),

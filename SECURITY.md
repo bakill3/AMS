@@ -14,6 +14,7 @@ safety depends on it; use [Signal](https://signal.org) for that.
 | Forged messages, or messages moved between chats | ✅ | Ed25519 signatures plus associated data bind each message to conversation, epoch and sender. The server and every recipient verify them. |
 | Replayed, dropped or reordered messages | ✅ (detected) | A per-sender counter inside the signed data. The server refuses a counter that is not the next one; recipients flag a repeat or a gap. |
 | A malicious server swapping in its own public key | ✅ (detectable) | Key transparency: clients only encrypt to keys in an append-only, signed Merkle log, and audit their own entries. Safety numbers allow out-of-band checks. |
+| A server showing one user a different log than everyone else | ✅ (with a witness) | Independent witnesses cosign heads they verified themselves; clients require a consistency proof from the witnessed size to the head they are shown. |
 | A compromised or lying randomness source | ✅ | random.org noise is signature-checked in the browser, then mixed with local CSPRNG bytes; the key is never weaker than the stronger source. |
 | Former members reading new messages, newcomers reading old ones | ✅ | Every membership change starts a new key epoch. |
 | Traffic analysis of message length | ✅ (partial) | Payloads are padded to fixed size buckets. |
