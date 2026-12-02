@@ -1,0 +1,84 @@
+# Progress log
+
+Newest first. Each entry says what was built, how it was verified, and what it
+did not do. ROADMAP.md has the status of every roadmap item.
+
+## 2026-12-02: MLS conversations in the app, devices in the log
+
+**Built.** Three tables (`devices`, `device_key_packages`, `mls_welcomes`),
+a delivery service and nine endpoints. A device is registered with an MLS
+signature key signed by the account's Ed25519 key, and that binding goes into
+the transparency log as a `device` entry. The browser (`mls.js`) publishes
+key packages, claims one per device of each recipient, builds the group in the
+wasm module, and posts the commit plus Welcomes. The server stores MLS messages
+as opaque blobs (`version=4`, kind message/commit/proposal), orders commits
+by epoch and fans out Welcomes to the invited devices. The group state lives in
+sessionStorage, encrypted under a key derived from the identity. New chats try
+MLS first and fall back to v3 when a recipient has no device.
+
+**Verified.** 4 integration tests on the delivery service (binding signature,
+membership commits, ordering, revoked device rejected); PHPUnit 48 tests / 2,426
+assertions; PHPStan level 8; 13/13 smoke checks; two Playwright scenarios run
+against the real app with Chrome: the v3 flow (17 steps) and an MLS flow where
+three tabs register devices, Alice creates a group, Bob and Carol join from the
+Welcome, messages decrypt both ways, the server holds ciphertext only and all
+three agree on the epoch.
+
+**Not done.** No device list or revoke button in the UI. Direct chats use a
+two-member MLS group rather than pairwise Olm. Closing the tab forgets the
+device, so a returning user is a new device and cannot read earlier MLS
+messages. Key packages do not expire.
+
+## 2026-12-02: Rust core with Olm, Megolm and MLS
+
+**Built.** `core/` is a Rust crate, `ams-core`, that wraps two reviewed
+libraries: vodozemac 0.12 (Olm, the Double Ratchet used by Matrix, plus Megolm
+sender keys) and OpenMLS 0.9 (RFC 9420). The wrapper adds no protocol logic. It
+chooses which primitive to use for what, encrypts snapshots for local storage,
+and exposes the same API natively and through wasm-bindgen. The compiled module
+is checked in under `public/assets/core/`.
+
+**Verified.** `cargo test`: 6 tests. They check an Olm round trip with
+out-of-order delivery and replay rejection; that a stolen session snapshot
+cannot decrypt earlier messages (forward secrecy) nor later ones after the
+honest side ratchets (post-compromise security); Ed25519 signing; Megolm
+fan-out where a late joiner cannot read earlier indices; the full MLS lifecycle
+(create, add, message both ways, replay refused, second add by a non-creator,
+remove, self-update changes exported secrets, snapshot and restore); and that a
+non-member's forged commit is refused. A Node script exercised every exported
+wasm class end to end.
+
+**Not done.** The PHP app still speaks protocol v3 (epoch keys sealed with
+`crypto_box_seal`). Nothing in the browser calls the wasm module yet. The wasm
+binary is 3.4 MB because OpenMLS's rust-crypto backend compiles every
+ciphersuite; trimming it is on the list.
+
+**Decision: no interim hash ratchet.** A symmetric hash ratchet inside the v3
+epoch model would have given per-message forward secrecy quickly, but it would
+be a custom construction and would be replaced by Olm within the same roadmap.
+Olm is the ratchet; the work goes into wiring it in, not into a stopgap.
+
+## 2026-12-02: Protocol v3, signed counters
+
+**Built.** Each message carries the sender's position in the epoch, bound into
+the AEAD associated data and the Ed25519 signature. The server accepts only the
+next counter (409 otherwise); a unique key on (conversation, epoch, sender,
+counter) makes that race-proof. Recipients flag a repeated counter as a replay
+and a jump as "N missing". Old v2 envelopes still open. `bin/ams migrate`
+backfills counters on an existing database.
+
+**Verified.** 44 PHPUnit tests / 2,387 assertions, PHPStan level 8, 13/13 HTTP
+smoke checks, schema upgrade tested on a v2-shaped table.
+
+**Not done.** Counters detect a dropped message; they cannot prevent one.
+
+## Environment notes
+
+- No random.org API key is present. The app runs with local-only keys and an
+  empty ledger. Signature verification of random.org receipts is tested with
+  fixtures in `tests/Unit/Entropy`; live-provider validation is outstanding.
+- Docker is unavailable on the development machine (WSL broken). The PHP suite
+  runs against portable MariaDB 11.4 and Redis 7 binaries. CI runs the Docker
+  stack.
+- Rust 1.100 with the `wasm32-unknown-unknown` target and `wasm-bindgen-cli`
+  0.2.130.
