@@ -123,3 +123,49 @@ jobs:
           workspaces: core
       - run: cargo test
       - run: cargo build --release --target wasm32-unknown-unknown
+
+  browser:
+    name: Browser scenarios (Playwright)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Start the full stack
+        run: docker compose up -d --build --wait --wait-timeout 240
+      - name: Install Playwright
+        working-directory: tests/browser
+        run: npm install && npx playwright install --with-deps chromium
+      - name: Epoch-key flow (v3) and MLS flow
+        working-directory: tests/browser
+        env:
+          AMS_URL: http://localhost:8080
+        run: npm test
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: browser-screenshots
+          path: tests/browser/out
+      - name: Logs on failure
+        if: failure()
+        run: docker compose logs --no-color
+
+  audit:
+    name: Dependency advisories
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+      - run: composer audit --no-interaction
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@cargo-audit
+      - run: cargo audit
+        working-directory: core
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install --package-lock-only --no-audit --no-fund && npm audit --audit-level=high
+        working-directory: tests/browser

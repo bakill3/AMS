@@ -80,8 +80,10 @@ Planned. None started. These need the device-identity and ratchet work first.
 | Item | Status |
 |---|---|
 | PHPUnit (52 tests), PHPStan level 8, HTTP smoke test, CI on PHP 8.2 to 8.4 | done |
-| Browser scenarios (Playwright): v3 flow and MLS flow with three tabs | done, run locally; not in CI yet |
+| Browser scenarios (Playwright): v3 flow and MLS flow with three tabs | done (`tests/browser/`, CI job `browser`) |
 | Rust tests (6, covering ratchet properties) | done |
-| Rust in CI, cargo audit, SBOM, signed releases | planned |
+| Rust and wasm build in CI | done |
+| Dependency advisories (`cargo audit`, `composer audit`, `npm audit`) | done, CI job `audit` |
+| SBOM, signed releases | planned |
 | Fuzzing, property tests, formal models | planned |
 | Independent audit | not done. AMS has not been audited. |
