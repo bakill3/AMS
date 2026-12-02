@@ -25,6 +25,7 @@ async function merkleRoot(leaves) {
 // Pages of 100. Walk them all so the root covers exactly the head's tree size; a head that
 // moves while we read would show up as a mismatch, which is the honest result.
 const { head, entries } = await (await fetch('/api/transparency/entries')).json();
+const { witnesses = [] } = await (await fetch('/api/transparency/head')).json();
 while (entries.length < head.tree_size) {
   const page = await (await fetch(`/api/transparency/entries?offset=${entries.length}`)).json();
   if (!page.entries.length) break;
@@ -48,7 +49,9 @@ document.getElementById('tlog-head').replaceChildren(
     h('div', {},
       h('strong', {}, matches ? 'Your browser recomputed the Merkle root from every leaf: it matches the signed head.' : complete ? 'Root mismatch!' : 'Could not fetch the whole log.'),
       h('span', { class: 'mono' }, `size ${head.tree_size} · root ${head.root_hash}`),
-      h('span', { class: 'mono' }, `log key ${head.log_public_key}`))),
+      h('span', { class: 'mono' }, `log key ${head.log_public_key}`),
+      ...witnesses.map((w) => h('span', { class: 'mono' }, `witness ${w.public_key.slice(0, 16)}… saw size ${w.tree_size}${w.tree_size === head.tree_size ? '' : ' (consistency proof to the current head)'}`)),
+      witnesses.length ? null : h('span', { class: 'mono' }, 'no independent witnesses configured on this deployment'))),
 );
 
 document.getElementById('tlog-entries').replaceChildren(...entries.map((e) => {

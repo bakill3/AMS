@@ -991,7 +991,7 @@ async function runAudit() {
         problems.push(`${user.display_name}'s keys do not match the transparency log.`);
       }
     }
-    state.trust = { ok: problems.length === 0, size: result.size, problems, keys: state.trust.keys };
+    state.trust = { ok: problems.length === 0, size: result.size, problems, witnesses: result.witnesses, keys: state.trust.keys };
   } catch (e) {
     state.trust = { ...state.trust, ok: false, problems: [`Audit failed: ${e.message}`] };
   }
@@ -1003,7 +1003,7 @@ function renderTrust() {
   els.trustBar.className = `trust-bar ${t.ok === null ? '' : t.ok ? 'ok' : 'bad'}`;
   els.trustBar.querySelector('.trust-text').textContent = t.ok === null
     ? 'Checking key transparency…'
-    : t.ok ? `Keys verified · transparency log #${t.size}` : `Transparency warning (${t.problems.length})`;
+    : t.ok ? `Keys verified · log #${t.size}${t.witnesses ? ` · ${t.witnesses} witness${t.witnesses === 1 ? '' : 'es'}` : ''}` : `Transparency warning (${t.problems.length})`;
 }
 
 /* -------------------------------------------------------------------------- */

@@ -68,7 +68,7 @@ export async function verifyConsistency(first, second, firstRootHex, secondRootH
  * Audit the log for a set of users. Remembers the last verified tree head (and the log's
  * signing key, trust-on-first-use) in localStorage and demands proof that history only grew.
  *
- * @returns {Promise<{ok: boolean, size: number, problems: string[], keys: Map<number, {box: string, sign: string, index: number}[]>}>}
+ * @returns {Promise<{ok: boolean, size: number, problems: string[], witnesses: number, keys: Map<number, {box: string, sign: string, index: number}[]>}>}
  */
 export async function audit(sodium, api, userIds) {
   const problems = [];
@@ -77,7 +77,7 @@ export async function audit(sodium, api, userIds) {
 
   const q = new URLSearchParams({ users: [...new Set(userIds)].join(',') });
   if (pinned?.size) q.set('from', String(pinned.size));
-  const { head, consistency, entries } = await api(`/api/transparency/audit?${q}`);
+  const { head, consistency, entries, witnesses = [] } = await api(`/api/transparency/audit?${q}`);
 
   const logKey = sodium.from_base64(head.log_public_key, sodium.base64_variants.ORIGINAL);
   const signed = enc.encode(`ams:sth:v1:${head.tree_size}:${head.root_hash}:${head.timestamp}`);
@@ -93,6 +93,12 @@ export async function audit(sodium, api, userIds) {
       problems.push('The log is not consistent with the version you saw before.');
     }
   }
+
+  // Independent witnesses cosign heads they have checked against their own copy of the
+  // log. A valid cosignature plus a consistency proof up to the current head means the
+  // tree this client sees extends one an outsider has seen: a split view would need
+  // the server to fork history after the witnessed size, and the proof forbids that.
+  const seenBy = await witnessed(sodium, head, witnesses, problems);
 
   // Two kinds of entry share the log: `identity` binds an account to its X25519 and
   // Ed25519 keys; `device` binds one MLS signature key to the account. Keep them apart
@@ -122,5 +128,26 @@ export async function audit(sodium, api, userIds) {
     } catch { /* storage unavailable */ }
   }
 
-  return { ok: problems.length === 0, size: head.tree_size, problems, keys, devices };
+  return { ok: problems.length === 0, size: head.tree_size, problems, witnesses: seenBy, keys, devices };
+}
+
+async function witnessed(sodium, head, witnesses, problems) {
+  let count = 0;
+  for (const w of witnesses) {
+    const key = sodium.from_base64(w.public_key, sodium.base64_variants.ORIGINAL);
+    const sig = sodium.from_base64(w.signature, sodium.base64_variants.ORIGINAL);
+    if (!sodium.crypto_sign_verify_detached(sig, enc.encode(`ams:witness:v1:${w.tree_size}:${w.root_hash}`), key)) {
+      problems.push('A witness cosignature is invalid.');
+      continue;
+    }
+    const extends_ = w.tree_size === head.tree_size
+      ? w.root_hash === head.root_hash
+      : await verifyConsistency(w.tree_size, head.tree_size, w.root_hash, head.root_hash, w.consistency ?? []);
+    if (!extends_) {
+      problems.push('The log head does not extend what an independent witness saw: possible split view.');
+      continue;
+    }
+    count++;
+  }
+  return count;
 }
