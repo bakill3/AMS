@@ -15,7 +15,7 @@ and **blocked** mean what they say. PROGRESS.md has the running log.
 | Prekey distribution, replenishment, expiry | partial | MLS key packages: 20 published per device, topped up below 10, one consumed per claim. No expiry yet. |
 | MLS (RFC 9420) groups | done | `core/src/mls.rs` (OpenMLS 0.9), `public/assets/mls.js`, `src/Mls/DeliveryService.php`. New direct and group chats use MLS when every participant has a device with key packages; otherwise v3. |
 | Group membership changes with cryptographic removal | done | add and remove commit through the MLS delivery service; the server orders commits by epoch and refuses stale ones |
-| Hybrid post-quantum key establishment (ML-KEM) | planned | Olm has no PQ mode; MLS ciphersuites with ML-KEM are drafts. Needs a reviewed library, not our own construction. |
+| Hybrid post-quantum key establishment (ML-KEM) | done for MLS | New groups use `MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519` (X-Wing: ML-KEM-768 + X25519) from draft-ietf-mls-pq-ciphersuites, as implemented by the OpenMLS RustCrypto provider. Signatures stay Ed25519, so authentication is not PQ. Groups made before keep the classical suite. v3 conversations have no PQ at all. |
 | Replay protection within a conversation and epoch | done | signed counter (envelope v3); Olm and MLS refuse replays natively |
 | Downgrade protection / authenticated version negotiation | partial | envelope version is inside the signature; no negotiation between clients yet |
 | Out-of-order delivery | done | MLS secret tree in production; Olm skipped-key store in the core |

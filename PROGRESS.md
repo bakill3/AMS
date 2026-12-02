@@ -3,6 +3,30 @@
 Newest first. Each entry says what was built, how it was verified, and what it
 did not do. ROADMAP.md has the status of every roadmap item.
 
+## 2026-12-02: Hybrid post-quantum MLS
+
+**Built.** The core switched its MLS ciphersuite to
+`MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519`: HPKE with the X-Wing KEM
+(ML-KEM-768 and X25519 combined), as specified in draft-ietf-mls-pq-ciphersuites
+and implemented by OpenMLS's RustCrypto provider behind the
+`draft-ietf-mls-pq-ciphersuites` feature. No crypto was written for this; the
+change is a constant, a feature flag and the handling of the transition. The
+core now reports its suite and can read the suite of a KeyPackage. A device
+that comes back after the change republishes its key packages (the server
+discards the old unclaimed ones); when claiming packages, the client skips
+any from the old suite so an add never fails on a stale device. Groups
+created earlier keep the classical suite; OpenMLS stores it with the group.
+
+**Verified.** Rust tests assert the suite of new groups and key packages; the
+MLS browser scenario (three tabs, group, both directions, reopen) passes on
+the new suite; PHPUnit 52 / 2,440; PHPStan clean. The wasm module grew from
+3.4 to 3.7 MB.
+
+**Not done.** Signatures and credentials are still Ed25519, so a quantum
+adversary could impersonate but not read. The v3 epoch keys are sealed with
+X25519 only. The draft ciphersuite number may change before the RFC; a group
+made now would then need migrating.
+
 ## 2026-12-02: Transparency witnesses
 
 **Built.** A witness is a process that holds its own copy of every leaf hash of

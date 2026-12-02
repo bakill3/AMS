@@ -22,6 +22,7 @@ safety depends on it; use [Signal](https://signal.org) for that.
 | A malicious server serving modified JavaScript | ❌ | A limit of every web-based E2E app. A signed desktop client is on the roadmap. |
 | Past messages after an identity key is stolen | ✅ MLS / ❌ v3 | MLS conversations get per-message forward secrecy and post-compromise security from the group ratchet (OpenMLS). Older v3 conversations have per-epoch keys only. |
 | Someone with your identity key adding a device | ✅ (detectable) | Every device binding is logged in the transparency log; your own client checks that each one is a device it created. |
+| Someone recording traffic today to decrypt with a quantum computer later | ✅ MLS / ❌ v3 | New MLS groups establish keys with ML-KEM-768 + X25519 (X-Wing). v3 conversations use X25519 only. Signatures remain Ed25519, so a quantum adversary could still forge, just not read. |
 | Metadata (who talks to whom, when) | ❌ | Visible to the server. |
 
 The full construction is specified in [docs/PROTOCOL.md](docs/PROTOCOL.md).

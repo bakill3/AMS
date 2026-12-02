@@ -199,7 +199,7 @@ client audits those entries: a device it did not create means the identity key i
 someone else's hands. A revoked device gets 403 on every MLS endpoint.
 
 **Key packages.** Each device publishes MLS KeyPackages (ciphersuite
-`MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519`), 20 at a time, topped up when fewer
+`MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519`, see below), 20 at a time, topped up when fewer
 than 10 remain. Claiming a package for a user consumes one per device of that user.
 
 **Groups.** The creator builds the group locally, adds one leaf per claimed package,
@@ -233,9 +233,11 @@ device for its own lifetime, since two copies of a ratchet would diverge.
   keys per epoch, and an identity key compromise exposes the epoch keys sealed to it.
   New conversations use MLS when every participant has a device with key packages;
   older ones stay on v3 until they are recreated.
-- **No post-quantum key establishment.** OpenMLS 0.9 and vodozemac offer no hybrid
-  ML-KEM ciphersuite; AMS will take one from a reviewed library when it exists rather
-  than build one.
+- **Post-quantum only for MLS key establishment.** New MLS groups use the hybrid
+  X-Wing KEM (ML-KEM-768 + X25519) from draft-ietf-mls-pq-ciphersuites, through
+  OpenMLS. Signatures are still Ed25519, v3 conversations seal epoch keys with X25519
+  only, and groups created before the switch keep the classical suite. The draft's
+  ciphersuite number may change before it is an RFC.
 - **A device is a browser profile.** Clearing site data loses the device and its
   history; there is no transfer between devices.
 - **Counters detect, they do not prevent.** A server that drops a message can still do
