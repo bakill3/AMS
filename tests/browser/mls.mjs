@@ -19,7 +19,7 @@ async function session(label) {
   const ctx = await browser.newContext({ viewport: { width: 1280, height: 820 }, colorScheme: 'dark' });
   const page = await ctx.newPage();
   page.on('pageerror', (e) => errors.push(`${label}: ${e.message}`));
-  page.on('console', (m) => { if (m.type() === 'error' || m.type() === 'warning') errors.push(`${label} console.${m.type()}: ${m.text()}`); });
+  page.on('console', (m) => { if (m.type() === 'error' || m.type() === 'warning') { errors.push(`${label} console.${m.type()}: ${m.text()}`); console.log(`[${label}] ${m.text()}`); } });
   return { ctx, page, label };
 }
 async function login(s, user) {
@@ -131,6 +131,103 @@ await step('every tab agrees on the MLS epoch', async () => {
   }
   if (new Set(epochs).size !== 1 || epochs[0] === null) throw new Error('epochs differ: ' + epochs.join(','));
 });
+
+// Alice signs in on a second browser profile: a brand-new device. Her first tab must
+// add it to the group and hand over what it has read, with no help from Bob or Carol.
+const alice2 = await session('alice2');
+alice2.page.on('response', (r) => { if (r.status() >= 400) console.log('[alice2 http]', r.status(), r.url()); });
+await step('a second device of alice joins the group and receives history', async () => {
+  await login(alice2, 'alice');
+  await alice2.page.waitForSelector(`#conversation-list .row-name:text-is("${groupName}")`, { timeout: 30000 });
+  await alice2.page.click(`#conversation-list .row-name:text-is("${groupName}")`);
+  try {
+    await alice2.page.waitForSelector(`#messages .msg.peer .bubble:has-text("bob replies ${suffix}")`, { timeout: 30000 });
+  } catch (e) {
+    const dump = await alice2.page.evaluate(() => [...document.querySelectorAll('#messages .msg')].map((n) => n.className + ' | ' + n.textContent.trim().slice(0, 80) + ' | ' + (n.querySelector('[title]')?.title ?? '')));
+    const keys = await alice2.page.evaluate(() => Object.keys(localStorage).filter((k) => k.includes('.m.')).length);
+    console.log('ALICE2 DUMP', keys, JSON.stringify(dump, null, 1));
+    throw e;
+  }
+  const text = `from my second device ${suffix}`;
+  await alice2.page.fill('#composer-input', text);
+  await alice2.page.click('#send-btn');
+  try {
+    await bob.page.waitForSelector(`#messages .msg.peer .bubble:has-text("${text}")`, { timeout: 30000 });
+  } catch (e) {
+    for (const s of [alice2, bob]) {
+      const d = await s.page.evaluate(async () => {
+        const t = await import('/assets/transparency.js'); const a = await import('/assets/api.js');
+        const problems = (await t.audit(window.sodium, a.api, [1, 2, 3])).problems;
+        const m = location.hash.match(/#c(\d+)/); const id = m ? Number(m[1]) : 0;
+        const rows = id ? (await (await fetch(`/api/conversations/${id}/messages`)).json()).messages.map((m) => [m.id, m.kind, m.epoch, m.device_id, m.sender_id]) : [];
+        return { href: location.href, title: document.title, unlock: !document.querySelector('#unlock')?.hidden, problems, toasts: [...document.querySelectorAll('.toast')].map((n) => n.textContent), rows: rows.slice(-5), msgs: [...document.querySelectorAll('#messages .msg')].slice(-4).map((n) => n.className + ' | ' + n.textContent.trim().slice(0, 60) + ' | ' + (n.querySelector('[title]')?.title ?? '')) };
+      });
+      console.log('DUMP', JSON.stringify(d));
+    }
+    throw e;
+  }
+  await alice.page.waitForSelector(`#messages .msg .bubble:has-text("${text}")`, { timeout: 30000 });
+});
+
+await step('MLS inspector shows suite, epoch and every leaf', async () => {
+  await bob.page.click('#key-chip');
+  await bob.page.waitForSelector('.drawer strong:has-text("MLKEM768X25519")', { timeout: 15000 });
+  const leaves = await bob.page.locator('.drawer .members .member').count();
+  await bob.page.screenshot({ path: `${OUT}/mls-inspector.png` });
+  await bob.page.keyboard.press('Escape');
+  if (leaves < 4 + 3) throw new Error('expected 4 leaves + 3 members, saw ' + leaves);
+});
+
+await step('revoking the second device blocks sending until a member removes its leaf', async () => {
+  const secondId = await alice2.page.evaluate(() => JSON.parse(Object.entries(localStorage).find(([k]) => k.endsWith('.device'))[1]).device_id);
+  await alice.page.click('#me-button');
+  await alice.page.waitForSelector('.drawer .member strong:has-text("(this one)")', { timeout: 15000 });
+  alice.page.once('dialog', (d) => d.accept());
+  const rows = alice.page.locator('.drawer .member');
+  const n = await rows.count();
+  let clicked = false;
+  for (let i = 0; i < n && !clicked; i++) {
+    const t = await rows.nth(i).textContent();
+    if (t.includes(secondId.slice(0, 8)) && !t.includes('(this one)')) { await rows.nth(i).locator('button').click(); clicked = true; }
+  }
+  if (!clicked) throw new Error('second device not listed for revocation');
+  await alice.page.keyboard.press('Escape');
+  // The server now refuses MLS traffic for this group until the stale leaf is gone.
+  const c = await bob.page.evaluate(() => Number(location.hash.match(/#c(\d+)/)[1]));
+  const refused = await bob.page.evaluate(async (id) => {
+    const r = await fetch(`/api/conversations/${id}`); const info = (await r.json()).conversation;
+    return { stale: info.stale_devices?.length ?? 0, required: info.rotation_required };
+  }, c);
+  if (refused.stale !== 1 || !refused.required) throw new Error('server did not flag the stale device: ' + JSON.stringify(refused));
+  // Bob just sends: the client commits the removal first, then the message.
+  const text = `after revocation ${suffix}`;
+  await bob.page.fill('#composer-input', text);
+  await bob.page.click('#send-btn');
+  await alice.page.waitForSelector(`#messages .msg.peer .bubble:has-text("${text}")`, { timeout: 30000 });
+  await carol.page.waitForSelector(`#messages .msg.peer .bubble:has-text("${text}")`, { timeout: 30000 });
+  const after = await bob.page.evaluate(async (id) => (await (await fetch(`/api/conversations/${id}`)).json()).conversation, c);
+  if (after.stale_devices.length !== 0 || after.devices.some((d) => d.device_id === secondId)) throw new Error('leaf not removed: ' + JSON.stringify({ stale: after.stale_devices, devices: after.devices.length }));
+  // The revoked device must not be able to read the new epoch.
+  const seen = await alice2.page.locator(`#messages .msg .bubble:has-text("${text}")`).count();
+  if (seen) throw new Error('revoked device decrypted a message from the new epoch');
+});
+
+await step('a v3 envelope injected into an MLS group is refused as a downgrade', async () => {
+  const c = await bob.page.evaluate(() => Number(location.hash.match(/#c(\d+)/)[1]));
+  const status = await bob.page.evaluate(async (id) => {
+    const { api } = await import('/assets/api.js');
+    try {
+      await api(`/api/conversations/${id}/messages`, { method: 'POST', body: { epoch: 1, counter: 1, nonce: btoa('x'.repeat(24)), ciphertext: btoa('y'.repeat(64)), signature: btoa('z'.repeat(64)) } });
+      return 200;
+    } catch (e) { return e.status; }
+  }, c);
+  if (status !== 422) throw new Error('server accepted v3 traffic in an MLS conversation: HTTP ' + status);
+});
+
+await step('transparency audit still passes with the revocation logged', async () => {
+  for (const s of [alice, bob]) await s.page.waitForSelector('.trust-bar.ok', { timeout: 15000 });
+});
+
 await alice.page.screenshot({ path: `${OUT}/alice.png` });
 await bob.page.screenshot({ path: `${OUT}/bob.png` });
 await browser.close();
