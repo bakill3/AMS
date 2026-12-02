@@ -142,6 +142,13 @@ export function decryptFile(blob, key, cid, epoch, fileId) {
 
 /* ---------------------------------------------------------- fingerprints */
 
+/* Small general-purpose helpers used by the MLS layer to wrap its own state. */
+export const signDetached = (message, signSecret) => sodium.crypto_sign_detached(message, signSecret);
+export const blake2b = (input, length = 32, key = null) => sodium.crypto_generichash(length, input, key);
+export const NONCE_BYTES = 24; // crypto_aead_xchacha20poly1305_ietf_NPUBBYTES
+export const aeadEncrypt = (plain, ad, nonce, key) => sodium.crypto_aead_xchacha20poly1305_ietf_encrypt(plain, ad, null, nonce, key);
+export const aeadDecrypt = (cipher, ad, nonce, key) => sodium.crypto_aead_xchacha20poly1305_ietf_decrypt(null, cipher, ad, nonce, key);
+
 export const fingerprint = (key) => hex(sodium.crypto_generichash(16, key, utf8('ams-fingerprint-v1')).slice(0, 8));
 
 export function safetyNumber(signPublic, boxPublic) {
