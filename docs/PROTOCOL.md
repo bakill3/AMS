@@ -93,16 +93,29 @@ records the draw (serial, chunk) that seeded the epoch.
 ```
 payload    = JSON {v: 2, id, ts, text, att?: [{id, name, type, size, epoch}]}
 padded     = payload ‖ 0x80 ‖ 0x00…   (ISO/IEC 7816-4, to 256 / 1024 / 4096 / 16384 / 65536 bytes)
-ad         = "ams:msg:v2:{conversation_id}:{epoch}:{sender_id}"
+counter    = 1, 2, 3… per (conversation, epoch, sender)
+ad         = "ams:msg:v3:{conversation_id}:{epoch}:{sender_id}:{counter}"
 ciphertext = XChaCha20-Poly1305(padded, ad, nonce₂₄, key)
-signature  = Ed25519.sign(sender.sign_sk, "ams:sig:v2:{conversation_id}:{epoch}:{sender_id}:" ‖ nonce ‖ ciphertext)
+signature  = Ed25519.sign(sender.sign_sk, "ams:sig:v3:{conversation_id}:{epoch}:{sender_id}:{counter}:" ‖ nonce ‖ ciphertext)
 ```
 
 The server verifies the signature against the sender's registered Ed25519 key and
-rejects anything else, then stores and relays `{nonce, ciphertext, signature}`. Recipients
-verify the signature again before decrypting. The associated data and the signed prefix
-bind every message to its conversation, epoch and sender, so it cannot be replayed
-elsewhere or re-attributed.
+rejects anything else, then stores and relays `{version, counter, nonce, ciphertext,
+signature}`. Recipients verify the signature again before decrypting. The associated
+data and the signed prefix bind every message to its conversation, epoch and sender,
+so it cannot be replayed elsewhere or re-attributed.
+
+The counter is the sender's position within the epoch. The server accepts a message
+only if its counter is exactly one more than the sender's last one in that epoch
+(`409` otherwise), and a unique key on `(conversation, epoch, sender, counter)` makes
+that hold even when two tabs race. Because the counter sits inside the associated data
+and the signed bytes, the server cannot change it. A recipient that sees the same
+counter twice is looking at a replay; one that sees a jump knows a message was
+withheld. Both are shown with a warning rather than hidden.
+
+Envelopes written before the counter existed are stored as `version = 2` and still
+verify and decrypt with the old `ams:msg:v2` / `ams:sig:v2` strings. A v2 envelope
+cannot pass as v3 or the other way round, since the version is part of the string.
 
 ## 5. Attachments
 
@@ -151,6 +164,9 @@ SSE frame (including heartbeats) carries the cursor id, so reconnects resume wit
 - **No per-message forward secrecy.** Keys rotate per epoch, not per message, and an
   identity key compromise exposes the epoch keys sealed to it. MLS (RFC 9420) is the
   planned upgrade.
+- **Counters detect, they do not prevent.** A server that drops a message can still do
+  so; the recipient only learns that it happened. A server cannot forge a counter
+  because it sits inside the signature.
 - **Web delivery.** The server serves the JavaScript that does the cryptography. Subresource
   Integrity protects against tampering in transit, not against a malicious server.
 - **Metadata.** The server sees who talks to whom and when. Padding hides message length,

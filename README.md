@@ -155,7 +155,7 @@ openssl dgst -sha512 -verify randomorg.pub -signature sig.bin random.json
 |---|---|
 | The server operator reading your messages | ✅ It only has ciphertext |
 | Database dump or stolen backup | ✅ Ciphertext, sealed keys, password-encrypted identities |
-| Forged or replayed messages | ✅ Ed25519 signatures + associated data, checked by server and recipients |
+| Forged or replayed messages | ✅ Ed25519 signatures + associated data, checked by server and recipients. Each message carries a signed counter, so a replayed or dropped message is noticed |
 | Server swapping in a fake public key | ✅ Detectable via key transparency and safety numbers |
 | Weak or lying randomness source | ✅ Signature-checked, then mixed with local randomness |
 | Ex-members reading new messages / newcomers reading old | ✅ Key epochs rotate on every membership change |
@@ -204,7 +204,7 @@ docker compose exec web php tests/e2e/smoke.php http://proxy   # protocol-level 
 vendor/bin/phpstan analyse                                     # static analysis, level 8
 ```
 
-The PHPUnit suite has 41 tests and 2,375 assertions. Most of those assertions come from checking Merkle inclusion and consistency proofs for every tree size up to 33. The rest try to break the server: forged signatures, messages replayed into another conversation or epoch, keys sealed to the wrong members, sending on a stale key after someone left, and fetching another conversation's attachments.
+The PHPUnit suite has 44 tests and 2,387 assertions. Most of those assertions come from checking Merkle inclusion and consistency proofs for every tree size up to 33. The rest try to break the server: forged signatures, messages replayed into another conversation, epoch or counter slot, keys sealed to the wrong members, sending on a stale key after someone left, and fetching another conversation's attachments.
 
 `tests/e2e/smoke.php` is a small client that speaks the real protocol over HTTP. It registers two users, opens a conversation, sends a signed message, confirms a forged one is rejected, and replays the event stream. CI runs PHPUnit on PHP 8.2 to 8.4, PHPStan at level 8, and the smoke test against the full Docker stack. While building the UI I also drove it in Chrome with Playwright, but those scripts aren't in the repo.
 
