@@ -249,12 +249,13 @@ export function exportHistory(conversationId) {
 export async function send(c, payload) {
   const bytes = C.utf8(JSON.stringify(payload));
   const message = client.encrypt(c.group_id, bytes);
-  const result = await api(`/api/mls/conversations/${c.id}/messages`, {
+  // The sender ratchet moved. Save before the network, or a tab closed mid-request
+  // would come back and reuse a generation the others have already burned.
+  persist();
+  return api(`/api/mls/conversations/${c.id}/messages`, {
     method: 'POST',
     body: { device_id: device.device_id, epoch: c.current_epoch, message },
   });
-  persist();
-  return result;
 }
 
 /**
@@ -295,13 +296,13 @@ async function drainOnce() {
     try {
       const groupId = client.joinFromWelcome(w.welcome);
       joined.push({ conversation_id: w.conversation_id, group_id: groupId });
+      persist(); // joining spent the key package; the ack must not outrun the save
     } catch (e) {
       console.warn('welcome rejected', w.conversation_id, e);
     }
     // Acknowledge either way: a welcome that failed once will fail again.
     await api(`/api/devices/${device.device_id}/welcomes/${w.conversation_id}/ack`, { method: 'POST', body: {} }).catch(() => {});
   }
-  if (joined.length) persist();
   return joined;
 }
 

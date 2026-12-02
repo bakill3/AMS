@@ -135,37 +135,16 @@ await step('every tab agrees on the MLS epoch', async () => {
 // Alice signs in on a second browser profile: a brand-new device. Her first tab must
 // add it to the group and hand over what it has read, with no help from Bob or Carol.
 const alice2 = await session('alice2');
-alice2.page.on('response', (r) => { if (r.status() >= 400) console.log('[alice2 http]', r.status(), r.url()); });
 await step('a second device of alice joins the group and receives history', async () => {
   await login(alice2, 'alice');
   await alice2.page.waitForSelector(`#conversation-list .row-name:text-is("${groupName}")`, { timeout: 30000 });
   await alice2.page.click(`#conversation-list .row-name:text-is("${groupName}")`);
-  try {
-    await alice2.page.waitForSelector(`#messages .msg.peer .bubble:has-text("bob replies ${suffix}")`, { timeout: 30000 });
-  } catch (e) {
-    const dump = await alice2.page.evaluate(() => [...document.querySelectorAll('#messages .msg')].map((n) => n.className + ' | ' + n.textContent.trim().slice(0, 80) + ' | ' + (n.querySelector('[title]')?.title ?? '')));
-    const keys = await alice2.page.evaluate(() => Object.keys(localStorage).filter((k) => k.includes('.m.')).length);
-    console.log('ALICE2 DUMP', keys, JSON.stringify(dump, null, 1));
-    throw e;
-  }
+  // "bob replies" was sent before this device existed: it can only come from the history sync.
+  await alice2.page.waitForSelector(`#messages .msg.peer .bubble:has-text("bob replies ${suffix}")`, { timeout: 30000 });
   const text = `from my second device ${suffix}`;
   await alice2.page.fill('#composer-input', text);
   await alice2.page.click('#send-btn');
-  try {
-    await bob.page.waitForSelector(`#messages .msg.peer .bubble:has-text("${text}")`, { timeout: 30000 });
-  } catch (e) {
-    for (const s of [alice2, bob]) {
-      const d = await s.page.evaluate(async () => {
-        const t = await import('/assets/transparency.js'); const a = await import('/assets/api.js');
-        const problems = (await t.audit(window.sodium, a.api, [1, 2, 3])).problems;
-        const m = location.hash.match(/#c(\d+)/); const id = m ? Number(m[1]) : 0;
-        const rows = id ? (await (await fetch(`/api/conversations/${id}/messages`)).json()).messages.map((m) => [m.id, m.kind, m.epoch, m.device_id, m.sender_id]) : [];
-        return { href: location.href, title: document.title, unlock: !document.querySelector('#unlock')?.hidden, problems, toasts: [...document.querySelectorAll('.toast')].map((n) => n.textContent), rows: rows.slice(-5), msgs: [...document.querySelectorAll('#messages .msg')].slice(-4).map((n) => n.className + ' | ' + n.textContent.trim().slice(0, 60) + ' | ' + (n.querySelector('[title]')?.title ?? '')) };
-      });
-      console.log('DUMP', JSON.stringify(d));
-    }
-    throw e;
-  }
+  await bob.page.waitForSelector(`#messages .msg.peer .bubble:has-text("${text}")`, { timeout: 30000 });
   await alice.page.waitForSelector(`#messages .msg .bubble:has-text("${text}")`, { timeout: 30000 });
 });
 
