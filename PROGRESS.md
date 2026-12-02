@@ -3,6 +3,47 @@
 Newest first. Each entry says what was built, how it was verified, and what it
 did not do. ROADMAP.md has the status of every roadmap item.
 
+## 2026-12-03: Protocol pinning, cryptographic revocation, device sync
+
+**Built.** A conversation is pinned to its protocol: the server refuses v3
+envelopes in MLS conversations and MLS envelopes in v3 ones, refuses to create
+a v3 conversation when every participant has an MLS device, and the client
+refuses to decode an envelope of the wrong version (`downgrade` status). The
+server keeps a ledger of which devices sit in each MLS group
+(`conversation_devices`); revoking a device, or leaving a group, marks every
+group it is in as needing a commit, sends are refused until a member removes
+the leaf, and the next sender does that on its own. Revocations are logged in
+the transparency log and a revoked id can never be re-registered. A new device
+of an account is added to every group by the owner's open session, which then
+seals the plaintexts it has opened to the account's X25519 key and routes them
+through the server (`device_sync`); the new device opens them with its identity
+key. Epoch advance, welcomes and the commit row now land in one transaction.
+The key drawer for MLS conversations shows the ciphersuite, the epoch, a
+fingerprint exported from the epoch secret, every leaf in the tree and which
+ones are stale. CI fixes: `composer audit --locked` (the job had no vendor
+directory), and the v3 browser scenario tolerates an empty entropy ledger and a
+database where Dave is already a member.
+
+**Investigated.** Post-quantum authentication: `docs/PQ-AUTH.md`. The six
+RustSEC ignores were each traced with `cargo tree -i`; the reasons in
+`core/.cargo/audit.toml` now say which build reaches each crate and why the
+only fix (openmls 0.10 release candidates) is a migration of the PQ suite
+rather than an update.
+
+**Verified.** PHPUnit 65 tests / 2,555 assertions on a separate `ams_test`
+database (13 of them are the new `AdversarialTest`: forged bindings, replayed
+and skipped counters, concurrent and stale commits, revoked devices on every
+endpoint, downgrade in both directions, claim races, bad cosignatures).
+PHPStan level 8 clean. Rust 6/6. Both browser scenarios green locally: the
+MLS one now runs 15 steps including a second device of Alice joining and
+reading history, its revocation blocking Bob until his client commits the leaf
+out, and an injected v3 envelope refused with 422.
+
+**Not done.** A device added while no other session of the account is open
+starts from the epoch it joins; there is no server-side encrypted backup. The
+CI run for this push has not been observed yet. Olm pairwise sessions stay
+unwired; ROADMAP.md records why two-member MLS groups were kept.
+
 ## 2026-12-02: Browser scenarios and advisories in CI
 
 **Built.** The two Playwright scripts moved into `tests/browser/` with the

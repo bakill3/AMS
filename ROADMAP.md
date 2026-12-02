@@ -11,16 +11,18 @@ and **blocked** mean what they say. PROGRESS.md has the running log.
 | Item | Status | Where |
 |---|---|---|
 | Per-message keys, forward secrecy, post-compromise security (Double Ratchet) | core | `core/src/olm.rs` (vodozemac Olm) |
-| Asynchronous session setup from prekeys (X3DH-style triple DH) | core | vodozemac Olm. Direct chats currently use a two-member MLS group instead; a pairwise Olm path is still open. |
+| Asynchronous session setup from prekeys (X3DH-style triple DH) | core, not wired | vodozemac Olm is in the crate. Direct chats use a two-member MLS group on purpose: it gives the same asynchronous setup from key packages, the same per-message forward secrecy and post-compromise security, plus multi-device, hybrid post-quantum key establishment and the device ledger for free, all through one code path. Olm would add a second ratchet to persist, sync and audit, and would be classical-only. It stays available for a future Matrix bridge. |
 | Prekey distribution, replenishment, expiry | partial | MLS key packages: 20 published per device, topped up below 10, one consumed per claim. No expiry yet. |
 | MLS (RFC 9420) groups | done | `core/src/mls.rs` (OpenMLS 0.9), `public/assets/mls.js`, `src/Mls/DeliveryService.php`. New direct and group chats use MLS when every participant has a device with key packages; otherwise v3. |
 | Group membership changes with cryptographic removal | done | add and remove commit through the MLS delivery service; the server orders commits by epoch and refuses stale ones |
 | Hybrid post-quantum key establishment (ML-KEM) | done for MLS | New groups use `MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519` (X-Wing: ML-KEM-768 + X25519) from draft-ietf-mls-pq-ciphersuites, as implemented by the OpenMLS RustCrypto provider. Signatures stay Ed25519, so authentication is not PQ. Groups made before keep the classical suite. v3 conversations have no PQ at all. |
 | Replay protection within a conversation and epoch | done | signed counter (envelope v3); Olm and MLS refuse replays natively |
-| Downgrade protection / authenticated version negotiation | partial | envelope version is inside the signature; no negotiation between clients yet |
+| Downgrade protection / authenticated version negotiation | done | a conversation is pinned to the protocol it was created with: the server refuses mixed envelopes (422) and v3 creation when everyone has an MLS device (409); the client refuses to decode an envelope of the wrong version. The v3 envelope version sits inside the signature; MLS authenticates its own framing. |
 | Out-of-order delivery | done | MLS secret tree in production; Olm skipped-key store in the core |
 | Deniable authentication | core | Olm messages are MAC'd, not signed (deniable); current v3 envelopes are Ed25519-signed (not deniable) |
-| Device-specific identities, multi-device, revocation | partial | each browser tab is a device with its own MLS signature key, bound to the account key and logged in the transparency log; server-side revocation exists (403 on use). No device list UI, no device-to-device history transfer. |
+| Device-specific identities, multi-device, revocation | done | each browser profile is a device with its own MLS signature key, bound to the account key and logged in the transparency log (bindings and revocations). Revocation is cryptographic: the server tracks which devices sit in each group, blocks sending until a member commits the leaf out, and the next sender does that automatically. A new device is added to every group by the owner's open session and receives that session's opened history sealed to the account key. Not done: history for a device added while no other session is open. |
+| Adversarial tests (forged devices, replay, concurrent commits, revoked devices, downgrade, claim races, bad cosignatures) | done | `tests/Integration/AdversarialTest.php`, 13 tests against the service layer; the browser scenario covers revocation, history transfer and an injected v3 envelope |
+| Post-quantum authentication (ML-DSA credentials) | investigated, not started | [docs/PQ-AUTH.md](docs/PQ-AUTH.md): the MLS draft has pure ML-DSA suites but no hybrid, OpenMLS ships them on provisional code points it has already changed once, no audited wasm-capable crate exists, and PHP has no verifier. Wait for registered code points and OpenMLS 0.10 stable. |
 | Domain separation, protocol versioning | done | every AAD, signature and KDF has a labelled prefix |
 
 ## 2. Rust core
@@ -83,7 +85,7 @@ Planned. None started. These need the device-identity and ratchet work first.
 | Browser scenarios (Playwright): v3 flow and MLS flow with three tabs | done (`tests/browser/`, CI job `browser`) |
 | Rust tests (6, covering ratchet properties) | done |
 | Rust and wasm build in CI | done |
-| Dependency advisories (`cargo audit`, `composer audit`, `npm audit`) | done, CI job `audit`. `core/.cargo/audit.toml` lists six ignored RustSEC advisories with the reason for each: three are lockfile-only crates our build never compiles, one is crypto-bigint behind the P-256 suites we do not use, one is curve25519-dalek 4 (AVX-512 backend bug, unreachable from wasm) pending an openmls_rust_crypto bump. |
+| Dependency advisories (`cargo audit`, `composer audit`, `npm audit`) | done, CI job `audit`. `core/.cargo/audit.toml` lists six ignored RustSEC advisories, each checked with `cargo tree -i` on both targets: four are lockfile-only (optional OpenMLS providers never compiled), crypto-bigint is compiled but only reached by the P-curve suites this crate never selects, curve25519-dalek 4.1.3 is compiled but its buggy AVX-512 path is gated behind a nightly cfg. All six are fixed only in the openmls 0.10 release candidates, which change key derivation for the PQ suite; taking that is a migration, not an update. |
 | SBOM, signed releases | planned |
 | Fuzzing, property tests, formal models | planned |
 | Independent audit | not done. AMS has not been audited. |

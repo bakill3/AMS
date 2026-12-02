@@ -210,7 +210,7 @@ cd core && cargo test                                          # ratchet propert
 
 The PHPUnit suite has 48 tests and 2,426 assertions. Most of those assertions come from checking Merkle inclusion and consistency proofs for every tree size up to 33. The rest try to break the server: forged signatures, messages replayed into another conversation, epoch or counter slot, keys sealed to the wrong members, sending on a stale key after someone left, fetching another conversation's attachments, and MLS commits for the wrong epoch or from a revoked device. The Rust tests check what the wrappers promise: a stolen session snapshot cannot read earlier messages, the honest side's next ratchet step locks a thief out again, replays are refused, and a non-member's commit is rejected.
 
-`tests/e2e/smoke.php` is a small client that speaks the real protocol over HTTP. It registers two users, opens a conversation, sends a signed message, confirms a forged one is rejected, and replays the event stream. CI runs PHPUnit on PHP 8.2 to 8.4, PHPStan at level 8, and the smoke test against the full Docker stack. `tests/browser/` drives the app in a real browser with Playwright: the epoch-key flow (registration, realtime delivery, attachments, group rotation, passkeys with a virtual authenticator, the public audit pages) and an MLS flow where three tabs register devices, form a group, message each other and one of them closes and reopens the tab. CI runs both against the Docker stack and keeps the screenshots as an artifact. Locally:
+`tests/e2e/smoke.php` is a small client that speaks the real protocol over HTTP. It registers two users, opens a conversation, sends a signed message, confirms a forged one is rejected, and replays the event stream. CI runs PHPUnit on PHP 8.2 to 8.4, PHPStan at level 8, and the smoke test against the full Docker stack. `tests/browser/` drives the app in a real browser with Playwright: the epoch-key flow (registration, realtime delivery, attachments, group rotation, passkeys with a virtual authenticator, the public audit pages) and an MLS flow where three tabs register devices, form a group, message each other, one of them closes and reopens the tab, a second device of the same account joins and receives history, that device is revoked and committed out of the tree, and a v3 envelope injected into the group is refused. CI runs both against the Docker stack and keeps the screenshots as an artifact. Locally:
 
 ```bash
 cd tests/browser && npm install && npx playwright install chromium
@@ -235,7 +235,8 @@ AMS_URL=http://localhost:8080 npm test
 
 ## Next
 
-- move the older v3 conversations onto MLS, and use vodozemac's Olm for pairwise sessions
+- move the older v3 conversations onto MLS
+- history for a device added while no other session of the account is open
 - a signed desktop client (Tauri), so the server can't change the code that does the cryptography
 - witnesses that gossip with each other, and someone outside the project running one
 - sealed sender, so the server can't see who sent each message

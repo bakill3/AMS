@@ -196,7 +196,10 @@ registration_signature Ed25519(account sign key, "ams:device:v1:" ‖ user_id �
 The server verifies the signature against the account key in the transparency log and
 appends a `type: "device"` entry to the log (§6) with the same fields. The owner's
 client audits those entries: a device it did not create means the identity key is in
-someone else's hands. A revoked device gets 403 on every MLS endpoint.
+someone else's hands. A revoked device gets 403 on every MLS endpoint. Revoking
+appends a `type: "device-revoked"` entry, so the owner's audit knows which bindings
+are dead, and the id can never be registered again: the binding signature is public,
+so replaying it must not revive the device.
 
 **Key packages.** Each device publishes MLS KeyPackages (ciphersuite
 `MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519`, see below), 20 at a time, topped up when fewer
@@ -216,14 +219,44 @@ inside the MLS message. The server does not verify anything about the content.
 
 **Ordering.** A Commit must name the conversation's current epoch; it advances the
 epoch by one and loses with 409 otherwise. Two members that commit at once race, and
-the loser discards its pending commit and starts again from the winner's epoch.
-Application messages must name the current epoch too. History is filtered by the
-epochs a member belonged to, as for v3.
+the loser discards its pending commit and starts again from the winner's epoch. The
+epoch advance, the welcomes and the commit row are written in one database
+transaction, so a crash in the middle leaves no half-applied commit. Application
+messages must name the current epoch too. History is filtered by the epochs a member
+belonged to, as for v3.
+
+**One protocol per conversation.** A conversation keeps the protocol it was created
+with. The server refuses a v3 envelope in an MLS conversation and an MLS envelope in a
+v3 one (422), and refuses to *create* a v3 conversation when every participant has a
+registered device (409), so a server cannot talk a client down to the weaker protocol
+by claiming the others lack MLS. Clients apply the same rule when decoding: an
+envelope of the wrong version is shown as refused, never decrypted.
+
+**Devices in the tree.** The server cannot read the ratchet tree, so it keeps its own
+ledger of which devices were welcomed into a group and which a commit removed
+(`conversation_devices`). When a device is revoked, or its owner leaves, every group
+it still sits in is marked `rotation_required` and the server refuses application
+messages until a member commits the leaf's removal; the next sender does that
+automatically. The leaf's key material is absent from the new epoch, so the revoked
+device cannot read what follows even if it kept its snapshot.
+
+**My other devices.** When a device publishes its first key packages the server tells
+the owner's other sessions (`device.added`). Each session that holds a group adds the
+new device with a normal Add commit, then hands over the plaintexts it has opened in
+that group, sealed to the account's own X25519 key (`crypto_box_seal`), through
+`POST /api/devices/{device}/sync`. The server routes the blob and deletes it once the
+recipient fetches it; it cannot open it. The new device decrypts the blob with its
+identity key, stores the plaintexts under its own snapshot key and renders them. A
+device fetches pending Welcomes and sync blobs as soon as its event stream opens, so
+nothing published before it connected is lost.
 
 **Client state.** The browser keeps one MLS client per device inside the wasm heap.
 Its snapshot, and the plaintext of every message it has opened (MLS deletes a message
 key after use), are stored in `localStorage` sealed with XChaCha20-Poly1305 under
-`BLAKE2b("ams:mls-snapshot:v1:" ‖ account sign secret)`. A Web Lock makes the first
+`BLAKE2b("ams:mls-snapshot:v1:" ‖ account sign secret)`. The snapshot is written after
+every operation that changes the ratchet (join, send, process, commit merge) and
+before the next network step, so a tab closed at any moment resumes from a state the
+group agrees with. A Web Lock makes the first
 tab the device's owner; a second tab for the same account registers a throwaway
 device for its own lifetime, since two copies of a ratchet would diverge.
 
@@ -237,9 +270,12 @@ device for its own lifetime, since two copies of a ratchet would diverge.
   X-Wing KEM (ML-KEM-768 + X25519) from draft-ietf-mls-pq-ciphersuites, through
   OpenMLS. Signatures are still Ed25519, v3 conversations seal epoch keys with X25519
   only, and groups created before the switch keep the classical suite. The draft's
-  ciphersuite number may change before it is an RFC.
-- **A device is a browser profile.** Clearing site data loses the device and its
-  history; there is no transfer between devices.
+  ciphersuite number may change before it is an RFC. Post-quantum *authentication*
+  (ML-DSA credentials) is deliberately not attempted yet; [PQ-AUTH.md](PQ-AUTH.md)
+  records what the standards and libraries offer today and why we wait.
+- **A device is a browser profile.** Clearing site data loses the device. History
+  reaches a new device only from a session that is open when it registers; a device
+  added while every other session is closed starts from the epoch it joined.
 - **Counters detect, they do not prevent.** A server that drops a message can still do
   so; the recipient only learns that it happened. A server cannot forge a counter
   because it sits inside the signature.

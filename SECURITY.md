@@ -18,10 +18,11 @@ safety depends on it; use [Signal](https://signal.org) for that.
 | A compromised or lying randomness source | ✅ | random.org noise is signature-checked in the browser, then mixed with local CSPRNG bytes; the key is never weaker than the stronger source. |
 | Former members reading new messages, newcomers reading old ones | ✅ | Every membership change starts a new key epoch. |
 | Traffic analysis of message length | ✅ (partial) | Payloads are padded to fixed size buckets. |
-| A compromised device or browser | ❌ | Unlocked keys are in memory and `sessionStorage` of that tab. MLS state is in `localStorage`, sealed under a key derived from the unlocked identity. |
+| A compromised device or browser | ❌ (while it lasts) | Unlocked keys are in memory and `sessionStorage` of that tab. MLS state is in `localStorage`, sealed under a key derived from the unlocked identity. Once the owner revokes the device from another session, the next commit removes its leaf and it cannot read anything sent after that. |
+| A server talking clients down to the weaker v3 protocol | ✅ | A conversation keeps its protocol; the server refuses mixed envelopes and refuses to create v3 conversations between people who all have MLS devices. Clients refuse to decode an envelope of the wrong version. |
 | A malicious server serving modified JavaScript | ❌ | A limit of every web-based E2E app. A signed desktop client is on the roadmap. |
 | Past messages after an identity key is stolen | ✅ MLS / ❌ v3 | MLS conversations get per-message forward secrecy and post-compromise security from the group ratchet (OpenMLS). Older v3 conversations have per-epoch keys only. |
-| Someone with your identity key adding a device | ✅ (detectable) | Every device binding is logged in the transparency log; your own client checks that each one is a device it created. |
+| Someone with your identity key adding a device | ✅ (detectable) | Every device binding and revocation is logged in the transparency log; your own client checks that each live binding is a device it created, and a revoked id cannot be re-registered with its old signature. |
 | Someone recording traffic today to decrypt with a quantum computer later | ✅ MLS / ❌ v3 | New MLS groups establish keys with ML-KEM-768 + X25519 (X-Wing). v3 conversations use X25519 only. Signatures remain Ed25519, so a quantum adversary could still forge, just not read. |
 | Metadata (who talks to whom, when) | ❌ | Visible to the server. |
 
