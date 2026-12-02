@@ -204,3 +204,13 @@ CREATE TABLE IF NOT EXISTS transparency_log (
     PRIMARY KEY (idx),
     KEY idx_log_user (user_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- Cosignatures from independent witnesses (see src/Transparency/Witness.php).
+CREATE TABLE IF NOT EXISTS transparency_cosignatures (
+    witness_public BINARY(32)      NOT NULL,
+    tree_size      BIGINT UNSIGNED NOT NULL,
+    root_hash      BINARY(32)      NOT NULL,
+    signature      BINARY(64)      NOT NULL,
+    created_at     DATETIME(3)     NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    PRIMARY KEY (witness_public, tree_size)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

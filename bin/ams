@@ -12,13 +12,18 @@ declare(strict_types=1);
  *   php bin/ams entropy:warm        Pre-fill the atmospheric noise pool from random.org
  *   php bin/ams entropy:stats       Show noise pool and ledger statistics
  *   php bin/ams realtime:serve      Run the async Server-Sent Events server
+ *   php bin/ams transparency:witness <url> [--state=witness.json] [--every=300]
+ *                                   Watch another AMS's transparency log and cosign its heads
  */
 
 use Deost\Ams\App;
 use Deost\Ams\Crypto\Vault;
+use Deost\Ams\Entropy\CurlTransport;
 use Deost\Ams\Realtime\Server\RealtimeServer;
 use Deost\Ams\Support\Database;
 use Deost\Ams\Support\Env;
+use Deost\Ams\Transparency\Witness;
+use Deost\Ams\Transparency\WitnessAlarm;
 
 require dirname(__DIR__) . '/vendor/autoload.php';
 
@@ -109,7 +114,67 @@ switch ($command) {
         ))->run();
         break;
 
+    case 'transparency:witness':
+        // Runs anywhere with PHP and curl; it only needs the public endpoints. Keeps its
+        // key and its copy of the log in one JSON file. Prints its public key so the
+        // operator can add it to TRANSPARENCY_WITNESSES on the server side.
+        $url = rtrim($flags[0] ?? '', '/');
+        if ($url === '') {
+            $fail('Usage: php bin/ams transparency:witness <https://ams.example> [--state=path] [--every=seconds]');
+        }
+        $state = 'witness.json';
+        $every = 0;
+        foreach (array_slice($flags, 1) as $flag) {
+            if (str_starts_with($flag, '--state=')) {
+                $state = substr($flag, 8);
+            } elseif (str_starts_with($flag, '--every=')) {
+                $every = max(0, (int) substr($flag, 8));
+            }
+        }
+        $witness = is_file($state) ? Witness::fromState((string) file_get_contents($state)) : Witness::fresh();
+        $say('Witness public key: ' . base64_encode($witness->publicKey()));
+        /** @return array<string, mixed> */
+        $fetch = static function (string $path) use ($url): array {
+            $body = (new CurlTransport())->getRaw($url . $path, 10.0);
+            $json = json_decode($body, true);
+            if (!is_array($json)) {
+                throw new RuntimeException("Unreadable reply from {$path}.");
+            }
+
+            return $json;
+        };
+        /** @return list<array{index: int, payload: string, leaf_hash: string}> */
+        $page = static function (int $offset) use ($fetch): array {
+            $out = [];
+            foreach ((array) ($fetch("/api/transparency/entries?offset={$offset}")['entries'] ?? []) as $e) {
+                if (is_array($e)) {
+                    $out[] = ['index' => (int) $e['index'], 'payload' => (string) $e['payload'], 'leaf_hash' => (string) $e['leaf_hash']];
+                }
+            }
+
+            return $out;
+        };
+        do {
+            try {
+                /** @var array{tree_size: int, root_hash: string, timestamp: int, signature: string, log_public_key: string} $head */
+                $head = $fetch('/api/transparency/head')['head'];
+                $cosignature = $witness->observe($head, $page);
+                file_put_contents($state, $witness->toState(), LOCK_EX);
+                (new CurlTransport())->postRaw($url . '/api/transparency/cosign', $cosignature, 10.0);
+                $say(sprintf('[%s] cosigned size %d root %s…', date('H:i:s'), $cosignature['tree_size'], substr($cosignature['root_hash'], 0, 12)));
+            } catch (WitnessAlarm $e) {
+                // Loud and permanent: a witness that keeps cosigning after this is worthless.
+                $fail('ALARM: ' . $e->getMessage() . ' Stop trusting this log until someone explains it.');
+            } catch (Throwable $e) {
+                fwrite(STDERR, '[' . date('H:i:s') . '] ' . $e->getMessage() . PHP_EOL);
+            }
+            if ($every > 0) {
+                sleep($every);
+            }
+        } while ($every > 0);
+        break;
+
     default:
-        $say('Usage: php bin/ams <key:generate|migrate [--fresh]|seed|entropy:warm|entropy:stats|realtime:serve>');
+        $say('Usage: php bin/ams <key:generate|migrate [--fresh]|seed|entropy:warm|entropy:stats|realtime:serve|transparency:witness <url>>');
         exit($command === 'help' ? 0 : 1);
 }

@@ -8,15 +8,27 @@ final class CurlTransport implements HttpTransport
 {
     public function postRaw(string $url, array $payload, float $timeoutSeconds): string
     {
+        return $this->request($url, $timeoutSeconds, [
+            CURLOPT_POST => true,
+            CURLOPT_POSTFIELDS => json_encode($payload, JSON_THROW_ON_ERROR),
+            CURLOPT_HTTPHEADER => ['Content-Type: application/json', 'Accept: application/json'],
+        ]);
+    }
+
+    public function getRaw(string $url, float $timeoutSeconds): string
+    {
+        return $this->request($url, $timeoutSeconds, [CURLOPT_HTTPHEADER => ['Accept: application/json']]);
+    }
+
+    /** @param array<int, mixed> $options */
+    private function request(string $url, float $timeoutSeconds, array $options): string
+    {
         $handle = curl_init($url);
         if ($handle === false) {
             throw new EntropyUnavailable('Unable to initialise cURL.');
         }
 
-        curl_setopt_array($handle, [
-            CURLOPT_POST => true,
-            CURLOPT_POSTFIELDS => json_encode($payload, JSON_THROW_ON_ERROR),
-            CURLOPT_HTTPHEADER => ['Content-Type: application/json', 'Accept: application/json'],
+        curl_setopt_array($handle, $options + [
             CURLOPT_RETURNTRANSFER => true,
             CURLOPT_CONNECTTIMEOUT_MS => (int) ($timeoutSeconds * 1000),
             CURLOPT_TIMEOUT_MS => (int) ($timeoutSeconds * 1000),

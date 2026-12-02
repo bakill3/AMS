@@ -26,14 +26,85 @@ final class TransparencyLog
     /** @var non-empty-string */
     private readonly string $signingSeed;
 
+    /**
+     * @param list<string> $witnesses raw Ed25519 public keys of the witnesses this deployment trusts
+     */
     public function __construct(
         private readonly PDO $pdo,
         #[\SensitiveParameter] string $signingSeed,
+        private readonly array $witnesses = [],
     ) {
         if (strlen($signingSeed) !== SODIUM_CRYPTO_SIGN_SEEDBYTES) {
             throw new \InvalidArgumentException('The log signing seed must be 32 bytes.');
         }
         $this->signingSeed = $signingSeed;
+    }
+
+    /**
+     * Store a witness cosignature. The server checks it too: the root must be the
+     * real root at that size and the signature must verify, so the table can only
+     * ever hold true statements about this log.
+     *
+     * @return bool false when the witness is not one this deployment trusts
+     */
+    public function cosign(string $witnessPublic, int $size, string $rootHex, string $signature): bool
+    {
+        if ($witnessPublic === '' || !in_array($witnessPublic, $this->witnesses, true)) {
+            return false;
+        }
+        if ($size < 1 || $size > count($this->leaves())) {
+            throw new \InvalidArgumentException('That tree size does not exist yet.');
+        }
+        if ($rootHex !== bin2hex(MerkleTree::root(array_slice($this->leaves(), 0, $size)))) {
+            throw new \InvalidArgumentException('That is not the root at that size.');
+        }
+        if (strlen($signature) !== SODIUM_CRYPTO_SIGN_BYTES || !sodium_crypto_sign_verify_detached($signature, Witness::message($size, $rootHex), $witnessPublic)) {
+            throw new \InvalidArgumentException('Bad witness signature.');
+        }
+        $this->pdo->prepare('INSERT IGNORE INTO transparency_cosignatures (witness_public, tree_size, root_hash, signature) VALUES (?, ?, ?, ?)')
+            ->execute([$witnessPublic, $size, hex2bin($rootHex), $signature]);
+
+        return true;
+    }
+
+    /**
+     * The newest cosignature from each trusted witness, each with a consistency proof
+     * from the witnessed size to the current head. A client that verifies both knows
+     * the head it was given extends a tree an outside party has seen.
+     *
+     * @return list<array{public_key: string, tree_size: int, root_hash: string, signature: string, consistency: list<string>}>
+     */
+    public function witnessed(): array
+    {
+        if ($this->witnesses === []) {
+            return [];
+        }
+        $size = count($this->leaves());
+        $out = [];
+        foreach ($this->witnesses as $key) {
+            $stmt = $this->pdo->prepare('SELECT tree_size, root_hash, signature FROM transparency_cosignatures WHERE witness_public = ? AND tree_size <= ? ORDER BY tree_size DESC LIMIT 1');
+            $stmt->execute([$key, $size]);
+            $row = $stmt->fetch();
+            if (!is_array($row)) {
+                continue;
+            }
+            $seen = (int) $row['tree_size'];
+            $out[] = [
+                'public_key' => base64_encode($key),
+                'tree_size' => $seen,
+                'root_hash' => bin2hex((string) $row['root_hash']),
+                'signature' => base64_encode((string) $row['signature']),
+                'consistency' => $seen === $size ? [] : $this->consistency($seen),
+            ];
+        }
+
+        return $out;
+    }
+
+    /** @return list<string> base64 public keys of the witnesses this deployment trusts */
+    public function witnessKeys(): array
+    {
+        return array_map('base64_encode', $this->witnesses);
     }
 
     public function publicKey(): string

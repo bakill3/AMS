@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Deost\Ams\Controllers;
 
+use Deost\Ams\Http\HttpError;
 use Deost\Ams\Http\Request;
 use Deost\Ams\Http\Response;
 use Deost\Ams\Http\View;
@@ -67,7 +68,30 @@ final class PublicController extends Controller
 
     public function transparencyHead(Request $request): Response
     {
-        return Response::json(['head' => $this->app->transparency()->head()])->withHeader('Access-Control-Allow-Origin', '*');
+        $log = $this->app->transparency();
+
+        return Response::json(['head' => $log->head(), 'witnesses' => $log->witnessed()])->withHeader('Access-Control-Allow-Origin', '*');
+    }
+
+    /** A witness posts its cosignature of a head it has verified against its own copy of the log. */
+    public function transparencyCosign(Request $request): Response
+    {
+        $witness = base64_decode($request->string('witness_public'), true);
+        $signature = base64_decode($request->string('signature'), true);
+        $root = $request->string('root_hash');
+        if ($witness === false || $signature === false || preg_match('/^[0-9a-f]{64}$/', $root) !== 1) {
+            throw new HttpError(422, 'Malformed cosignature.');
+        }
+        try {
+            $accepted = $this->app->transparency()->cosign($witness, (int) $request->input('tree_size', 0), $root, $signature);
+        } catch (\InvalidArgumentException $e) {
+            throw new HttpError(422, $e->getMessage());
+        }
+        if (!$accepted) {
+            throw new HttpError(403, 'This log does not list that witness.');
+        }
+
+        return Response::json(['ok' => true], 201)->withHeader('Access-Control-Allow-Origin', '*');
     }
 
     public function transparencyEntries(Request $request): Response

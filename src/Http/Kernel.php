@@ -49,6 +49,7 @@ final class Kernel
             ->get('/api/ledger/{serial}', [PublicController::class, 'batch'], $public)
             ->get('/api/transparency/head', [PublicController::class, 'transparencyHead'], $public)
             ->get('/api/transparency/entries', [PublicController::class, 'transparencyEntries'], $public)
+            ->post('/api/transparency/cosign', [PublicController::class, 'transparencyCosign'], $public)
 
             // App
             ->get('/api/me', [ApiController::class, 'me'], $auth)

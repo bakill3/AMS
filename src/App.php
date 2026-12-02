@@ -100,7 +100,18 @@ final class App
 
     public function transparency(): TransparencyLog
     {
-        return $this->once(TransparencyLog::class, fn () => new TransparencyLog($this->pdo(), $this->vault()->derive('transparency-log-signing-key')));
+        return $this->once(TransparencyLog::class, function () {
+            // TRANSPARENCY_WITNESSES: comma-separated base64 Ed25519 keys printed by `bin/ams transparency:witness`.
+            $witnesses = [];
+            foreach (explode(',', (string) Env::get('TRANSPARENCY_WITNESSES', '')) as $key) {
+                $raw = base64_decode(trim($key), true);
+                if ($raw !== false && strlen($raw) === SODIUM_CRYPTO_SIGN_PUBLICKEYBYTES) {
+                    $witnesses[] = $raw;
+                }
+            }
+
+            return new TransparencyLog($this->pdo(), $this->vault()->derive('transparency-log-signing-key'), $witnesses);
+        });
     }
 
     public function users(): UserRepository
