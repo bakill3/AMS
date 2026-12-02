@@ -1,0 +1,204 @@
+use ams_core::mls::MlsClient;
+use ams_core::olm::{InboundGroup, OlmAccount, OlmSession, OutboundGroupSession, verify_ed25519};
+
+const PICKLE_KEY: &[u8; 32] = b"0123456789abcdef0123456789abcdef";
+
+fn pair() -> (OlmAccount, OlmAccount, OlmSession, OlmSession) {
+    let alice = OlmAccount::new();
+    let mut bob = OlmAccount::new();
+    bob.generate_one_time_keys(1);
+    let bob_keys = bob.identity_keys();
+    let otk = bob.one_time_keys().into_values().next().unwrap();
+    bob.mark_keys_as_published();
+
+    let mut a_session = alice.create_outbound_session(&bob_keys.curve25519, &otk).unwrap();
+    let first = a_session.encrypt(b"hello bob").unwrap();
+    assert_eq!(first.kind, 0, "first message is a pre-key message");
+
+    let (b_session, plaintext) = bob
+        .create_inbound_session(&alice.identity_keys().curve25519, &first.body)
+        .unwrap();
+    assert_eq!(plaintext, b"hello bob");
+    (alice, bob, a_session, b_session)
+}
+
+#[test]
+fn olm_session_round_trip_and_ratchet() {
+    let (_alice, _bob, mut a, mut b) = pair();
+    assert_eq!(a.session_id(), b.session_id());
+
+    let reply = b.encrypt(b"hi alice").unwrap();
+    assert_eq!(reply.kind, 1, "after the first reply messages are normal ratchet messages");
+    assert_eq!(a.decrypt(&reply).unwrap(), b"hi alice");
+    assert!(a.has_received_message());
+
+    // Out-of-order delivery within the same chain still decrypts.
+    let m1 = a.encrypt(b"one").unwrap();
+    let m2 = a.encrypt(b"two").unwrap();
+    assert_eq!(b.decrypt(&m2).unwrap(), b"two");
+    assert_eq!(b.decrypt(&m1).unwrap(), b"one");
+
+    // Same message twice is a replay and is refused.
+    assert!(b.decrypt(&m1).is_err());
+
+    // Pickle and restore keeps the ratchet position.
+    let pickled = a.pickle(PICKLE_KEY).unwrap();
+    let mut a2 = OlmSession::from_pickle(&pickled, PICKLE_KEY).unwrap();
+    let m3 = a2.encrypt(b"three").unwrap();
+    assert_eq!(b.decrypt(&m3).unwrap(), b"three");
+    assert!(OlmSession::from_pickle(&pickled, b"wrong key wrong key wrong key!!!").is_err());
+}
+
+#[test]
+fn olm_forward_secrecy_per_message() {
+    // A snapshot of Bob's session taken after he decrypted message N cannot
+    // decrypt message N again (the chain key has moved on and the message key
+    // was deleted) and cannot decrypt anything before N either.
+    let (_alice, _bob, mut a, mut b) = pair();
+    let m1 = a.encrypt(b"first").unwrap();
+    let m2 = a.encrypt(b"second").unwrap();
+    assert_eq!(b.decrypt(&m1).unwrap(), b"first");
+    assert_eq!(b.decrypt(&m2).unwrap(), b"second");
+
+    let stolen = b.pickle(PICKLE_KEY).unwrap();
+    let mut thief = OlmSession::from_pickle(&stolen, PICKLE_KEY).unwrap();
+    assert!(thief.decrypt(&m1).is_err(), "old message keys are gone");
+    assert!(thief.decrypt(&m2).is_err());
+
+    // Post-compromise security: once Alice gets a reply, her next message uses a
+    // fresh DH ratchet step the thief never saw.
+    let reply = b.encrypt(b"ack").unwrap();
+    a.decrypt(&reply).unwrap();
+    let m3 = a.encrypt(b"after heal").unwrap();
+    assert_eq!(b.decrypt(&m3).unwrap(), b"after heal");
+    assert!(thief.decrypt(&m3).is_err(), "the thief's stale state cannot follow the new ratchet");
+}
+
+#[test]
+fn account_signatures_verify() {
+    let acct = OlmAccount::new();
+    let keys = acct.identity_keys();
+    let sig = acct.sign(b"device keys");
+    assert!(verify_ed25519(&keys.ed25519, b"device keys", &sig));
+    assert!(!verify_ed25519(&keys.ed25519, b"device key", &sig));
+    assert!(!verify_ed25519(&OlmAccount::new().identity_keys().ed25519, b"device keys", &sig));
+
+    let restored = OlmAccount::from_pickle(&acct.pickle(PICKLE_KEY).unwrap(), PICKLE_KEY).unwrap();
+    assert_eq!(restored.identity_keys().curve25519, keys.curve25519);
+}
+
+#[test]
+fn megolm_fan_out_with_replay_index() {
+    let mut sender = OutboundGroupSession::new();
+    let key_at_start = sender.session_key();
+    let c0 = sender.encrypt(b"zero");
+    let c1 = sender.encrypt(b"one");
+
+    let mut early = InboundGroup::new(&key_at_start).unwrap();
+    assert_eq!(early.session_id(), sender.session_id());
+    let p1 = early.decrypt(&c1).unwrap();
+    assert_eq!((p1.plaintext.as_slice(), p1.index), (b"one".as_slice(), 1));
+    assert_eq!(early.decrypt(&c0).unwrap().index, 0);
+
+    // Someone who joins later gets the ratchet at index 2 and cannot read earlier.
+    let mut late = InboundGroup::new(&sender.session_key()).unwrap();
+    assert_eq!(late.first_known_index(), 2);
+    assert!(late.decrypt(&c1).is_err());
+    let c2 = sender.encrypt(b"two");
+    assert_eq!(late.decrypt(&c2).unwrap().index, 2);
+
+    let restored = InboundGroup::from_pickle(&late.pickle(PICKLE_KEY).unwrap(), PICKLE_KEY).unwrap();
+    assert_eq!(restored.first_known_index(), 2);
+}
+
+#[test]
+fn mls_group_lifecycle() {
+    let alice = MlsClient::new("alice@ams").unwrap();
+    let bob = MlsClient::new("bob@ams").unwrap();
+    let carol = MlsClient::new("carol@ams").unwrap();
+    let gid = "storm-chasers";
+
+    alice.create_group(gid).unwrap();
+    assert_eq!(alice.epoch(gid).unwrap(), 0);
+
+    // Alice adds Bob: commit for existing members, welcome for Bob.
+    let out = alice.add_members(gid, &[bob.key_package().unwrap()]).unwrap();
+    alice.merge_pending_commit(gid).unwrap();
+    assert_eq!(bob.join_from_welcome(out.welcome.as_deref().unwrap()).unwrap(), gid);
+    assert_eq!(alice.epoch(gid).unwrap(), 1);
+    assert_eq!(bob.epoch(gid).unwrap(), 1);
+
+    // Application messages both ways.
+    let ct = alice.encrypt(gid, b"welcome bob").unwrap();
+    let got = bob.process(gid, &ct).unwrap();
+    assert_eq!(got.kind, "message");
+    assert_eq!(got.plaintext.unwrap(), b"welcome bob");
+    assert_eq!(got.sender.as_deref(), Some("alice@ams"));
+
+    let ct = bob.encrypt(gid, b"thanks").unwrap();
+    assert_eq!(alice.process(gid, &ct).unwrap().plaintext.unwrap(), b"thanks");
+
+    // Replay is refused by the secret tree.
+    assert!(alice.process(gid, &ct).is_err());
+
+    // Bob adds Carol; Alice applies the commit.
+    let out = bob.add_members(gid, &[carol.key_package().unwrap()]).unwrap();
+    bob.merge_pending_commit(gid).unwrap();
+    assert_eq!(alice.process(gid, &out.commit).unwrap().kind, "commit");
+    carol.join_from_welcome(out.welcome.as_deref().unwrap()).unwrap();
+    assert_eq!(alice.epoch(gid).unwrap(), 2);
+    assert_eq!(alice.members(gid).unwrap().len(), 3);
+
+    // Carol reads what comes after she joined.
+    let ct = alice.encrypt(gid, b"three of us").unwrap();
+    assert_eq!(carol.process(gid, &ct).unwrap().plaintext.unwrap(), b"three of us");
+    assert_eq!(bob.process(gid, &ct).unwrap().plaintext.unwrap(), b"three of us");
+
+    // Alice removes Bob. Bob's state is left behind at the old epoch.
+    let bob_index = alice.members(gid).unwrap().iter().find(|m| m.identity == "bob@ams").unwrap().index;
+    let out = alice.remove_members(gid, &[bob_index]).unwrap();
+    alice.merge_pending_commit(gid).unwrap();
+    assert_eq!(carol.process(gid, &out.commit).unwrap().kind, "commit");
+    assert_eq!(alice.epoch(gid).unwrap(), 3);
+    assert_eq!(alice.members(gid).unwrap().len(), 2);
+
+    let ct = carol.encrypt(gid, b"bob is gone").unwrap();
+    assert_eq!(alice.process(gid, &ct).unwrap().plaintext.unwrap(), b"bob is gone");
+    assert!(bob.process(gid, &ct).is_err(), "a removed member cannot read the new epoch");
+
+    // Post-compromise: Carol's self-update rotates her leaf; exported secrets change.
+    let before = alice.export_secret(gid, "ams test", 32).unwrap();
+    let out = carol.self_update(gid).unwrap();
+    carol.merge_pending_commit(gid).unwrap();
+    alice.process(gid, &out.commit).unwrap();
+    let after = alice.export_secret(gid, "ams test", 32).unwrap();
+    assert_ne!(before, after);
+    assert_eq!(after, carol.export_secret(gid, "ams test", 32).unwrap());
+
+    // Snapshot and restore the whole client.
+    let bytes = alice.snapshot().unwrap();
+    let alice2 = MlsClient::from_snapshot(&bytes).unwrap();
+    assert_eq!(alice2.epoch(gid).unwrap(), 4);
+    let ct = alice2.encrypt(gid, b"from restored state").unwrap();
+    assert_eq!(carol.process(gid, &ct).unwrap().plaintext.unwrap(), b"from restored state");
+}
+
+#[test]
+fn mls_rejects_commit_from_a_non_member() {
+    let alice = MlsClient::new("alice@ams").unwrap();
+    let bob = MlsClient::new("bob@ams").unwrap();
+    let mallory = MlsClient::new("mallory@ams").unwrap();
+    let gid = "private";
+
+    alice.create_group(gid).unwrap();
+    let out = alice.add_members(gid, &[bob.key_package().unwrap()]).unwrap();
+    alice.merge_pending_commit(gid).unwrap();
+    bob.join_from_welcome(out.welcome.as_deref().unwrap()).unwrap();
+
+    // Mallory forges a group of the same id and tries to push a commit into it.
+    mallory.create_group(gid).unwrap();
+    let forged = mallory.add_members(gid, &[MlsClient::new("eve@ams").unwrap().key_package().unwrap()]).unwrap();
+    assert!(bob.process(gid, &forged.commit).is_err());
+    assert!(bob.process(gid, "not even base64!").is_err());
+    assert_eq!(bob.epoch(gid).unwrap(), 1);
+}

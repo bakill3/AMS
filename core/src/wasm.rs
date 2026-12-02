@@ -1,0 +1,316 @@
+//! JavaScript bindings. Each wrapper owns one Rust object and hands JS plain
+//! values (strings, byte arrays, small objects) so the browser never touches
+//! ratchet state directly.
+
+use crate::{mls, olm, Error};
+use serde::Serialize;
+use wasm_bindgen::prelude::*;
+
+type JsResult<T> = Result<T, JsValue>;
+
+impl From<Error> for JsValue {
+    fn from(e: Error) -> JsValue {
+        JsValue::from_str(&e.to_string())
+    }
+}
+
+fn js<T: Serialize>(v: &T) -> JsResult<JsValue> {
+    // Plain objects rather than Map, and Uint8Array for byte vectors.
+    v.serialize(&serde_wasm_bindgen::Serializer::new().serialize_maps_as_objects(true)).map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+#[wasm_bindgen]
+pub fn version() -> String {
+    crate::VERSION.to_string()
+}
+
+#[wasm_bindgen(js_name = verifyEd25519)]
+pub fn verify_ed25519(public_key: &str, message: &[u8], signature: &str) -> bool {
+    olm::verify_ed25519(public_key, message, signature)
+}
+
+#[wasm_bindgen]
+pub struct OlmAccount(olm::OlmAccount);
+
+#[wasm_bindgen]
+impl OlmAccount {
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> OlmAccount {
+        OlmAccount(olm::OlmAccount::new())
+    }
+
+    #[wasm_bindgen(js_name = identityKeys)]
+    pub fn identity_keys(&self) -> JsResult<JsValue> {
+        js(&self.0.identity_keys())
+    }
+
+    pub fn sign(&self, message: &[u8]) -> String {
+        self.0.sign(message)
+    }
+
+    #[wasm_bindgen(js_name = maxOneTimeKeys)]
+    pub fn max_one_time_keys(&self) -> usize {
+        self.0.max_one_time_keys()
+    }
+
+    #[wasm_bindgen(js_name = generateOneTimeKeys)]
+    pub fn generate_one_time_keys(&mut self, count: usize) {
+        self.0.generate_one_time_keys(count)
+    }
+
+    #[wasm_bindgen(js_name = oneTimeKeys)]
+    pub fn one_time_keys(&self) -> JsResult<JsValue> {
+        js(&self.0.one_time_keys())
+    }
+
+    #[wasm_bindgen(js_name = markKeysAsPublished)]
+    pub fn mark_keys_as_published(&mut self) {
+        self.0.mark_keys_as_published()
+    }
+
+    #[wasm_bindgen(js_name = createOutboundSession)]
+    pub fn create_outbound_session(&self, their_identity_key: &str, their_one_time_key: &str) -> JsResult<OlmSession> {
+        Ok(OlmSession(self.0.create_outbound_session(their_identity_key, their_one_time_key)?))
+    }
+
+    /// Returns a result holding the decrypted first message and a session handle; take the session once.
+    #[wasm_bindgen(js_name = createInboundSession)]
+    pub fn create_inbound_session(&mut self, their_identity_key: &str, prekey_message: &str) -> JsResult<InboundResult> {
+        let (session, plaintext) = self.0.create_inbound_session(their_identity_key, prekey_message)?;
+        Ok(InboundResult { session: Some(OlmSession(session)), plaintext })
+    }
+
+    pub fn pickle(&self, key: &[u8]) -> JsResult<String> {
+        Ok(self.0.pickle(key)?)
+    }
+
+    #[wasm_bindgen(js_name = fromPickle)]
+    pub fn from_pickle(pickle: &str, key: &[u8]) -> JsResult<OlmAccount> {
+        Ok(OlmAccount(olm::OlmAccount::from_pickle(pickle, key)?))
+    }
+}
+
+impl Default for OlmAccount {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[wasm_bindgen]
+pub struct InboundResult {
+    session: Option<OlmSession>,
+    plaintext: Vec<u8>,
+}
+
+#[wasm_bindgen]
+impl InboundResult {
+    pub fn plaintext(&self) -> Vec<u8> {
+        self.plaintext.clone()
+    }
+
+    pub fn session(&mut self) -> JsResult<OlmSession> {
+        self.session.take().ok_or_else(|| JsValue::from_str("session already taken"))
+    }
+}
+
+#[wasm_bindgen]
+pub struct OlmSession(olm::OlmSession);
+
+#[wasm_bindgen]
+impl OlmSession {
+    #[wasm_bindgen(js_name = sessionId)]
+    pub fn session_id(&self) -> String {
+        self.0.session_id()
+    }
+
+    /// Returns an object with kind (0 pre-key, 1 normal) and body (base64).
+    pub fn encrypt(&mut self, plaintext: &[u8]) -> JsResult<JsValue> {
+        js(&self.0.encrypt(plaintext)?)
+    }
+
+    pub fn decrypt(&mut self, kind: usize, body: &str) -> JsResult<Vec<u8>> {
+        Ok(self.0.decrypt(&olm::OlmCiphertext { kind, body: body.to_string() })?)
+    }
+
+    #[wasm_bindgen(js_name = hasReceivedMessage)]
+    pub fn has_received_message(&self) -> bool {
+        self.0.has_received_message()
+    }
+
+    pub fn pickle(&self, key: &[u8]) -> JsResult<String> {
+        Ok(self.0.pickle(key)?)
+    }
+
+    #[wasm_bindgen(js_name = fromPickle)]
+    pub fn from_pickle(pickle: &str, key: &[u8]) -> JsResult<OlmSession> {
+        Ok(OlmSession(olm::OlmSession::from_pickle(pickle, key)?))
+    }
+}
+
+#[wasm_bindgen]
+pub struct OutboundGroupSession(olm::OutboundGroupSession);
+
+#[wasm_bindgen]
+impl OutboundGroupSession {
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> OutboundGroupSession {
+        OutboundGroupSession(olm::OutboundGroupSession::new())
+    }
+
+    #[wasm_bindgen(js_name = sessionId)]
+    pub fn session_id(&self) -> String {
+        self.0.session_id()
+    }
+
+    #[wasm_bindgen(js_name = sessionKey)]
+    pub fn session_key(&self) -> String {
+        self.0.session_key()
+    }
+
+    #[wasm_bindgen(js_name = messageIndex)]
+    pub fn message_index(&self) -> u32 {
+        self.0.message_index()
+    }
+
+    pub fn encrypt(&mut self, plaintext: &[u8]) -> String {
+        self.0.encrypt(plaintext)
+    }
+
+    pub fn pickle(&self, key: &[u8]) -> JsResult<String> {
+        Ok(self.0.pickle(key)?)
+    }
+
+    #[wasm_bindgen(js_name = fromPickle)]
+    pub fn from_pickle(pickle: &str, key: &[u8]) -> JsResult<OutboundGroupSession> {
+        Ok(OutboundGroupSession(olm::OutboundGroupSession::from_pickle(pickle, key)?))
+    }
+}
+
+impl Default for OutboundGroupSession {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[wasm_bindgen]
+pub struct InboundGroup(olm::InboundGroup);
+
+#[wasm_bindgen]
+impl InboundGroup {
+    #[wasm_bindgen(constructor)]
+    pub fn new(session_key: &str) -> JsResult<InboundGroup> {
+        Ok(InboundGroup(olm::InboundGroup::new(session_key)?))
+    }
+
+    #[wasm_bindgen(js_name = sessionId)]
+    pub fn session_id(&self) -> String {
+        self.0.session_id()
+    }
+
+    #[wasm_bindgen(js_name = firstKnownIndex)]
+    pub fn first_known_index(&self) -> u32 {
+        self.0.first_known_index()
+    }
+
+    /// Returns an object with plaintext (bytes) and index (ratchet position).
+    pub fn decrypt(&mut self, message: &str) -> JsResult<JsValue> {
+        js(&self.0.decrypt(message)?)
+    }
+
+    pub fn pickle(&self, key: &[u8]) -> JsResult<String> {
+        Ok(self.0.pickle(key)?)
+    }
+
+    #[wasm_bindgen(js_name = fromPickle)]
+    pub fn from_pickle(pickle: &str, key: &[u8]) -> JsResult<InboundGroup> {
+        Ok(InboundGroup(olm::InboundGroup::from_pickle(pickle, key)?))
+    }
+}
+
+#[wasm_bindgen]
+pub struct MlsClient(mls::MlsClient);
+
+#[wasm_bindgen]
+impl MlsClient {
+    #[wasm_bindgen(constructor)]
+    pub fn new(identity: &str) -> JsResult<MlsClient> {
+        Ok(MlsClient(mls::MlsClient::new(identity)?))
+    }
+
+    #[wasm_bindgen(js_name = signaturePublicKey)]
+    pub fn signature_public_key(&self) -> String {
+        self.0.signature_public_key()
+    }
+
+    #[wasm_bindgen(js_name = keyPackage)]
+    pub fn key_package(&self) -> JsResult<String> {
+        Ok(self.0.key_package()?)
+    }
+
+    #[wasm_bindgen(js_name = createGroup)]
+    pub fn create_group(&self, group_id: &str) -> JsResult<()> {
+        Ok(self.0.create_group(group_id)?)
+    }
+
+    /// Returns an object with commit and welcome (both base64 MLS messages).
+    #[wasm_bindgen(js_name = addMembers)]
+    pub fn add_members(&self, group_id: &str, key_packages: Vec<String>) -> JsResult<JsValue> {
+        js(&self.0.add_members(group_id, &key_packages)?)
+    }
+
+    #[wasm_bindgen(js_name = removeMembers)]
+    pub fn remove_members(&self, group_id: &str, leaf_indexes: Vec<u32>) -> JsResult<JsValue> {
+        js(&self.0.remove_members(group_id, &leaf_indexes)?)
+    }
+
+    #[wasm_bindgen(js_name = selfUpdate)]
+    pub fn self_update(&self, group_id: &str) -> JsResult<JsValue> {
+        js(&self.0.self_update(group_id)?)
+    }
+
+    #[wasm_bindgen(js_name = mergePendingCommit)]
+    pub fn merge_pending_commit(&self, group_id: &str) -> JsResult<()> {
+        Ok(self.0.merge_pending_commit(group_id)?)
+    }
+
+    #[wasm_bindgen(js_name = clearPendingCommit)]
+    pub fn clear_pending_commit(&self, group_id: &str) -> JsResult<()> {
+        Ok(self.0.clear_pending_commit(group_id)?)
+    }
+
+    #[wasm_bindgen(js_name = joinFromWelcome)]
+    pub fn join_from_welcome(&self, welcome: &str) -> JsResult<String> {
+        Ok(self.0.join_from_welcome(welcome)?)
+    }
+
+    pub fn encrypt(&self, group_id: &str, plaintext: &[u8]) -> JsResult<String> {
+        Ok(self.0.encrypt(group_id, plaintext)?)
+    }
+
+    /// Returns an object with kind (message, commit, proposal, own, own-commit), and plaintext and sender when it is a message.
+    pub fn process(&self, group_id: &str, message: &str) -> JsResult<JsValue> {
+        js(&self.0.process(group_id, message)?)
+    }
+
+    pub fn epoch(&self, group_id: &str) -> JsResult<u64> {
+        Ok(self.0.epoch(group_id)?)
+    }
+
+    pub fn members(&self, group_id: &str) -> JsResult<JsValue> {
+        js(&self.0.members(group_id)?)
+    }
+
+    #[wasm_bindgen(js_name = exportSecret)]
+    pub fn export_secret(&self, group_id: &str, label: &str, length: usize) -> JsResult<Vec<u8>> {
+        Ok(self.0.export_secret(group_id, label, length)?)
+    }
+
+    pub fn snapshot(&self) -> JsResult<Vec<u8>> {
+        Ok(self.0.snapshot()?)
+    }
+
+    #[wasm_bindgen(js_name = fromSnapshot)]
+    pub fn from_snapshot(bytes: &[u8]) -> JsResult<MlsClient> {
+        Ok(MlsClient(mls::MlsClient::from_snapshot(bytes)?))
+    }
+}

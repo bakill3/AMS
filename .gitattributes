@@ -3,3 +3,4 @@
 bin/ams text eol=lf
 *.png binary
 *.gif binary
+*.wasm binary
