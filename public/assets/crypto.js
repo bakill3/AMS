@@ -1,4 +1,4 @@
-// AMS end-to-end protocol v2, browser side.
+// AMS end-to-end protocol, browser side.
 // Mirrors src/Crypto/Protocol.php byte for byte, on top of libsodium.js (loaded as a
 // classic script before this module). Everything secret stays in this tab.
 
@@ -96,26 +96,34 @@ export function unpad(data) {
   return data.slice(0, end);
 }
 
-const messageAad = (cid, epoch, sender) => utf8(`ams:msg:v2:${cid}:${epoch}:${sender}`);
-const signedBytes = (cid, epoch, sender, nonce, ct) => concat(utf8(`ams:sig:v2:${cid}:${epoch}:${sender}:`), nonce, ct);
+// Envelope version 3 puts the sender's per-epoch counter into the associated data and
+// the signature, so a replayed, dropped or reordered message is noticed. Version 2
+// envelopes from before that change still have to decrypt.
+export const VERSION = 3;
 
-export function encryptMessage(payload, key, cid, epoch, sender, signSecret) {
+const messageAad = (cid, epoch, sender, counter, version = VERSION) =>
+  utf8(version === 2 ? `ams:msg:v2:${cid}:${epoch}:${sender}` : `ams:msg:v3:${cid}:${epoch}:${sender}:${counter}`);
+const signedBytes = (cid, epoch, sender, counter, nonce, ct, version = VERSION) =>
+  concat(utf8(version === 2 ? `ams:sig:v2:${cid}:${epoch}:${sender}:` : `ams:sig:v3:${cid}:${epoch}:${sender}:${counter}:`), nonce, ct);
+
+export function encryptMessage(payload, key, cid, epoch, sender, counter, signSecret) {
+  if (!(counter >= 1)) throw new Error('message counters start at 1');
   const nonce = random(24);
-  const ciphertext = sodium.crypto_aead_xchacha20poly1305_ietf_encrypt(pad(utf8(JSON.stringify(payload))), messageAad(cid, epoch, sender), null, nonce, key);
-  const signature = sodium.crypto_sign_detached(signedBytes(cid, epoch, sender, nonce, ciphertext), signSecret);
+  const ciphertext = sodium.crypto_aead_xchacha20poly1305_ietf_encrypt(pad(utf8(JSON.stringify(payload))), messageAad(cid, epoch, sender, counter), null, nonce, key);
+  const signature = sodium.crypto_sign_detached(signedBytes(cid, epoch, sender, counter, nonce, ciphertext), signSecret);
   return { nonce, ciphertext, signature };
 }
 
-export function verifySignature(cid, epoch, sender, nonce, ciphertext, signature, signPublic) {
+export function verifySignature(cid, epoch, sender, counter, nonce, ciphertext, signature, signPublic, version = VERSION) {
   try {
-    return sodium.crypto_sign_verify_detached(signature, signedBytes(cid, epoch, sender, nonce, ciphertext), signPublic);
+    return sodium.crypto_sign_verify_detached(signature, signedBytes(cid, epoch, sender, counter, nonce, ciphertext, version), signPublic);
   } catch {
     return false;
   }
 }
 
-export function decryptMessage(nonce, ciphertext, key, cid, epoch, sender) {
-  const padded = sodium.crypto_aead_xchacha20poly1305_ietf_decrypt(null, ciphertext, messageAad(cid, epoch, sender), nonce, key);
+export function decryptMessage(nonce, ciphertext, key, cid, epoch, sender, counter, version = VERSION) {
+  const padded = sodium.crypto_aead_xchacha20poly1305_ietf_decrypt(null, ciphertext, messageAad(cid, epoch, sender, counter, version), nonce, key);
   return JSON.parse(dec.decode(unpad(padded)));
 }
 
@@ -146,7 +154,7 @@ export function safetyNumber(signPublic, boxPublic) {
 
 let randomOrgKey = null;
 
-/** Verify random.org's RSA signature over the exact signed JSON - right here in the browser. */
+/** Verify random.org's RSA signature over the exact signed JSON, in the browser. */
 export async function verifyRandomOrg(randomJson, signatureB64) {
   randomOrgKey ??= await crypto.subtle.importKey(
     'spki',
@@ -160,7 +168,7 @@ export async function verifyRandomOrg(randomJson, signatureB64) {
 }
 
 /**
- * Turn an entropy draw into 32 bytes of noise - only after checking random.org's
+ * Turn an entropy draw into 32 bytes of noise, but only after checking random.org's
  * signature and that the batch was committed to AMS key seeding. A forged or
  * tampered batch is refused outright.
  */

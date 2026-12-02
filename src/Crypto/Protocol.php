@@ -5,28 +5,18 @@ declare(strict_types=1);
 namespace Deost\Ams\Crypto;
 
 /**
- * AMS end-to-end protocol, version 2 - the reference implementation.
+ * Reference implementation of the AMS protocol. public/assets/crypto.js does the same
+ * thing in the browser; the two must stay byte-compatible, which is what the unit tests
+ * check. On the server this class only verifies signatures, seeds demo data and runs in
+ * tests. It never holds a private key or a conversation key.
  *
- * The browser (public/assets/crypto.js) implements the exact same construction with
- * libsodium.js. The server only ever uses this class to *verify* signatures, to seed
- * demo data, and in tests; it never holds a private key or a conversation key.
- *
- *   Account        password ──Argon2id(salt)──▶ 64 bytes = auth key ‖ unlock key
- *                  auth key   → sent to the server (which stores an Argon2id hash of it)
- *                  unlock key → never leaves the browser; encrypts the private keys
- *
- *   Identity       X25519 (box) + Ed25519 (sign) key pairs, created in the browser
- *
- *   Conversation   key = BLAKE2b-256(domain ‖ random.org noise ‖ 32 local random bytes)
- *                  sealed to each member with crypto_box_seal (X25519 + XSalsa20-Poly1305)
- *                  rotated into a new epoch whenever the membership changes
- *
- *   Message        payload JSON → padded to a size bucket → XChaCha20-Poly1305
- *                  AAD binds conversation, epoch and sender; Ed25519 signs the ciphertext
+ * See docs/PROTOCOL.md for the full construction.
  */
 final class Protocol
 {
-    public const VERSION = 2;
+    /** Message envelope format. 2 had no counter; 3 binds a per-sender counter into the AAD and signature. */
+    public const VERSION = 3;
+    public const LEGACY_VERSION = 2;
     public const KDF_OPS = SODIUM_CRYPTO_PWHASH_OPSLIMIT_INTERACTIVE;
     public const KDF_MEM = SODIUM_CRYPTO_PWHASH_MEMLIMIT_INTERACTIVE;
     public const SALT_BYTES = SODIUM_CRYPTO_PWHASH_SALTBYTES;
@@ -138,50 +128,65 @@ final class Protocol
         return substr($trimmed, 0, -1);
     }
 
-    public static function messageAad(int $conversationId, int $epoch, int $senderId): string
+    /**
+     * Associated data for a message. The counter is the sender's position in the epoch
+     * (1, 2, 3...). Because it is authenticated, a recipient notices when the server
+     * replays a message, drops one, or hands them out of order. Version 2 envelopes,
+     * written before counters existed, are still readable.
+     */
+    public static function messageAad(int $conversationId, int $epoch, int $senderId, int $counter, int $version = self::VERSION): string
     {
-        return "ams:msg:v2:{$conversationId}:{$epoch}:{$senderId}";
+        return $version === self::LEGACY_VERSION
+            ? "ams:msg:v2:{$conversationId}:{$epoch}:{$senderId}"
+            : "ams:msg:v3:{$conversationId}:{$epoch}:{$senderId}:{$counter}";
     }
 
-    public static function signedBytes(int $conversationId, int $epoch, int $senderId, string $nonce, string $ciphertext): string
+    public static function signedBytes(int $conversationId, int $epoch, int $senderId, int $counter, string $nonce, string $ciphertext, int $version = self::VERSION): string
     {
-        return "ams:sig:v2:{$conversationId}:{$epoch}:{$senderId}:" . $nonce . $ciphertext;
+        $prefix = $version === self::LEGACY_VERSION
+            ? "ams:sig:v2:{$conversationId}:{$epoch}:{$senderId}:"
+            : "ams:sig:v3:{$conversationId}:{$epoch}:{$senderId}:{$counter}:";
+
+        return $prefix . $nonce . $ciphertext;
     }
 
     /**
      * @param array<string, mixed> $payload
      * @return array{nonce: string, ciphertext: string, signature: string}
      */
-    public static function encryptMessage(array $payload, #[\SensitiveParameter] string $key, int $conversationId, int $epoch, int $senderId, #[\SensitiveParameter] string $signSecret): array
+    public static function encryptMessage(array $payload, #[\SensitiveParameter] string $key, int $conversationId, int $epoch, int $senderId, int $counter, #[\SensitiveParameter] string $signSecret): array
     {
-        $nonce = random_bytes(self::NONCE_BYTES);
-        $ciphertext = sodium_crypto_aead_xchacha20poly1305_ietf_encrypt(
-            self::pad(json_encode($payload, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)),
-            self::messageAad($conversationId, $epoch, $senderId),
-            $nonce,
-            $key,
-        );
+        if ($counter < 1) {
+            throw new CryptoException('Message counters start at 1.');
+        }
         if ($signSecret === '') {
             throw new CryptoException('Missing signing key.');
         }
-        $signature = sodium_crypto_sign_detached(self::signedBytes($conversationId, $epoch, $senderId, $nonce, $ciphertext), $signSecret);
+        $nonce = random_bytes(self::NONCE_BYTES);
+        $ciphertext = sodium_crypto_aead_xchacha20poly1305_ietf_encrypt(
+            self::pad(json_encode($payload, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)),
+            self::messageAad($conversationId, $epoch, $senderId, $counter),
+            $nonce,
+            $key,
+        );
+        $signature = sodium_crypto_sign_detached(self::signedBytes($conversationId, $epoch, $senderId, $counter, $nonce, $ciphertext), $signSecret);
 
         return ['nonce' => $nonce, 'ciphertext' => $ciphertext, 'signature' => $signature];
     }
 
-    public static function verifySignature(int $conversationId, int $epoch, int $senderId, string $nonce, string $ciphertext, string $signature, string $signPublic): bool
+    public static function verifySignature(int $conversationId, int $epoch, int $senderId, int $counter, string $nonce, string $ciphertext, string $signature, string $signPublic, int $version = self::VERSION): bool
     {
         if (strlen($signature) !== self::SIGNATURE_BYTES || strlen($signPublic) !== SODIUM_CRYPTO_SIGN_PUBLICKEYBYTES) {
             return false;
         }
 
-        return sodium_crypto_sign_verify_detached($signature, self::signedBytes($conversationId, $epoch, $senderId, $nonce, $ciphertext), $signPublic);
+        return sodium_crypto_sign_verify_detached($signature, self::signedBytes($conversationId, $epoch, $senderId, $counter, $nonce, $ciphertext, $version), $signPublic);
     }
 
     /** @return array<string, mixed> */
-    public static function decryptMessage(string $nonce, string $ciphertext, #[\SensitiveParameter] string $key, int $conversationId, int $epoch, int $senderId): array
+    public static function decryptMessage(string $nonce, string $ciphertext, #[\SensitiveParameter] string $key, int $conversationId, int $epoch, int $senderId, int $counter, int $version = self::VERSION): array
     {
-        $padded = sodium_crypto_aead_xchacha20poly1305_ietf_decrypt($ciphertext, self::messageAad($conversationId, $epoch, $senderId), $nonce, $key);
+        $padded = sodium_crypto_aead_xchacha20poly1305_ietf_decrypt($ciphertext, self::messageAad($conversationId, $epoch, $senderId, $counter, $version), $nonce, $key);
         if ($padded === false) {
             throw new CryptoException('Message failed authentication.');
         }
