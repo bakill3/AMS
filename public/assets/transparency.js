@@ -94,18 +94,26 @@ export async function audit(sodium, api, userIds) {
     }
   }
 
+  // Two kinds of entry share the log: `identity` binds an account to its X25519 and
+  // Ed25519 keys; `device` binds one MLS signature key to the account. Keep them apart
+  // so a new device never looks like a swapped identity.
   const keys = new Map();
+  const devices = new Map();
   for (const [userId, list] of Object.entries(entries)) {
     const verified = [];
+    const bound = [];
     for (const entry of list) {
       if (await verifyInclusion(await leafHash(entry.payload), entry.index, head.tree_size, entry.proof, head.root_hash)) {
         const p = JSON.parse(entry.payload);
-        if (p.user_id === Number(userId)) verified.push({ box: p.box_public, sign: p.sign_public, index: entry.index });
+        if (p.user_id !== Number(userId)) continue;
+        if (p.type === 'device') bound.push({ deviceId: p.device_id, mlsSign: p.mls_signature_public, index: entry.index });
+        else verified.push({ box: p.box_public, sign: p.sign_public, index: entry.index });
       } else {
         problems.push(`An inclusion proof for user #${userId} is invalid.`);
       }
     }
     keys.set(Number(userId), verified);
+    devices.set(Number(userId), bound);
   }
 
   if (problems.length === 0) {
@@ -114,5 +122,5 @@ export async function audit(sodium, api, userIds) {
     } catch { /* storage unavailable */ }
   }
 
-  return { ok: problems.length === 0, size: head.tree_size, problems, keys };
+  return { ok: problems.length === 0, size: head.tree_size, problems, keys, devices };
 }
