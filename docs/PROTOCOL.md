@@ -1,4 +1,4 @@
-# AMS protocol, version 2
+# AMS protocol
 
 This document specifies exactly what AMS clients and the server exchange. The reference
 implementations are [`src/Crypto/Protocol.php`](../src/Crypto/Protocol.php) (PHP, used for
@@ -159,11 +159,67 @@ ciphertext envelope), `conversation.created/updated/left` (ids only), `typing`, 
 `presence`. The async server tails `ams:live:*` and replays from `Last-Event-ID`; every
 SSE frame (including heartbeats) carries the cursor id, so reconnects resume without gaps.
 
-## 8. Known limitations
+## 8. Devices and MLS conversations (envelope version 4)
 
-- **No per-message forward secrecy.** Keys rotate per epoch, not per message, and an
-  identity key compromise exposes the epoch keys sealed to it. MLS (RFC 9420) is the
-  planned upgrade.
+Sections 3 and 4 describe the epoch-key protocol (envelope versions 2 and 3). Since
+December 2026 a conversation can instead run on MLS (RFC 9420), using OpenMLS through
+the `ams-core` wasm module in [`core/`](../core). The server treats MLS traffic as
+opaque bytes; the only protocol it enforces is ordering and membership.
+
+**Devices.** An account can have several devices, each with its own MLS signature key.
+Registering one sends the server:
+
+```
+device_id              16 random bytes, hex
+mls_signature_public   Ed25519, base64
+registration_signature Ed25519(account sign key, "ams:device:v1:" ‖ user_id ‖ ":" ‖ device_id ‖ ":" ‖ mls_signature_public)
+```
+
+The server verifies the signature against the account key in the transparency log and
+appends a `type: "device"` entry to the log (§6) with the same fields. The owner's
+client audits those entries: a device it did not create means the identity key is in
+someone else's hands. A revoked device gets 403 on every MLS endpoint.
+
+**Key packages.** Each device publishes MLS KeyPackages (ciphersuite
+`MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519`), 20 at a time, topped up when fewer
+than 10 remain. Claiming a package for a user consumes one per device of that user.
+
+**Groups.** The creator builds the group locally, adds one leaf per claimed package,
+and posts the Commit and the Welcome in one request together with the member list.
+The server allocates the conversation, records `protocol = "mls"` and
+`key_source = "mls:" ‖ group_id` for epoch 1, stores the founding Commit in epoch 0,
+and queues the Welcome for each invited device. Direct conversations are two-member
+groups.
+
+**Envelopes.** An MLS envelope has `version = 4`, `kind` of `message`, `commit` or
+`proposal`, the sender's `device_id`, and `ciphertext` holding one serialised
+`MlsMessage` (PrivateMessage). `nonce` and `signature` are null: authentication is
+inside the MLS message. The server does not verify anything about the content.
+
+**Ordering.** A Commit must name the conversation's current epoch; it advances the
+epoch by one and loses with 409 otherwise. Two members that commit at once race, and
+the loser discards its pending commit and starts again from the winner's epoch.
+Application messages must name the current epoch too. History is filtered by the
+epochs a member belonged to, as for v3.
+
+**Client state.** The browser keeps one MLS client per device inside the wasm heap.
+Its snapshot, and the plaintext of every message it has opened (MLS deletes a message
+key after use), are stored in `localStorage` sealed with XChaCha20-Poly1305 under
+`BLAKE2b("ams:mls-snapshot:v1:" ‖ account sign secret)`. A Web Lock makes the first
+tab the device's owner; a second tab for the same account registers a throwaway
+device for its own lifetime, since two copies of a ratchet would diverge.
+
+## 9. Known limitations
+
+- **Per-message forward secrecy only in MLS conversations.** v3 conversations rotate
+  keys per epoch, and an identity key compromise exposes the epoch keys sealed to it.
+  New conversations use MLS when every participant has a device with key packages;
+  older ones stay on v3 until they are recreated.
+- **No post-quantum key establishment.** OpenMLS 0.9 and vodozemac offer no hybrid
+  ML-KEM ciphersuite; AMS will take one from a reviewed library when it exists rather
+  than build one.
+- **A device is a browser profile.** Clearing site data loses the device and its
+  history; there is no transfer between devices.
 - **Counters detect, they do not prevent.** A server that drops a message can still do
   so; the recipient only learns that it happened. A server cannot forge a counter
   because it sits inside the signature.
@@ -173,3 +229,4 @@ SSE frame (including heartbeats) carries the cursor id, so reconnects resume wit
   not timing.
 - **Log monitoring.** Clients audit the log themselves; there is no independent gossip
   network of monitors yet.
+- **Not audited.** Nobody outside the project has reviewed any of this.

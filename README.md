@@ -40,7 +40,7 @@ Every public key also goes into an append-only Merkle log, following RFC 9162 (t
 
 Live updates go through an async ReactPHP server that keeps the Server-Sent Event connections open on a single Redis subscription, so an idle connection doesn't tie up a PHP process. Every event carries a stream ID, so a client that reconnects picks up exactly where it stopped. Caddy sends `/api/stream` to that server and everything else to Apache. I haven't load-tested it yet, so I can't give you a connection count.
 
-Groups rotate to a new key whenever someone joins or leaves, so newcomers can't read old messages and people who left can't read new ones. Keys also rotate on a schedule. Files and images are encrypted in the browser before upload. A passkey can sign you in and, in browsers that support the WebAuthn PRF extension, unlock your keys without the password. Every script tag has a Subresource Integrity hash, the CSP allows no inline scripts, and the app makes no third-party requests.
+New conversations run on MLS (RFC 9420) when everyone has a device for it: each browser profile registers a device with its own signature key, bound to your account key and recorded in the transparency log, and the group ratchet gives every message its own key. The MLS implementation is OpenMLS, compiled to WebAssembly from a small Rust crate in `core/` that also wraps vodozemac's Double Ratchet for later use. Conversations created before that, or with someone who has no device yet, use the older design: one key per epoch, rotated whenever someone joins or leaves and on a schedule. Files and images are encrypted in the browser before upload. A passkey can sign you in and, in browsers that support the WebAuthn PRF extension, unlock your keys without the password. Every script tag has a Subresource Integrity hash, the CSP allows no inline scripts, and the app makes no third-party requests.
 
 ## Quick start
 
@@ -160,9 +160,10 @@ openssl dgst -sha512 -verify randomorg.pub -signature sig.bin random.json
 | Weak or lying randomness source | ✅ Signature-checked, then mixed with local randomness |
 | Ex-members reading new messages / newcomers reading old | ✅ Key epochs rotate on every membership change |
 | A compromised device, or a server shipping malicious JavaScript | ❌ Inherent to web apps; a signed desktop client is on the roadmap |
-| Past messages after a stolen identity key | ❌ No per-message forward secrecy yet; MLS is on the roadmap |
+| Past messages after a stolen identity key | ✅ in MLS conversations (per-message keys from the group ratchet) · ❌ in older v3 conversations |
+| Someone with your identity key quietly adding a device | ✅ Device bindings are in the transparency log; your client checks they are all yours |
 
-AMS is not as secure as Signal, which has the Double Ratchet, sealed sender, native apps and years of independent audits. AMS hasn't been audited at all. Where it does something Signal doesn't is that you can check where the randomness behind your keys came from. More in [SECURITY.md](SECURITY.md).
+AMS is not as secure as Signal, which has sealed sender, native apps and years of independent audits. AMS hasn't been audited at all. Where it does something Signal doesn't is that you can check where the randomness behind your keys came from. More in [SECURITY.md](SECURITY.md).
 
 ## What you could use it for
 
@@ -178,12 +179,15 @@ Beyond that:
 ## Project layout
 
 ```
+core/                     Rust crate (ams-core): OpenMLS and vodozemac behind one API, built to wasm
 public/assets/            Browser client (vanilla ES modules, no build step)
-  crypto.js               The protocol: Argon2id, X25519, XChaCha20-Poly1305, Ed25519, random.org verification
+  crypto.js               The v3 protocol: Argon2id, X25519, XChaCha20-Poly1305, Ed25519, random.org verification
+  mls.js                  Devices, key packages, Welcomes and group state on top of core/ (public/assets/core)
   transparency.js         RFC 9162 inclusion & consistency proof verification
   app.js · auth.js        Chat UI · zero-knowledge sign-in/up · passkeys.js · vault.js
 src/
-  Crypto/Protocol.php     PHP reference implementation of the same protocol
+  Crypto/Protocol.php     PHP reference implementation of the v3 protocol
+  Mls/DeliveryService.php Devices, key packages, commit ordering and Welcome delivery; never sees plaintext
   Entropy/                Signed random.org client · Redis noise pool · public ledger
   Transparency/           Merkle tree (RFC 9162) · signed append-only key log
   Chat/ChatService.php    The relay: membership, epochs, signature checks, never plaintext
@@ -202,11 +206,12 @@ In Docker, Caddy sits in front of Apache with PHP 8.3 (the app) and the ReactPHP
 docker compose --profile test run --rm test                    # PHPUnit: unit + integration
 docker compose exec web php tests/e2e/smoke.php http://proxy   # protocol-level end-to-end test
 vendor/bin/phpstan analyse                                     # static analysis, level 8
+cd core && cargo test                                          # ratchet properties against vodozemac and OpenMLS
 ```
 
-The PHPUnit suite has 44 tests and 2,387 assertions. Most of those assertions come from checking Merkle inclusion and consistency proofs for every tree size up to 33. The rest try to break the server: forged signatures, messages replayed into another conversation, epoch or counter slot, keys sealed to the wrong members, sending on a stale key after someone left, and fetching another conversation's attachments.
+The PHPUnit suite has 48 tests and 2,426 assertions. Most of those assertions come from checking Merkle inclusion and consistency proofs for every tree size up to 33. The rest try to break the server: forged signatures, messages replayed into another conversation, epoch or counter slot, keys sealed to the wrong members, sending on a stale key after someone left, fetching another conversation's attachments, and MLS commits for the wrong epoch or from a revoked device. The Rust tests check what the wrappers promise: a stolen session snapshot cannot read earlier messages, the honest side's next ratchet step locks a thief out again, replays are refused, and a non-member's commit is rejected.
 
-`tests/e2e/smoke.php` is a small client that speaks the real protocol over HTTP. It registers two users, opens a conversation, sends a signed message, confirms a forged one is rejected, and replays the event stream. CI runs PHPUnit on PHP 8.2 to 8.4, PHPStan at level 8, and the smoke test against the full Docker stack. While building the UI I also drove it in Chrome with Playwright, but those scripts aren't in the repo.
+`tests/e2e/smoke.php` is a small client that speaks the real protocol over HTTP. It registers two users, opens a conversation, sends a signed message, confirms a forged one is rejected, and replays the event stream. CI runs PHPUnit on PHP 8.2 to 8.4, PHPStan at level 8, and the smoke test against the full Docker stack. While building the UI I also drove it in Chrome with Playwright (the v3 flow, and an MLS flow where three tabs register devices, form a group, message each other and one of them closes and reopens the tab), but those scripts aren't in the repo.
 
 <details>
 <summary>Configuration</summary>
@@ -226,7 +231,7 @@ The PHPUnit suite has 44 tests and 2,387 assertions. Most of those assertions co
 
 ## Next
 
-- MLS (RFC 9420), for forward secrecy on every message instead of every key epoch
+- move the older v3 conversations onto MLS, and use vodozemac's Olm for pairwise sessions
 - a signed desktop client (Tauri), so the server can't change the code that does the cryptography
 - outside monitors for the transparency log
 - sealed sender, so the server can't see who sent each message
@@ -237,4 +242,4 @@ The PHPUnit suite has 44 tests and 2,387 assertions. Most of those assertions co
 
 MIT © Gabriel Brandão. See [LICENSE.md](LICENSE.md).
 
-<sub>Randomness from <a href="https://www.random.org/">random.org</a>. Cryptography from <a href="https://doc.libsodium.org/">libsodium</a> and <a href="https://github.com/jedisct1/libsodium.js">libsodium.js</a>. Merkle proofs follow <a href="https://www.rfc-editor.org/rfc/rfc9162">RFC 9162</a>.</sub>
+<sub>Randomness from <a href="https://www.random.org/">random.org</a>. Cryptography from <a href="https://doc.libsodium.org/">libsodium</a>, <a href="https://github.com/jedisct1/libsodium.js">libsodium.js</a>, <a href="https://github.com/openmls/openmls">OpenMLS</a> and <a href="https://github.com/matrix-org/vodozemac">vodozemac</a>. Merkle proofs follow <a href="https://www.rfc-editor.org/rfc/rfc9162">RFC 9162</a>.</sub>

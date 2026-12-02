@@ -106,3 +106,20 @@ jobs:
         with:
           node-version: 22
       - run: for f in public/assets/*.js; do node --check "$f"; done
+
+  core:
+    name: Rust core (cargo test + wasm build)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: core
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core
+      - run: cargo test
+      - run: cargo build --release --target wasm32-unknown-unknown

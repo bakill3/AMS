@@ -17,18 +17,20 @@ safety depends on it; use [Signal](https://signal.org) for that.
 | A compromised or lying randomness source | ✅ | random.org noise is signature-checked in the browser, then mixed with local CSPRNG bytes; the key is never weaker than the stronger source. |
 | Former members reading new messages, newcomers reading old ones | ✅ | Every membership change starts a new key epoch. |
 | Traffic analysis of message length | ✅ (partial) | Payloads are padded to fixed size buckets. |
-| A compromised device or browser | ❌ | Unlocked keys are in memory and `sessionStorage` of that tab. |
+| A compromised device or browser | ❌ | Unlocked keys are in memory and `sessionStorage` of that tab. MLS state is in `localStorage`, sealed under a key derived from the unlocked identity. |
 | A malicious server serving modified JavaScript | ❌ | A limit of every web-based E2E app. A signed desktop client is on the roadmap. |
-| Past messages after an identity key is stolen | ❌ | No per-message forward secrecy yet (MLS is on the roadmap). |
+| Past messages after an identity key is stolen | ✅ MLS / ❌ v3 | MLS conversations get per-message forward secrecy and post-compromise security from the group ratchet (OpenMLS). Older v3 conversations have per-epoch keys only. |
+| Someone with your identity key adding a device | ✅ (detectable) | Every device binding is logged in the transparency log; your own client checks that each one is a device it created. |
 | Metadata (who talks to whom, when) | ❌ | Visible to the server. |
 
 The full construction is specified in [docs/PROTOCOL.md](docs/PROTOCOL.md).
 
 ## How AMS compares
 
-AMS does **not** claim to be as secure as Signal. Signal has per-message forward secrecy
-and post-compromise security (Double Ratchet), sealed sender, signed native apps, and
-years of formal analysis. AMS goes further in one narrow area: the randomness behind
+AMS does **not** claim to be as secure as Signal. Signal has sealed sender, signed native
+apps, and years of formal analysis. AMS now gets its ratchets from the same kind of
+reviewed libraries (OpenMLS, vodozemac) instead of writing its own, but the glue around
+them is new and unaudited. AMS goes further in one narrow area: the randomness behind
 every key is **auditable**, with random.org signatures you can verify in your browser
 and a public ledger with gap-free serial numbers.
 
