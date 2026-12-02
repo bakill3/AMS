@@ -8,7 +8,7 @@ use PDO;
 
 /**
  * Encrypted attachments: the blob (nonce ‖ ciphertext) is stored on disk, this is its index.
- * The server never sees file names, types or contents - those travel inside the message.
+ * The server never sees file names, types or contents; those travel inside the message.
  */
 final class AttachmentRepository
 {

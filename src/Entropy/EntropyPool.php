@@ -18,7 +18,7 @@ namespace Deost\Ams\Entropy;
  * the server later records which chunk seeded which key epoch.
  *
  * If random.org is unreachable or not configured, draws fall back to "local": the
- * browser then uses only its own CSPRNG. Keys stay secure; provenance is honest.
+ * browser then uses only its own CSPRNG. The key is still fine; the ledger just records that no noise was used.
  */
 final class EntropyPool
 {

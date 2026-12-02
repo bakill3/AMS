@@ -13,7 +13,7 @@ use lbuchs\WebAuthn\WebAuthnException;
 /**
  * Passkey (WebAuthn) sign-in.
  *
- * Signing in proves who you are - but with end-to-end encryption you also need your
+ * Signing in proves who you are but with end-to-end encryption you also need your
  * private keys. Browsers that support the WebAuthn PRF extension derive a secret from
  * the passkey itself; the browser uses it to encrypt a copy of the private keys
  * ("wrapped identity"), so a passkey alone both signs you in and unlocks your keys.

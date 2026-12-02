@@ -28,7 +28,7 @@ use function React\Promise\resolve;
  *            PSUBSCRIBE ams:live:*  ◀── EventBus::publish() in the web app
  *
  * A single Redis subscription fans out to every local connection, so the cost of an
- * idle connection is a few kilobytes of memory - not a whole PHP worker. Run more
+ * idle connection is a few kilobytes of memory instead of a whole PHP worker. Run more
  * instances behind the proxy to scale horizontally.
  */
 final class RealtimeServer

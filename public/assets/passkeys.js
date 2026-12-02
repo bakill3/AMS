@@ -1,5 +1,5 @@
 // WebAuthn helpers. Passkeys sign you in; with the PRF extension they also produce a
-// secret that unlocks your end-to-end keys - no password needed.
+// secret that unlocks your end-to-end keys, so no password is needed.
 
 const PRF_SALT = new TextEncoder().encode('ams-prf-salt-v2-'.padEnd(32, '*'));
 

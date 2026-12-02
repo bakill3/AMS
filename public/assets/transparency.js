@@ -1,4 +1,4 @@
-// Key-transparency verification (RFC 9162 Merkle proofs) - mirrors src/Transparency/MerkleTree.php.
+// Key-transparency verification (RFC 9162 Merkle proofs). Mirrors src/Transparency/MerkleTree.php.
 
 const enc = new TextEncoder();
 

@@ -12,7 +12,7 @@ use Deost\Ams\Realtime\EventBus;
 use Deost\Ams\Support\Env;
 
 /**
- * Server-Sent Events served by PHP itself - the zero-setup fallback.
+ * Server-Sent Events served by PHP itself, for setups without the async server.
  *
  * In the Docker stack, Caddy routes /api/stream to the async realtime server
  * (bin/ams realtime:serve), which keeps many connections open in one process.

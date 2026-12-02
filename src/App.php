@@ -29,7 +29,7 @@ use Dotenv\Dotenv;
 use PDO;
 
 /**
- * A deliberately tiny service container: every service is built lazily, once.
+ * Service container. Each service is built the first time it is asked for.
  */
 final class App
 {

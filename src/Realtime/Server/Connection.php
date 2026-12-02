@@ -12,8 +12,8 @@ use React\Stream\ThroughStream;
  * while the backlog is still being replayed are queued, and anything at or below the
  * cursor is dropped.
  *
- * Output is buffered until the HTTP server is actually consuming the stream - bytes
- * written to a ThroughStream before anyone listens would otherwise vanish.
+ * Output is buffered until the HTTP server is actually consuming the stream, because bytes
+ * written to a ThroughStream before anyone listens vanish.
  */
 final class Connection
 {

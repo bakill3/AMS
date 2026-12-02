@@ -8,10 +8,10 @@ namespace Deost\Ams\Realtime;
  * Event-driven fan-out on Redis.
  *
  * Every event is written twice, on purpose:
- *  - XADD to the recipient's capped stream `ams:events:{userId}` - the durable,
+ *  - XADD to the recipient's capped stream `ams:events:{userId}`, the durable
  *    replayable record. A client that reconnects with Last-Event-ID resumes exactly
  *    where it left off.
- *  - PUBLISH to `ams:live:{userId}` - instant push for the async realtime server,
+ *  - PUBLISH to `ams:live:{userId}`, instant push for the async realtime server,
  *    which serves every open connection from a single Redis subscription.
  *
  * Events carry ciphertext envelopes only: with end-to-end encryption there is no
