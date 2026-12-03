@@ -43,6 +43,7 @@
                     <span>@<?= e($me['username']) ?></span>
                 </span>
             </button>
+            <span class="onion-badge" id="onion-badge" hidden title="Loaded through the Tor hidden service: the server does not see your network address">onion</span>
             <span class="conn" id="conn-status" title="Realtime connection"></span>
             <form method="post" action="/logout" id="logout-form">
                 <input type="hidden" name="_csrf" value="<?= e($csrf) ?>">

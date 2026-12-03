@@ -107,8 +107,26 @@ final class Kernel
         foreach (self::securityHeaders() as $name => $value) {
             $response->headers[$name] ??= $value;
         }
+        if (($onion = self::onionLocation($request)) !== null) {
+            $response->headers['Onion-Location'] ??= $onion;
+        }
 
         return $response;
+    }
+
+    /**
+     * The same page on the deployment's onion address, for the Onion-Location header
+     * (Tor Browser offers to switch). Null when no address is configured or the visitor
+     * is already on it.
+     */
+    public static function onionLocation(Request $request, ?string $onion = null): ?string
+    {
+        $onion = strtolower(trim($onion ?? Env::get('ONION_ADDRESS') ?? ''));
+        if ($onion === '' || !str_ends_with($onion, '.onion') || str_ends_with($request->host(), '.onion')) {
+            return null;
+        }
+
+        return 'http://' . $onion . $request->path;
     }
 
     /** @return array<string, string> */

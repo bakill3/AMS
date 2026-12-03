@@ -1,0 +1,16 @@
+# Tor hidden service for AMS. Used by the `tor` compose profile:
+#   docker compose --profile tor up -d
+# The service keys live in the tor_data volume; the address is printed by
+#   docker compose exec tor cat /var/lib/tor/ams/hostname
+# Copy that address into ONION_ADDRESS in .env so clear-web visitors get an
+# Onion-Location header pointing at it.
+DataDirectory /var/lib/tor
+SocksPort 0
+HiddenServiceDir /var/lib/tor/ams
+HiddenServiceVersion 3
+# Port 80 on the onion address goes to Caddy, which already splits /api/stream
+# from the rest. Nothing else is exposed.
+HiddenServicePort 80 proxy:80
+# Single-hop mode is off: the service stays anonymous as well as its visitors.
+HiddenServiceNonAnonymousMode 0
+Log notice stdout

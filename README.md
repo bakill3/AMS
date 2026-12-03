@@ -234,6 +234,7 @@ AMS_URL=http://localhost:8080 npm test
 | `SEED_DEMO` | `true` | Demo users alice / bob / carol / dave |
 | `STREAM_SECONDS`, `STREAM_RETRY_MS` | `25`, `2000` | Fallback PHP SSE stream (when not using the realtime server) |
 | `AMS_PORT` | `8080` | Published port |
+| `ONION_ADDRESS` | (empty) | Onion address from the `tor` compose profile; adds an `Onion-Location` header ([docs/TOR.md](docs/TOR.md)) |
 
 </details>
 
@@ -243,7 +244,7 @@ AMS_URL=http://localhost:8080 npm test
 - history for a device added while no other session of the account is open
 - a signed desktop client (Tauri), so the server can't change the code that does the cryptography
 - someone outside the project running a transparency witness
-- hiding the sender's network address too, which needs a relay
+- traffic shaping, so timing says less about who is talking (the network address is already hidden for visitors on the onion address)
 - reproducible builds
 - a real load test of the realtime server
 

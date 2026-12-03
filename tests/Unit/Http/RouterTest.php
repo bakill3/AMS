@@ -54,6 +54,17 @@ final class RouterTest extends TestCase
         self::assertStringContainsString("frame-ancestors 'none'", $csp);
     }
 
+    public function testOnionLocationPointsClearWebVisitorsAtTheHiddenService(): void
+    {
+        $clear = new Request('GET', '/chat', [], [], ['HTTP_HOST' => 'chat.example.org']);
+        $onion = new Request('GET', '/chat', [], [], ['HTTP_HOST' => 'abcdefghij.onion']);
+
+        self::assertSame('http://abcdefghij.onion/chat', Kernel::onionLocation($clear, 'AbCdEfGhIj.onion '));
+        self::assertNull(Kernel::onionLocation($onion, 'abcdefghij.onion'), 'already on the onion address');
+        self::assertNull(Kernel::onionLocation($clear, ''), 'no address configured');
+        self::assertNull(Kernel::onionLocation($clear, 'example.org'), 'not an onion address');
+    }
+
     public function testRequestReadsJsonBodiesAndHeaders(): void
     {
         $request = new Request('POST', '/api/x', [], [], [

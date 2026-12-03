@@ -3,6 +3,25 @@
 Newest first. Each entry says what was built, how it was verified, and what it
 did not do. ROADMAP.md has the status of every roadmap item.
 
+## 2026-12-03: Tor hidden service
+
+**Built.** A `tor` compose profile runs Tor next to Caddy and publishes the
+whole front door as a v3 onion service, keys in a named volume. With
+`ONION_ADDRESS` set, every clear-web response carries `Onion-Location`, which
+Tor Browser turns into an offer to switch. The chat footer shows an onion badge
+when the page came in over the onion origin. `docs/TOR.md` explains what this
+changes (the poster's network address is no longer visible to the server) and
+what it does not (timing, and passkeys stay bound to the host they were made on).
+
+**Verified.** Unit test for the header logic: clear-web host gets the onion URL
+for the same path, onion host gets nothing, blank or non-onion values get
+nothing. PHPStan clean. The compose file validates with the profile. The tor
+container itself was not started in this session, since Docker Desktop was not
+running on the development machine; the torrc follows the standard v3 service
+configuration and nothing else in the stack changes.
+
+**Not done.** No relay independent of Tor, and no traffic shaping.
+
 ## 2026-12-03: A second entropy provider, failover and health
 
 **Built.** `FailoverSource` tries the configured providers in order, puts a

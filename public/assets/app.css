@@ -244,6 +244,7 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width:
 .me-text strong { font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .me-text span { font-size: 12.5px; color: var(--faint); }
 .me-card form { margin: 0; }
+.onion-badge { font-size: 10px; letter-spacing: 0.08em; text-transform: uppercase; padding: 2px 7px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); }
 .conn { width: 8px; height: 8px; border-radius: 50%; background: var(--faint); transition: background 0.3s; }
 .conn.live { background: var(--ok); box-shadow: 0 0 10px rgba(52, 211, 153, 0.6); }
 .conn.down { background: var(--amber); }

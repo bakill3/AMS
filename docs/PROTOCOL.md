@@ -357,8 +357,10 @@ device for its own lifetime, since two copies of a ratchet would diverge.
 - **Metadata.** The server sees who is in which group, when each group receives a
   message, and which account posts commits. In MLS groups it no longer sees who wrote
   an application message (sealed sender, §8), though it can still guess from timing
-  and from the IP address of the poster when members are on different networks. Padding
-  hides message length, not timing. v3 conversations name their sender.
+  and from the IP address of the poster when members are on different networks. The
+  address leak closes for visitors who use the onion address (docs/TOR.md); timing
+  does not. Padding hides message length, not timing. v3 conversations name their
+  sender.
 - **Log monitoring.** Witnesses cross-check each other through the server, which can
   withhold a cosignature from a witness but not forge one. Nobody runs a public
   witness for this project yet, so in practice there is one witness and it belongs to

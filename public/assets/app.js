@@ -950,6 +950,7 @@ async function refreshPresence() {
 }
 
 function setConn(status) {
+  if (location.hostname.endsWith('.onion')) document.getElementById('onion-badge').hidden = false;
   els.conn.className = `conn ${status}`;
   els.conn.title = status === 'live' ? 'Realtime: connected' : 'Realtime: reconnecting…';
 }

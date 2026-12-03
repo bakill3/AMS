@@ -68,6 +68,20 @@ services:
         condition: service_healthy
     restart: unless-stopped
 
+  # Optional Tor hidden service in front of Caddy. See docs/TOR.md.
+  #   docker compose --profile tor up -d
+  tor:
+    image: alpine:3.20
+    profiles: ["tor"]
+    command: ["sh", "-c", "apk add --no-cache tor >/dev/null && chown -R tor:tor /var/lib/tor && exec su tor -s /bin/sh -c 'tor -f /etc/tor/torrc'"]
+    volumes:
+      - ./docker/torrc:/etc/tor/torrc:ro
+      - tor_data:/var/lib/tor
+    depends_on:
+      proxy:
+        condition: service_started
+    restart: unless-stopped
+
   db:
     image: mariadb:11.4
     environment:
@@ -130,3 +144,4 @@ volumes:
   db_data:
   redis_data:
   storage:
+  tor_data:

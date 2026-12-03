@@ -60,9 +60,9 @@ and **blocked** mean what they say. PROGRESS.md has the running log.
 | Item | Status | Notes |
 |---|---|---|
 | Sealed sender | done for MLS groups | Application messages are posted with no session; the stored row has no sender or device. Membership is proved with an HMAC under a per-epoch key exported from the group, so an outsider cannot post and a departed member loses the key at the next commit. Recipients attribute from the MLS credential. Commits still carry a session, because the server has to keep its device ledger. |
-| Hide the poster's network address | planned | A sealed post still comes from the sender's IP. Needs a relay or Tor (below). |
+| Hide the poster's network address | done over Tor | A sealed post still comes from the sender's IP on the clear web. Over the onion address the server sees a Tor circuit instead. |
 | Private contact discovery | done (k-anonymity) | No name search on the server. The browser hashes the full username and asks for one of 256 buckets, then matches locally; people you already talk to are matched in the browser. Weak at small scale, since buckets hold few names; honest about that in PROTOCOL.md §1. |
-| Tor / relay transport | planned | |
+| Tor / relay transport | done (hidden service) | `docker compose --profile tor up` publishes Caddy as a v3 onion service (`docker/torrc`); `ONION_ADDRESS` adds an `Onion-Location` header and the footer shows a badge on the onion origin. No separate relay; see `docs/TOR.md` for what Tor does and does not change (passkeys are per host, timing is untouched). |
 | Traffic shaping against timing analysis | planned | |
 
 ## 6. Federation, 7. Mesh, 8. Native apps, 9. Local AI, 10. Calls, 11. Communities, 12. Plugins
