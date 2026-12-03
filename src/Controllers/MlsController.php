@@ -85,6 +85,11 @@ final class MlsController extends Controller
         return Response::json($result, 201);
     }
 
+    public function policy(Request $request): Response
+    {
+        return Response::json(['policy' => $this->app->suitePolicy()->toArray()]);
+    }
+
     /** @param array<string, string> $params */
     public function migrate(Request $request, array $params): Response
     {

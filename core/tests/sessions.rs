@@ -204,3 +204,25 @@ fn mls_rejects_commit_from_a_non_member() {
     assert!(bob.process(gid, "not even base64!").is_err());
     assert_eq!(bob.epoch(gid).unwrap(), 1);
 }
+
+#[test]
+fn mls_groups_can_be_created_on_any_supported_ciphersuite() {
+    use ams_core::mls::{ciphersuite_by_name, SUPPORTED_CIPHERSUITES};
+    for (name, suite) in SUPPORTED_CIPHERSUITES {
+        assert_eq!(ciphersuite_by_name(name).unwrap(), suite);
+        let alice = MlsClient::new("alice/a").unwrap();
+        let bob = MlsClient::new("bob/b").unwrap();
+        let kp = bob.key_package_for(suite).unwrap();
+        assert_eq!(alice.key_package_ciphersuite(&kp).unwrap(), name, "package names its suite");
+        alice.create_group_with("g", suite).unwrap();
+        let add = alice.add_members("g", &[kp]).unwrap();
+        alice.merge_pending_commit("g").unwrap();
+        bob.join_from_welcome(add.welcome.as_deref().unwrap()).unwrap();
+        assert_eq!(alice.group_ciphersuite("g").unwrap(), name);
+        assert_eq!(bob.group_ciphersuite("g").unwrap(), name);
+        let ct = alice.encrypt("g", b"hi").unwrap();
+        let out = bob.process("g", &ct).unwrap();
+        assert_eq!(out.plaintext.as_deref(), Some(&b"hi"[..]), "message round-trips on {name}");
+    }
+    assert!(ciphersuite_by_name("MLS_NOPE").is_err());
+}

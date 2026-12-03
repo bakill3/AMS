@@ -209,7 +209,7 @@ final class ConversationRepository
     {
         $sql = 'SELECT c.id, c.kind, c.protocol, c.v3_epochs, c.title, c.created_by, c.current_epoch, c.rotation_required, c.created_at,
                        me.last_read_message_id AS my_last_read, me.joined_epoch AS my_joined_epoch,
-                       (SELECT key_source FROM conversation_epochs WHERE conversation_id = c.id AND epoch = c.v3_epochs + 1) AS first_source,
+                       (SELECT key_source FROM conversation_epochs WHERE conversation_id = c.id AND key_source LIKE ' . "'mls:%'" . ' ORDER BY epoch DESC LIMIT 1) AS mls_source,
                        (SELECT delivery_key IS NOT NULL FROM conversation_epochs WHERE conversation_id = c.id AND epoch = c.current_epoch) AS sealed,
                        m.id AS last_id, m.epoch AS last_epoch, m.sender_id AS last_sender_id, m.device_id AS last_device_id, m.version AS last_version, m.counter AS last_counter, m.kind AS last_kind, m.nonce AS last_nonce,
                        m.ciphertext AS last_ciphertext, m.signature AS last_signature, m.sealed_tag AS last_sealed_tag, m.created_at AS last_created_at,
@@ -392,6 +392,42 @@ final class ConversationRepository
             $epoch = $expectedEpoch + 1;
             $this->pdo->prepare('UPDATE conversations SET protocol = ?, v3_epochs = ?, current_epoch = ?, rotation_required = 0 WHERE id = ?')
                 ->execute(['mls', $expectedEpoch, $epoch, $conversationId]);
+            $this->pdo->prepare('INSERT INTO conversation_epochs (conversation_id, epoch, key_source, created_by) VALUES (?, ?, ?, ?)')
+                ->execute([$conversationId, $epoch, 'mls:' . $groupId, $actorId]);
+            if ($own) {
+                $this->pdo->commit();
+            }
+
+            return $epoch;
+        } catch (\Throwable $e) {
+            if ($own) {
+                $this->pdo->rollBack();
+            }
+            throw $e;
+        }
+    }
+
+    /**
+     * Move an MLS conversation onto a fresh group (a new ciphersuite, typically). The
+     * next epoch names the new group; earlier epochs keep the old one.
+     *
+     * @throws \DomainException when the conversation is not MLS or the epoch moved
+     */
+    public function rekeyMls(int $conversationId, int $expectedEpoch, string $groupId, int $actorId): int
+    {
+        $own = $this->begin();
+        try {
+            $stmt = $this->pdo->prepare('SELECT protocol, current_epoch FROM conversations WHERE id = ? FOR UPDATE');
+            $stmt->execute([$conversationId]);
+            $row = $stmt->fetch();
+            if ($row === false || $row['protocol'] !== 'mls') {
+                throw new \DomainException('This conversation does not run on MLS.');
+            }
+            if ((int) $row['current_epoch'] !== $expectedEpoch) {
+                throw new \DomainException('The group moved to a new epoch meanwhile. Process it and try again.');
+            }
+            $epoch = $expectedEpoch + 1;
+            $this->pdo->prepare('UPDATE conversations SET current_epoch = ? WHERE id = ?')->execute([$epoch, $conversationId]);
             $this->pdo->prepare('INSERT INTO conversation_epochs (conversation_id, epoch, key_source, created_by) VALUES (?, ?, ?, ?)')
                 ->execute([$conversationId, $epoch, 'mls:' . $groupId, $actorId]);
             if ($own) {

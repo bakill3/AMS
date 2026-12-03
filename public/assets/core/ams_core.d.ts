@@ -28,6 +28,7 @@ export class MlsClient {
     [Symbol.dispose](): void;
     addMembers(group_id: string, key_packages: string[]): any;
     clearPendingCommit(group_id: string): void;
+    createGroupWith(group_id: string, suite: string): void;
     createGroup(group_id: string): void;
     encrypt(group_id: string, plaintext: Uint8Array | number[]): string;
     epoch(group_id: string): bigint;
@@ -39,6 +40,7 @@ export class MlsClient {
      * Returns an object with commit and welcome (both base64 MLS messages).
      */
     keyPackageCiphersuite(key_package: string): string;
+    keyPackageFor(suite: string): string;
     keyPackage(): string;
     members(group_id: string): any;
     mergePendingCommit(group_id: string): void;
@@ -101,6 +103,11 @@ export class OutboundGroupSession {
 
 export function ciphersuiteName(): string;
 
+/**
+ * Ciphersuites this build can create groups for, most preferred first.
+ */
+export function supportedCiphersuites(): string[];
+
 export function verifyEd25519(public_key: string, message: Uint8Array | number[], signature: string): boolean;
 
 export function version(): string;
@@ -127,6 +134,7 @@ export interface InitOutput {
     readonly mlsclient_addMembers: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
     readonly mlsclient_clearPendingCommit: (a: number, b: number, c: number) => [number, number];
     readonly mlsclient_createGroup: (a: number, b: number, c: number) => [number, number];
+    readonly mlsclient_createGroupWith: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly mlsclient_encrypt: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
     readonly mlsclient_epoch: (a: number, b: number, c: number) => [bigint, number, number];
     readonly mlsclient_exportSecret: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
@@ -135,6 +143,7 @@ export interface InitOutput {
     readonly mlsclient_joinFromWelcome: (a: number, b: number, c: number) => [number, number, number, number];
     readonly mlsclient_keyPackage: (a: number) => [number, number, number, number];
     readonly mlsclient_keyPackageCiphersuite: (a: number, b: number, c: number) => [number, number, number, number];
+    readonly mlsclient_keyPackageFor: (a: number, b: number, c: number) => [number, number, number, number];
     readonly mlsclient_members: (a: number, b: number, c: number) => [number, number, number];
     readonly mlsclient_mergePendingCommit: (a: number, b: number, c: number) => [number, number];
     readonly mlsclient_new: (a: number, b: number) => [number, number, number];
@@ -167,6 +176,7 @@ export interface InitOutput {
     readonly outboundgroupsession_pickle: (a: number, b: number, c: number) => [number, number, number, number];
     readonly outboundgroupsession_sessionId: (a: number) => [number, number];
     readonly outboundgroupsession_sessionKey: (a: number) => [number, number];
+    readonly supportedCiphersuites: () => [number, number];
     readonly verifyEd25519: (a: number, b: number, c: number, d: number, e: number, f: number) => number;
     readonly version: () => [number, number];
     readonly __wbindgen_malloc: (a: number, b: number) => number;

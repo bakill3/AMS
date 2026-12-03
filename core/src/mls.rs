@@ -24,6 +24,23 @@ const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_128_MLKEM768X25519_AES128GCM_S
 /// whether the key packages it published earlier are still the right kind.
 pub const CIPHERSUITE_NAME: &str = "MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519";
 
+/// Every ciphersuite this build can create groups and key packages for, in the
+/// crate's order of preference. All use Ed25519 signatures, so one device signer
+/// serves them all; which ones a deployment actually allows is the server's policy.
+pub const SUPPORTED_CIPHERSUITES: [(&str, Ciphersuite); 3] = [
+    (CIPHERSUITE_NAME, Ciphersuite::MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519),
+    ("MLS_128_MLKEM768X25519_AES256GCM_SHA384_Ed25519", Ciphersuite::MLS_128_MLKEM768X25519_AES256GCM_SHA384_Ed25519),
+    ("MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519", Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519),
+];
+
+pub fn ciphersuite_by_name(name: &str) -> Result<Ciphersuite> {
+    SUPPORTED_CIPHERSUITES
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, c)| *c)
+        .ok_or_else(|| Error::Input(format!("unsupported ciphersuite {name}")))
+}
+
 fn mls<E: std::fmt::Debug>(e: E) -> Error {
     Error::Mls(format!("{e:?}"))
 }
@@ -45,9 +62,9 @@ fn join_config() -> MlsGroupJoinConfig {
         .build()
 }
 
-fn create_config() -> MlsGroupCreateConfig {
+fn create_config(suite: Ciphersuite) -> MlsGroupCreateConfig {
     MlsGroupCreateConfig::builder()
-        .ciphersuite(CIPHERSUITE)
+        .ciphersuite(suite)
         .use_ratchet_tree_extension(true)
         .sender_ratchet_configuration(SenderRatchetConfiguration::new(50, 2000))
         .build()
@@ -116,18 +133,26 @@ impl MlsClient {
     /// A fresh KeyPackage for the server to hand to whoever wants to add us.
     /// Single use: OpenMLS consumes the private half when the Welcome arrives.
     pub fn key_package(&self) -> Result<String> {
+        self.key_package_for(CIPHERSUITE)
+    }
+
+    pub fn key_package_for(&self, suite: Ciphersuite) -> Result<String> {
         let bundle = KeyPackage::builder()
-            .build(CIPHERSUITE, &self.provider, &self.signer, self.credential())
+            .build(suite, &self.provider, &self.signer, self.credential())
             .map_err(mls)?;
         let out: MlsMessageOut = bundle.key_package().clone().into();
         Ok(b64(&out.tls_serialize_detached().map_err(mls)?))
     }
 
     pub fn create_group(&self, group_id: &str) -> Result<()> {
+        self.create_group_with(group_id, CIPHERSUITE)
+    }
+
+    pub fn create_group_with(&self, group_id: &str, suite: Ciphersuite) -> Result<()> {
         MlsGroup::new_with_group_id(
             &self.provider,
             &self.signer,
-            &create_config(),
+            &create_config(suite),
             GroupId::from_slice(group_id.as_bytes()),
             self.credential(),
         )

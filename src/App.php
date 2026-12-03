@@ -16,6 +16,7 @@ use Deost\Ams\Entropy\FailoverSource;
 use Deost\Ams\Entropy\RandomOrgSource;
 use Deost\Ams\Http\Kernel;
 use Deost\Ams\Mls\DeliveryService;
+use Deost\Ams\Mls\SuitePolicy;
 use Deost\Ams\Realtime\EventBus;
 use Deost\Ams\Realtime\Presence;
 use Deost\Ams\Repository\AttachmentRepository;
@@ -159,6 +160,16 @@ final class App
     public function devices(): DeviceRepository
     {
         return $this->once(DeviceRepository::class, fn () => new DeviceRepository($this->pdo()));
+    }
+
+    public function suitePolicy(): SuitePolicy
+    {
+        return $this->once(SuitePolicy::class, fn () => SuitePolicy::fromEnv(
+            $this->transparency(),
+            (string) Env::get('MLS_CIPHERSUITES', SuitePolicy::DEFAULT_SUITE),
+            (string) Env::get('MLS_CIPHERSUITES_DEPRECATED', ''),
+            Env::int('MLS_POLICY_VERSION', 1),
+        ));
     }
 
     public function mls(): DeliveryService

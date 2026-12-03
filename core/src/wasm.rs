@@ -29,6 +29,12 @@ pub fn ciphersuite_name() -> String {
     crate::mls::CIPHERSUITE_NAME.to_string()
 }
 
+/// Ciphersuites this build can create groups for, most preferred first.
+#[wasm_bindgen(js_name = supportedCiphersuites)]
+pub fn supported_ciphersuites() -> Vec<String> {
+    crate::mls::SUPPORTED_CIPHERSUITES.iter().map(|(n, _)| n.to_string()).collect()
+}
+
 #[wasm_bindgen(js_name = verifyEd25519)]
 pub fn verify_ed25519(public_key: &str, message: &[u8], signature: &str) -> bool {
     olm::verify_ed25519(public_key, message, signature)
@@ -250,6 +256,16 @@ impl MlsClient {
     #[wasm_bindgen(js_name = keyPackage)]
     pub fn key_package(&self) -> JsResult<String> {
         Ok(self.0.key_package()?)
+    }
+
+    #[wasm_bindgen(js_name = keyPackageFor)]
+    pub fn key_package_for(&self, suite: &str) -> JsResult<String> {
+        Ok(self.0.key_package_for(crate::mls::ciphersuite_by_name(suite)?)?)
+    }
+
+    #[wasm_bindgen(js_name = createGroupWith)]
+    pub fn create_group_with(&self, group_id: &str, suite: &str) -> JsResult<()> {
+        Ok(self.0.create_group_with(group_id, crate::mls::ciphersuite_by_name(suite)?)?)
     }
 
     #[wasm_bindgen(js_name = createGroup)]

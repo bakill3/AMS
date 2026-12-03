@@ -106,4 +106,39 @@ final class MlsMigrationTest extends IntegrationTestCase
         $this->assertHttpError(404, fn () => $app->mls()->migrate($mallory['id'], $mDev['device_id'], $cid, 1, bin2hex(random_bytes(16)), self::blob(), [(string) $bDev['row'] => self::blob()]));
         self::assertSame('v3', $app->chat()->conversation($alice['id'], $cid)['protocol']);
     }
+    public function testMlsConversationCanBeReKeyedOntoAFreshGroup(): void
+    {
+        $app = $this->appWithDatabase();
+        $alice = $this->makeUser('alice');
+        $bob = $this->makeUser('bob');
+        $aDev = $this->addDevice($alice);
+        $bDev = $this->addDevice($bob);
+        $bDev2 = $this->addDevice($bob);
+        $old = bin2hex(random_bytes(16));
+        $cid = $app->mls()->create($alice['id'], $aDev['device_id'], 'direct', [$bob['username']], null, $old, self::blob(), [(string) $bDev['row'] => self::blob(), (string) $bDev2['row'] => self::blob()])['conversation']['id'];
+        $app->mls()->send($alice['id'], $aDev['device_id'], $cid, 1, self::blob());
+
+        // Same group again is not a re-key; a stale epoch is refused; Bob must keep a device.
+        $this->assertHttpError(409, fn () => $app->mls()->migrate($alice['id'], $aDev['device_id'], $cid, 1, $old, self::blob(), [(string) $bDev['row'] => self::blob()]));
+        $new = bin2hex(random_bytes(16));
+        $this->assertHttpError(409, fn () => $app->mls()->migrate($alice['id'], $aDev['device_id'], $cid, 0, $new, self::blob(), [(string) $bDev['row'] => self::blob()]));
+        $this->assertHttpError(409, fn () => $app->mls()->migrate($alice['id'], $aDev['device_id'], $cid, 1, $new, self::blob(), []), 'bob');
+
+        // Only one of Bob's devices gets a Welcome: the other leaves the tree.
+        $r = $app->mls()->migrate($alice['id'], $aDev['device_id'], $cid, 1, $new, self::blob(), [(string) $bDev['row'] => self::blob()]);
+        $c = $r['conversation'];
+        self::assertSame('mls', $c['protocol']);
+        self::assertSame(0, $c['v3_epochs']);
+        self::assertSame(2, $c['current_epoch']);
+        self::assertSame($new, $c['group_id'], 'the conversation now names the new group');
+        self::assertEqualsCanonicalizing([$aDev['row'], $bDev['row']], array_column($c['devices'], 'id'));
+        self::assertCount(1, $app->mls()->welcomes($bob['id'], $bDev['device_id']));
+        self::assertCount(0, $app->mls()->welcomes($bob['id'], $bDev2['device_id']));
+
+        // Traffic continues in the new epoch and a later commit keeps the new group id.
+        self::assertSame(2, $app->mls()->send($bob['id'], $bDev['device_id'], $cid, 2, self::blob())['message']['epoch']);
+        $after = $app->mls()->commit($bob['id'], $bDev['device_id'], $cid, 2, self::blob(), [], [], [])['conversation'];
+        self::assertSame(3, $after['current_epoch']);
+        self::assertSame($new, $after['group_id']);
+    }
 }

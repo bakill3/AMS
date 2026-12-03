@@ -212,14 +212,16 @@ final class DeliveryService
         if ($conversation === null || !$this->conversations->isMember($conversationId, $userId)) {
             throw new HttpError(404, 'Conversation not found.');
         }
-        if ($conversation['protocol'] !== 'v3') {
-            throw new HttpError(409, 'This conversation already runs on MLS.');
-        }
         if (preg_match('/^[0-9a-f]{32}$/', $groupId) !== 1) {
             throw new HttpError(422, 'Malformed group id.');
         }
+        if ($conversation['protocol'] === 'mls' && $groupId === $this->chat->conversation($userId, $conversationId)['group_id']) {
+            throw new HttpError(409, 'That is the group this conversation already runs on.');
+        }
         $memberIds = $this->conversations->memberIds($conversationId);
         $commitRaw = self::blob($commit, 'commit');
+        // Re-keying an MLS conversation builds a fresh tree, so devices already in the old
+        // one are not "already in the tree" for this purpose.
         $welcomeRows = $this->validateWelcomes($welcomes, $memberIds, $device['id']);
 
         $covered = [$userId => true];
@@ -235,10 +237,22 @@ final class DeliveryService
         }
 
         try {
-            [$newEpoch, $row] = $this->conversations->transaction(function () use ($conversationId, $epoch, $groupId, $userId, $device, $welcomeRows, $commitRaw): array {
-                $newEpoch = $this->conversations->convertToMls($conversationId, $epoch, $groupId, $userId);
+            $wasMls = $conversation['protocol'] === 'mls';
+            [$newEpoch, $row] = $this->conversations->transaction(function () use ($conversationId, $epoch, $groupId, $userId, $device, $welcomeRows, $commitRaw, $wasMls): array {
+                $newEpoch = $wasMls
+                    ? $this->conversations->rekeyMls($conversationId, $epoch, $groupId, $userId)
+                    : $this->conversations->convertToMls($conversationId, $epoch, $groupId, $userId);
+                $inTree = [$device['id'], ...array_keys($welcomeRows)];
                 $this->conversations->storeWelcomes($conversationId, $newEpoch, $welcomeRows);
-                $this->conversations->addDevices($conversationId, [$device['id'], ...array_keys($welcomeRows)], $newEpoch);
+                // Devices of the old tree that got no Welcome are out; their owner's open
+                // session adds them back like any other new device.
+                $left = array_values(array_diff(array_column($this->conversations->devicesIn($conversationId), 'id'), $inTree));
+                $this->conversations->removeDevices($conversationId, $left, $newEpoch);
+                // A Welcome they never fetched opened the old group, which is gone now.
+                foreach ($left as $gone) {
+                    $this->conversations->deleteWelcome($conversationId, (int) $gone);
+                }
+                $this->conversations->addDevices($conversationId, $inTree, $newEpoch);
                 // Stored under the last v3 epoch, like a founding commit in epoch 0: members
                 // learn the group from their Welcome and skip it.
                 $row = $this->messages->createMls($conversationId, $epoch, $userId, $device['id'], 'commit', $commitRaw);

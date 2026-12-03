@@ -112,6 +112,12 @@ final class TransparencyLog
         return sodium_crypto_sign_publickey($this->keyPair());
     }
 
+    /** Sign a domain-labelled statement with the log key, for policies clients should trust like the log. */
+    public function sign(string $message): string
+    {
+        return sodium_crypto_sign_detached($message, $this->secretKey());
+    }
+
     /**
      * Append a key binding. Returns its leaf index.
      */
