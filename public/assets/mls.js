@@ -127,14 +127,16 @@ export async function topUpKeyPackages(replace = false) {
 }
 
 /** Claim one key package per device of each user. Returns [{id, user_id, device_id, key_package}] for devices that had one. */
+// A device that has not signed in since the ciphersuite changed still has old packages
+// on the server. It joins once it comes back and republishes.
+const usable = (d) => {
+  if (!d.key_package) return false;
+  try { return client.keyPackageCiphersuite(d.key_package) === core.ciphersuiteName(); } catch { return false; }
+};
+
 async function claim(usernames) {
   const { devices } = await api('/api/mls/key-packages/claim', { method: 'POST', body: { usernames } });
-  // A device that has not signed in since the ciphersuite changed still has old packages
-  // on the server. It joins once it comes back and republishes.
-  const packages = devices.filter((d) => {
-    if (!d.key_package) return false;
-    try { return client.keyPackageCiphersuite(d.key_package) === core.ciphersuiteName(); } catch { return false; }
-  });
+  const packages = devices.filter(usable);
   if (!packages.length) throw new Error('None of those people have an MLS-capable device online yet.');
   return packages;
 }
@@ -158,6 +160,33 @@ export async function create(kind, usernames, title) {
     return result;
   } catch (e) {
     client.clearPendingCommit(groupId);
+    throw e;
+  }
+}
+
+/**
+ * Move a v3 conversation onto MLS: build a fresh group, add every other device of every
+ * member (our own other devices included), and hand the server the founding commit.
+ * The server keeps the v3 epochs so the old history still decrypts with the old keys.
+ */
+export async function migrate(c) {
+  const { devices } = await api('/api/mls/key-packages/claim', { method: 'POST', body: { usernames: c.members.map((m) => m.username) } });
+  const packages = devices.filter((d) => usable(d) && d.device_id !== device.device_id);
+  const missing = c.members.filter((m) => m.username !== device.me && !packages.some((p) => p.user_id === m.id)).map((m) => m.username);
+  if (missing.length) throw new Error(`No MLS device yet for ${missing.join(', ')}. They need to sign in once with a current browser first.`);
+  const groupId = groupIdFor();
+  client.createGroup(groupId);
+  try {
+    const { commit, welcome } = client.addMembers(groupId, packages.map((p) => p.key_package));
+    const result = await api(`/api/mls/conversations/${c.id}/migrate`, {
+      method: 'POST',
+      body: { device_id: device.device_id, epoch: c.current_epoch, group_id: groupId, commit, welcome, welcome_to: packages.map((p) => p.id) },
+    });
+    client.mergePendingCommit(groupId);
+    persist();
+    return result;
+  } catch (e) {
+    try { client.clearPendingCommit(groupId); } catch { /* nothing pending */ }
     throw e;
   }
 }

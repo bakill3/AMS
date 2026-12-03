@@ -207,9 +207,9 @@ final class ConversationRepository
      */
     public function inbox(int $userId, ?int $onlyConversationId = null): array
     {
-        $sql = 'SELECT c.id, c.kind, c.protocol, c.title, c.created_by, c.current_epoch, c.rotation_required, c.created_at,
+        $sql = 'SELECT c.id, c.kind, c.protocol, c.v3_epochs, c.title, c.created_by, c.current_epoch, c.rotation_required, c.created_at,
                        me.last_read_message_id AS my_last_read, me.joined_epoch AS my_joined_epoch,
-                       (SELECT key_source FROM conversation_epochs WHERE conversation_id = c.id AND epoch = 1) AS first_source,
+                       (SELECT key_source FROM conversation_epochs WHERE conversation_id = c.id AND epoch = c.v3_epochs + 1) AS first_source,
                        (SELECT delivery_key IS NOT NULL FROM conversation_epochs WHERE conversation_id = c.id AND epoch = c.current_epoch) AS sealed,
                        m.id AS last_id, m.epoch AS last_epoch, m.sender_id AS last_sender_id, m.device_id AS last_device_id, m.version AS last_version, m.counter AS last_counter, m.kind AS last_kind, m.nonce AS last_nonce,
                        m.ciphertext AS last_ciphertext, m.signature AS last_signature, m.sealed_tag AS last_sealed_tag, m.created_at AS last_created_at,
@@ -369,6 +369,44 @@ final class ConversationRepository
      * @param callable(): T $fn
      * @return T
      */
+    /**
+     * Turn a v3 conversation into an MLS one. The v3 epochs stay as they are (members keep
+     * their sealed keys for the history); the next epoch is the group's first.
+     * Returns the new epoch.
+     *
+     * @throws \DomainException when the conversation is not v3 or the epoch moved
+     */
+    public function convertToMls(int $conversationId, int $expectedEpoch, string $groupId, int $actorId): int
+    {
+        $own = $this->begin();
+        try {
+            $stmt = $this->pdo->prepare('SELECT protocol, current_epoch FROM conversations WHERE id = ? FOR UPDATE');
+            $stmt->execute([$conversationId]);
+            $row = $stmt->fetch();
+            if ($row === false || $row['protocol'] !== 'v3') {
+                throw new \DomainException('This conversation already runs on MLS.');
+            }
+            if ((int) $row['current_epoch'] !== $expectedEpoch) {
+                throw new \DomainException('The conversation moved to another epoch; reload and try again.');
+            }
+            $epoch = $expectedEpoch + 1;
+            $this->pdo->prepare('UPDATE conversations SET protocol = ?, v3_epochs = ?, current_epoch = ?, rotation_required = 0 WHERE id = ?')
+                ->execute(['mls', $expectedEpoch, $epoch, $conversationId]);
+            $this->pdo->prepare('INSERT INTO conversation_epochs (conversation_id, epoch, key_source, created_by) VALUES (?, ?, ?, ?)')
+                ->execute([$conversationId, $epoch, 'mls:' . $groupId, $actorId]);
+            if ($own) {
+                $this->pdo->commit();
+            }
+
+            return $epoch;
+        } catch (\Throwable $e) {
+            if ($own) {
+                $this->pdo->rollBack();
+            }
+            throw $e;
+        }
+    }
+
     public function transaction(callable $fn): mixed
     {
         $own = $this->begin();

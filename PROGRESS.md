@@ -3,6 +3,36 @@
 Newest first. Each entry says what was built, how it was verified, and what it
 did not do. ROADMAP.md has the status of every roadmap item.
 
+## 2026-12-03: v3 conversations move onto MLS
+
+**Built.** A v3 conversation can be upgraded in place. The browser builds a
+fresh MLS group with every device of every member, posts the founding commit to
+`POST /api/mls/conversations/{id}/migrate`, and the server flips the protocol,
+records how many epochs were v3 and opens the next epoch for the group. The v3
+epochs and their sealed keys stay, so the history keeps decrypting; the client
+accepts a v3 envelope in an MLS conversation only for those epochs. The server
+refuses the move while any member has no device (they would lose the
+conversation) and refuses v3 sends and rotations afterwards. A button in the v3
+key panel does it.
+
+**Verified.** `tests/Integration/MlsMigrationTest.php` (two tests: the full move
+with two v3 epochs of history, the refusals for a missing device, a stale epoch,
+a second migration, v3 traffic after the move, and an outsider). The v3 browser
+scenario has a new step: Alice upgrades her chat with Bob, both still read the
+old history without a downgrade flag, Bob joins through his Welcome and
+messages in both directions go over MLS, and a hand-made v3 send is refused
+with 422. Locally: PHPUnit 76 tests, PHPStan clean, both browser scenarios.
+
+**Found on the way.** A member who received the founding commit before the
+conversation refresh refused it as a downgrade and cached that verdict. Fixed
+by publishing `conversation.updated` first and by judging refused rows again
+when a conversation changes protocol.
+
+**Not done.** Old rows are not re-encrypted, so the pre-migration history keeps
+its v3 properties and the sender names already stored on it. A member's device
+that is offline during the move gets its Welcome when it comes back, like any
+other add; a device that has never signed in blocks the move.
+
 ## 2026-12-03: SBOM in CI
 
 **Built.** A `sbom` job runs Syft over the repository and publishes a CycloneDX

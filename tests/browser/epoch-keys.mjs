@@ -95,6 +95,41 @@ await step('encrypted image attachment round-trip', async () => {
   await B.page.waitForSelector(`.msg:has-text("upload ${imgTag}") .att-image-wrap:not(.loading) img`, { timeout: 15000 });
 });
 
+// G2. A v3 conversation moves onto MLS: old messages stay readable, new ones take the
+// group ratchet, and the stored row for a new message names no sender.
+const mlsTag = Date.now().toString(36).slice(-5);
+await step('v3 conversation upgrades to MLS and keeps its history', async () => {
+  await A.page.click('#key-chip');
+  const button = A.page.locator('#migrate-mls');
+  if (!(await button.count())) throw new Error('no upgrade button: MLS is not available in this browser');
+  A.page.once('dialog', (d) => d.accept());
+  await button.click();
+  await A.page.waitForSelector('.toast:has-text("Moved onto MLS")', { timeout: 20000 });
+  await A.page.waitForSelector('.drawer:has-text("Sealed sender")', { timeout: 15000 });
+  await A.page.keyboard.press('Escape');
+  // The v3 history before the move still decrypts for both sides.
+  for (const page of [A.page, B.page]) {
+    await page.waitForSelector(`.msg:has-text("upload ${imgTag}") .verified`, { timeout: 15000 });
+    if (await page.locator('.msg:has-text("Refused: this message uses a different protocol")').count()) throw new Error('old history flagged as a downgrade');
+  }
+  // Bob joined through his Welcome; the next message is MLS in both directions.
+  await B.page.fill('#composer-input', `First MLS message after the upgrade ${mlsTag}`);
+  await B.page.press('#composer-input', 'Enter');
+  await A.page.waitForSelector(`.msg:has-text("upgrade ${mlsTag}")`, { timeout: 20000 });
+  await A.page.fill('#composer-input', `And back, sealed ${mlsTag}`);
+  await A.page.press('#composer-input', 'Enter');
+  await B.page.waitForSelector(`.msg:has-text("sealed ${mlsTag}")`, { timeout: 20000 });
+  // The server must refuse v3 traffic now: a v3 send against the migrated conversation.
+  const refused = await A.page.evaluate(async () => {
+    const r = await fetch('/api/conversations', { credentials: 'same-origin' }).then((x) => x.json());
+    const c = r.conversations.find((x) => x.protocol === 'mls' && x.v3_epochs > 0);
+    const csrf = document.querySelector('meta[name="csrf-token"]')?.content;
+    const res = await fetch(`/api/conversations/${c.id}/messages`, { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json', 'x-csrf-token': csrf }, body: JSON.stringify({ epoch: c.v3_epochs, counter: 999, nonce: btoa('x'.repeat(24)), ciphertext: btoa('y'.repeat(64)), signature: btoa('z'.repeat(64)) }) });
+    return res.status;
+  });
+  if (refused !== 422) throw new Error(`v3 send after migration returned ${refused}, expected 422`);
+});
+
 // H. Groups: add a member (rotates the key)
 await step('group: add dave rotates to epoch 2', async () => {
   await A.page.click('.conversation-list .row:has(.row-name:text-is("Storm Chasers ⛈️"))');

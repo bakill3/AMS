@@ -333,6 +333,37 @@ group agrees with. A Web Lock makes the first
 tab the device's owner; a second tab for the same account registers a throwaway
 device for its own lifetime, since two copies of a ratchet would diverge.
 
+**Moving a v3 conversation onto MLS.** Any member with a device can upgrade a
+v3 conversation from the key panel. The browser claims a key package for every
+device of every member (its own account's other devices included), builds a
+fresh group, adds them all and posts the founding commit:
+
+```
+POST /api/mls/conversations/{id}/migrate
+  device_id, epoch (the current v3 epoch), group_id, commit, welcome, welcome_to
+```
+
+The server refuses with 409 unless the conversation is v3, the epoch is current
+and every member owns at least one device in `welcome_to`; a member without a
+device would otherwise lose the conversation. It then flips `protocol` to `mls`,
+records `v3_epochs = epoch` and opens epoch `epoch + 1` with `key_source
+"mls:<group_id>"`. The commit is stored under the last v3 epoch, like a founding
+commit under epoch 0, so members learn the group from their Welcome and skip it.
+Events go out in the order `conversation.updated`, `message.created`,
+`mls.welcome`, so a client that sees the commit before the protocol change does
+not take it for a downgrade; a client that does see it first judges the row
+again once the conversation refreshes.
+
+History is kept, not re-encrypted. The v3 epochs `1..v3_epochs` stay in
+`conversation_epochs` with their sealed keys, so every member can still open the
+old messages; the client allows a v3 envelope in an MLS conversation only when
+its epoch is at or below `v3_epochs`. The server refuses v3 sends and rotations
+from then on (422). MLS epochs continue the numbering, so `Mls.epochOf(c)` is
+offset by `v3_epochs` when the client compares the group's epoch with a row's.
+The old history keeps the v3 properties (no per-message forward secrecy, no
+sealed sender, no post-quantum protection) and the sender names stored on those
+rows stay stored.
+
 ## 9. Known limitations
 
 - **Per-message forward secrecy only in MLS conversations.** v3 conversations rotate

@@ -197,6 +197,70 @@ final class DeliveryService
     }
 
     /**
+     * Move a v3 conversation onto MLS. The caller built a fresh group and added every
+     * other member's devices; the server records the group, keeps the v3 epochs for the
+     * history and refuses v3 traffic from now on. Every member needs at least one device
+     * in the new tree, otherwise they would lose the conversation.
+     *
+     * @param array<int|string, string> $welcomes device row id => Welcome
+     * @return array<string, mixed>
+     */
+    public function migrate(int $userId, string $deviceId, int $conversationId, int $epoch, string $groupId, string $commit, array $welcomes): array
+    {
+        $device = $this->requireDevice($userId, $deviceId);
+        $conversation = $this->conversations->find($conversationId);
+        if ($conversation === null || !$this->conversations->isMember($conversationId, $userId)) {
+            throw new HttpError(404, 'Conversation not found.');
+        }
+        if ($conversation['protocol'] !== 'v3') {
+            throw new HttpError(409, 'This conversation already runs on MLS.');
+        }
+        if (preg_match('/^[0-9a-f]{32}$/', $groupId) !== 1) {
+            throw new HttpError(422, 'Malformed group id.');
+        }
+        $memberIds = $this->conversations->memberIds($conversationId);
+        $commitRaw = self::blob($commit, 'commit');
+        $welcomeRows = $this->validateWelcomes($welcomes, $memberIds, $device['id']);
+
+        $covered = [$userId => true];
+        foreach ($this->devices->forUsers($memberIds) as $row) {
+            if (isset($welcomeRows[$row['id']])) {
+                $covered[(int) $row['user_id']] = true;
+            }
+        }
+        $missing = array_values(array_filter($memberIds, static fn (int $id) => !isset($covered[$id])));
+        if ($missing !== []) {
+            $names = array_column(array_filter($this->conversations->members($conversationId), static fn (array $m) => in_array((int) $m['id'], $missing, true)), 'username');
+            throw new HttpError(409, 'Everyone needs an MLS device before the conversation can move: ' . implode(', ', $names) . '.');
+        }
+
+        try {
+            [$newEpoch, $row] = $this->conversations->transaction(function () use ($conversationId, $epoch, $groupId, $userId, $device, $welcomeRows, $commitRaw): array {
+                $newEpoch = $this->conversations->convertToMls($conversationId, $epoch, $groupId, $userId);
+                $this->conversations->storeWelcomes($conversationId, $newEpoch, $welcomeRows);
+                $this->conversations->addDevices($conversationId, [$device['id'], ...array_keys($welcomeRows)], $newEpoch);
+                // Stored under the last v3 epoch, like a founding commit in epoch 0: members
+                // learn the group from their Welcome and skip it.
+                $row = $this->messages->createMls($conversationId, $epoch, $userId, $device['id'], 'commit', $commitRaw);
+
+                return [$newEpoch, $row];
+            });
+        } catch (\DomainException $e) {
+            throw new HttpError(409, $e->getMessage());
+        }
+
+        // The protocol change goes out before the commit so a member that sees the
+        // commit first does not take it for a downgrade.
+        $envelope = MessageRepository::envelope($row);
+        $this->events->publish($memberIds, 'conversation.updated', ['conversation_id' => $conversationId, 'epoch' => $newEpoch]);
+        $this->events->publish($memberIds, 'message.created', ['message' => $envelope]);
+        $owners = array_map('intval', array_column(array_filter($this->devices->forUsers($memberIds), static fn (array $d) => isset($welcomeRows[$d['id']])), 'user_id'));
+        $this->events->publish(array_values(array_unique($owners)), 'mls.welcome', ['conversation_id' => $conversationId]);
+
+        return ['message' => $envelope, 'conversation' => $this->chat->conversation($userId, $conversationId)];
+    }
+
+    /**
      * Append a commit. Must be for the conversation's current epoch; advances it.
      *
      * @param array<int|string, string> $welcomes device row id => base64 Welcome, for devices this commit adds

@@ -417,6 +417,7 @@ final class ChatService
             'id' => $id,
             'kind' => $row['kind'],
             'protocol' => $row['protocol'] ?? 'v3',
+            'v3_epochs' => (int) ($row['v3_epochs'] ?? 0),
             'group_id' => $row['protocol'] === 'mls' && str_starts_with((string) $row['first_source'], 'mls:') ? substr((string) $row['first_source'], 4) : null,
             'title' => $row['title'],
             'created_by' => (int) $row['created_by'],

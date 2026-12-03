@@ -86,6 +86,22 @@ final class MlsController extends Controller
     }
 
     /** @param array<string, string> $params */
+    public function migrate(Request $request, array $params): Response
+    {
+        $result = $this->app->mls()->migrate(
+            $this->userId(),
+            $request->string('device_id'),
+            $this->intParam($params, 'id'),
+            (int) $request->input('epoch', 0),
+            $request->string('group_id'),
+            $request->string('commit'),
+            self::welcomeMap($request->input('welcome'), $request->input('welcome_to')),
+        );
+
+        return Response::json($result);
+    }
+
+    /** @param array<string, string> $params */
     public function commit(Request $request, array $params): Response
     {
         $result = $this->app->mls()->commit(

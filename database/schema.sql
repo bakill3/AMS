@@ -155,6 +155,8 @@ CREATE TABLE IF NOT EXISTS passkeys (
 -- unused key packages, pending welcomes, and opaque commits and messages. It orders
 -- commits per conversation (current_epoch) and never sees group secrets.
 ALTER TABLE conversations ADD COLUMN IF NOT EXISTS protocol VARCHAR(8) NOT NULL DEFAULT 'v3' AFTER kind;
+-- A v3 conversation migrated to MLS keeps its v3 epochs: 1..v3_epochs are v3, later ones are MLS.
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS v3_epochs INT UNSIGNED NOT NULL DEFAULT 0 AFTER protocol;
 ALTER TABLE messages ADD COLUMN IF NOT EXISTS kind VARCHAR(8) NOT NULL DEFAULT 'message' AFTER counter;
 ALTER TABLE messages ADD COLUMN IF NOT EXISTS device_id INT UNSIGNED NULL AFTER sender_id;
 -- 'mls:<32 hex group id>' for the first epoch of an MLS conversation.

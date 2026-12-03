@@ -115,8 +115,10 @@ function decode(env) {
   const c = state.conversations.get(env.conversation_id);
   const msg = { ...env, payload: null, status: 'ok' };
   // A conversation has one protocol. An envelope in the other one is a downgrade
-  // attempt by whoever controls the server, never something a member sent.
-  if (c && (c.protocol === 'mls' ? env.version < 4 : env.version === 4)) {
+  // attempt by whoever controls the server, never something a member sent. The one
+  // exception is history from before a v3 conversation moved onto MLS: those epochs
+  // stay v3 and the keys for them are still sealed to each member.
+  if (c && (c.protocol === 'mls' ? env.version < 4 && env.epoch > (c.v3_epochs || 0) : env.version === 4)) {
     msg.status = 'downgrade';
     state.decoded.set(env.id, msg);
     return msg;
@@ -141,7 +143,7 @@ function decode(env) {
       // The welcome may still be on its way; leave this one uncached so it is retried.
       msg.status = 'no-key';
       return msg;
-    } else if (env.kind !== 'message' && env.epoch < Mls.epochOf(c)) {
+    } else if (env.kind !== 'message' && env.epoch - (c.v3_epochs || 0) < Mls.epochOf(c)) {
       // A commit we already applied: the Welcome put us at this epoch, or we merged it.
       msg.status = 'handshake';
     } else {
@@ -233,6 +235,12 @@ function upsert(c) {
   rememberMembers(c);
   const existing = state.conversations.get(c.id);
   state.conversations.set(c.id, existing ? { ...existing, ...c } : c);
+  if (existing && existing.protocol !== c.protocol) {
+    // A v3 conversation moved onto MLS. Anything refused as a downgrade while this
+    // client still thought it was v3 (the founding commit, typically) is judged again.
+    const t = state.threads.get(c.id);
+    if (t) t.messages = t.messages.map((m) => { if (m.status !== 'downgrade') return m; state.decoded.delete(m.id); return decode(m); });
+  }
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1432,6 +1440,21 @@ function openKeyDrawer() {
         try { const { verified } = await rotate(c); toast(`Rotated to epoch ${current().current_epoch}${verified ? ' · noise verified' : ''}`, 'ok'); openKeyDrawer(); } catch (err) { toast(err.message); }
       },
     }, icon('rotate'), 'Rotate key now'),
+    state.mls ? h('button', {
+      class: 'btn btn-ghost', id: 'migrate-mls', type: 'button',
+      onclick: async (e) => {
+        if (!confirm('Move this conversation onto MLS? Everyone needs a device that has signed in since. Old messages stay readable; new ones get a fresh key each, hybrid post-quantum key exchange and sealed sender.')) return;
+        e.currentTarget.disabled = true;
+        try {
+          const { conversation } = await Mls.migrate(c);
+          upsert(conversation);
+          await ensureSealed(conversation).catch(() => {});
+          await refreshConversation(conversation.id);
+          toast('Moved onto MLS. New messages use the group ratchet.', 'ok');
+          openKeyDrawer();
+        } catch (err) { toast(err.message); e.currentTarget.disabled = false; }
+      },
+    }, icon('shield'), 'Upgrade to MLS') : null,
     c.kind === 'group' ? h('button', { class: 'btn btn-ghost', type: 'button', onclick: () => { closeDrawer(); openAddPeople(c); } }, icon('plus'), 'Add people') : null,
     c.kind === 'group' ? h('button', {
       class: 'btn btn-danger', type: 'button',
