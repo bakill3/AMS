@@ -107,7 +107,7 @@ await step('group: add dave rotates to epoch 2', async () => {
     return;
   }
   await A.page.click('.drawer button:has-text("Add people")');
-  await A.page.fill('.modal .input[placeholder="Search people…"]', 'dav');
+  await A.page.fill('.modal .input[placeholder="Search people…"]', 'dave');
   await A.page.click('.picker-results .row:has-text("Dave")');
   await A.page.click('.modal button:has-text("Add & rotate key")');
   await A.page.waitForSelector('#key-chip .epoch-tag', { timeout: 15000 });
@@ -129,7 +129,7 @@ await step('group: member leaves, next sender auto-rotates', async () => {
     // Carol left in an earlier run of this script; put her back first.
     await A.page.click('#key-chip');
     await A.page.click('.drawer button:has-text("Add people")');
-    await A.page.fill('.modal .input[placeholder="Search people…"]', 'car');
+    await A.page.fill('.modal .input[placeholder="Search people…"]', 'carol');
     await A.page.click('.picker-results .row:has-text("Carol")');
     await A.page.click('.modal button:has-text("Add & rotate key")');
     await A.page.waitForSelector('.modal', { state: 'detached', timeout: 15000 }).catch(() => {});
