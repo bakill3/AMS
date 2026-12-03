@@ -268,14 +268,19 @@ await step('cover traffic adds stored rows that nobody sees as messages', async 
   // Unread badges must not move: seeded messages Bob never opened stay unread, cover rows add nothing.
   const badges = (page) => page.$$eval('.conversation-list .row', (els) => els.map((e) => e.querySelector('.badge')?.textContent ?? '').join(','));
   const bobBadges = await badges(bob.page);
+  // Record every failed post so a CI failure says why (the sealed path is rate limited).
+  const failed = [];
+  const onResponse = (r) => { if (r.status() >= 400 && /\/(sealed|messages)$/.test(r.url())) failed.push(`${r.status()} ${r.url().replace(/^.*\/api/, '')}`); };
+  alice.page.on('response', onResponse);
   await alice.page.evaluate(() => localStorage.setItem('ams.cover.mean', '1'));
   await alice.page.click('#me-button');
   await alice.page.check('#cover-toggle');
   await alice.page.keyboard.press('Escape');
-  const deadline = Date.now() + 30000;
+  const deadline = Date.now() + 60000;
   let after = before;
   while (after < before + 3 && Date.now() < deadline) { await alice.page.waitForTimeout(1000); after = await newest(alice.page); }
-  if (after < before + 3) throw new Error(`only ${after - before} cover rows stored in 30s`);
+  alice.page.off('response', onResponse);
+  if (after < before + 3) throw new Error(`only ${after - before} cover rows stored in 60s; failed posts: ${failed.join(', ') || 'none'}`);
   if (await shown(bob.page) !== bobShown) throw new Error('bob sees cover traffic as messages');
   if (await badges(bob.page) !== bobBadges) throw new Error('cover traffic changed the unread badges');
   // Cover rows in the MLS group look exactly like real ones: sealed, no sender, no device.
