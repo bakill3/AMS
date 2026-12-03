@@ -3,6 +3,19 @@
 Newest first. Each entry says what was built, how it was verified, and what it
 did not do. ROADMAP.md has the status of every roadmap item.
 
+## 2026-12-03: Crypto inspector upgrade
+
+**Built.** The group inspector now checks every leaf against the transparency
+log: the leaf's Ed25519 signature key must match the device binding the log
+holds for that account, and a leaf with no binding, or a different key, is
+flagged in red. The cipher view used to assume a v3 envelope and would show
+garbage for MLS rows; it now shows the row as the server stores it (no sender,
+the sealed tag) and the credential that decrypted it. Sealed epochs show a hash
+of the delivery key so two members can compare.
+
+**Verified.** The MLS browser scenario waits for the log cross-check on every
+leaf and fails if any leaf is unlogged. 17 steps pass locally.
+
 ## 2026-12-03: Tor hidden service
 
 **Built.** A `tor` compose profile runs Tor next to Caddy and publishes the

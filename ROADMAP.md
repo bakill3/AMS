@@ -52,6 +52,7 @@ and **blocked** mean what they say. PROGRESS.md has the running log.
 |---|---|
 | RFC 9162 Merkle log, signed tree head, inclusion and consistency proofs | done |
 | Client TOFU of the log key, own-entry audit | done |
+| Crypto inspector cross-checks the MLS tree with the log | done | Every leaf in the group inspector shows its Ed25519 key and whether the transparency log binds that key to that device for that account; a leaf the log never saw is flagged. The cipher view shows MLS rows as the server holds them (no sender, sealed tag) and the credential that decrypted them; members can compare a hash of the epoch's delivery key. |
 | Independent witnesses, gossip, client quorum | done | `src/Transparency/Witness.php`, `bin/ams transparency:witness`. Witnesses cosign heads they checked against their own copy and cross-check every other witness's signed claim against their own leaves, so a server that keeps one consistent history per witness is caught by the witnesses themselves. Clients pin the witness set on first use, alarm if a witness is dropped, and require a majority of pinned witnesses to have cosigned a prefix of the head. Nobody runs a public witness for this project yet. |
 | Device registration in the log | done (`type: device` entries; the audit keeps them apart from identity entries) |
 

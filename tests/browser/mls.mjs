@@ -186,9 +186,13 @@ await step('MLS inspector shows suite, epoch and every leaf', async () => {
   await bob.page.click('#key-chip');
   await bob.page.waitForSelector('.drawer strong:has-text("MLKEM768X25519")', { timeout: 15000 });
   const leaves = await bob.page.locator('.drawer .members .member').count();
+  // Every leaf's signature key is checked against the device binding in the transparency log.
+  await bob.page.waitForSelector('.drawer .member .fine:has-text("Transparency log #")', { timeout: 15000 });
+  const unlogged = await bob.page.locator('.drawer .member.unlogged').count();
   await bob.page.screenshot({ path: `${OUT}/mls-inspector.png` });
   await bob.page.keyboard.press('Escape');
   if (leaves < 4 + 3) throw new Error('expected 4 leaves + 3 members, saw ' + leaves);
+  if (unlogged) throw new Error(`${unlogged} leaves are not in the transparency log`);
 });
 
 await step('revoking the second device blocks sending until a member removes its leaf', async () => {

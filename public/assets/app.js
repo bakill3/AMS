@@ -149,6 +149,7 @@ function decode(env) {
       if (out.kind === 'message') {
         const who = out.sender?.split('/')[0] ?? null;
         msg.payload = out.payload;
+        msg.sender_leaf = out.sender ?? null;
         attributeMls(msg, who);
         Mls.remember(env.id, out.payload, env.conversation_id, who);
       } else if (out.kind === 'error') { msg.status = 'undecryptable'; msg.reason = out.error; }
@@ -604,6 +605,20 @@ function fillBubble(c, m, text, meta, media, cipher) {
   media.replaceChildren();
 
   if (cipher && m.ciphertext) {
+    if (m.version === 4) {
+      // One opaque MLS PrivateMessage: nonce, sender leaf and signature all sit inside the
+      // ciphertext. What the server stored next to it is shown as-is.
+      const stored = m.sender_id == null && m.kind === 'message'
+        ? `stored with no sender · sealed tag ${m.sealed_tag ? C.hex(C.unb64(m.sealed_tag)).slice(0, 16) : '?'}…`
+        : `stored with sender #${m.sender_id ?? '?'}${m.device_id != null ? ` · device row ${m.device_id}` : ''}`;
+      text.append(
+        h('span', { class: 'cipher-nonce' }, `MLS ${m.kind === 'message' ? 'PrivateMessage' : m.kind} · ${stored}`),
+        h('span', { class: 'cipher-body' }, m.ciphertext),
+        h('span', { class: 'cipher-sig' }, m.sender_leaf ? `credential ${m.sender_leaf} · AES-128-GCM under a one-time key · Ed25519 inside` : 'decrypts under this epoch\'s one-time key'),
+      );
+      meta.append(icon('lock'), ` ${m.bytes} B · epoch ${m.epoch} · padded`);
+      return;
+    }
     text.append(
       h('span', { class: 'cipher-nonce' }, `nonce ${C.hex(C.unb64(m.nonce))}`),
       h('span', { class: 'cipher-body' }, m.ciphertext),
@@ -1125,7 +1140,7 @@ async function runAudit() {
         problems.push(`${user.display_name}'s keys do not match the transparency log.`);
       }
     }
-    state.trust = { ok: problems.length === 0, size: result.size, problems, witnesses: result.witnesses, witnessTotal: result.witnessTotal, keys: state.trust.keys };
+    state.trust = { ok: problems.length === 0, size: result.size, problems, witnesses: result.witnesses, witnessTotal: result.witnessTotal, keys: state.trust.keys, bound: result.devices };
   } catch (e) {
     state.trust = { ...state.trust, ok: false, problems: [`Audit failed: ${e.message}`] };
   }
@@ -1305,16 +1320,29 @@ function openMlsDrawer(c) {
   const leaves = inTree ? Mls.membersOf(c) : [];
   const stale = c.stale_devices ?? [];
   const mine = Mls.deviceInfo();
+  // Each leaf's signature key is compared with the device binding the transparency log
+  // holds for that account. A leaf the log never saw means the server, or someone with
+  // the account's identity key, slipped a device into the tree without logging it.
+  const logged = (user, deviceId, signatureKey) => {
+    if (!user || !state.trust.bound) return null;
+    const bound = (state.trust.bound.get(user.id) ?? []).find((d) => d.deviceId === deviceId);
+    if (!bound) return { ok: false, text: 'not in the transparency log' };
+    if (bound.mlsSign !== signatureKey) return { ok: false, text: 'signature key differs from the log' };
+    return { ok: true, text: `log #${bound.index}${bound.revoked != null ? ` · revoked at #${bound.revoked}` : ''}` };
+  };
   const leafRow = (l) => {
     const [username, deviceId] = l.identity.split('/');
     const user = [...state.users.values()].find((u) => u.username === username);
     const bad = stale.find((d) => d.device_id === deviceId);
     const isMe = mine && deviceId === mine.device_id;
-    return h('div', { class: `member${bad ? ' stale' : ''}` },
-      h('span', { class: 'pillar-icon small' }, icon(bad ? 'alert' : 'key')),
+    const inLog = logged(user, deviceId, l.signatureKey);
+    const fp = C.hex(C.unb64(l.signatureKey)).slice(0, 16);
+    return h('div', { class: `member${bad ? ' stale' : ''}${inLog && !inLog.ok ? ' unlogged' : ''}` },
+      h('span', { class: 'pillar-icon small' }, icon(bad || (inLog && !inLog.ok) ? 'alert' : 'key')),
       h('div', { class: 'member-main' },
         h('strong', {}, `${user?.display_name ?? username}${isMe ? ' (this device)' : ''}`),
-        h('span', {}, `leaf #${l.index} · device ${deviceId.slice(0, 8)}${bad ? (bad.reason === 'revoked' ? ' · revoked, waiting to be removed' : ' · owner left, waiting to be removed') : ''}`)));
+        h('span', {}, `leaf #${l.index} · device ${deviceId.slice(0, 8)} · ed25519 ${fp}…${bad ? (bad.reason === 'revoked' ? ' · revoked, waiting to be removed' : ' · owner left, waiting to be removed') : ''}`),
+        inLog ? h('span', { class: `fine${inLog.ok ? '' : ' warn'}` }, inLog.ok ? `Transparency ${inLog.text}` : `Transparency: ${inLog.text}`) : null));
   };
   const actions = h('div', { class: 'actions' },
     h('button', {
@@ -1339,7 +1367,7 @@ function openMlsDrawer(c) {
       h('div', { class: 'fp-value' }, inTree ? C.hex(Mls.exportSecret(c, 'ams:fingerprint', 8)).replace(/(.{4})/g, '$1 ').trim() : 'not joined'),
       h('div', { class: 'fp-hint' }, 'Exported from the group epoch secret in your browser. Everyone in the same epoch sees the same value; the server never has it.'),
       h('div', { class: 'fp-hint' }, c.sealed
-        ? 'Sealed sender is on for this epoch: messages are posted with no session, and the server stores which group they belong to, not who wrote them.'
+        ? `Sealed sender is on for this epoch: messages are posted with no session, and the server stores which group they belong to, not who wrote them. Delivery key ${inTree ? C.hex(C.blake2b(Mls.exportSecret(c, 'ams:sealed-sender:v1', 32), 8)) : '?'} (hash; compare with another member).`
         : 'Sealed sender turns on with the first message of this epoch, when a member registers its delivery key.')),
     h('div', { class: 'source-card' },
       h('span', { class: 'pillar-icon' }, icon('shield')),

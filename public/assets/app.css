@@ -294,6 +294,7 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width:
 .key-chip.mls svg { color: var(--indigo); }
 .proto-tag { font-size: 10.5px; padding: 1px 5px; border-radius: 6px; background: rgba(129, 140, 248, 0.16); color: var(--indigo); }
 .member.stale { border-color: rgba(251, 191, 36, 0.4); }
+.member.unlogged { border-color: rgba(248, 113, 113, 0.5); }
 .fine.warn { color: var(--amber); }
 
 .cipher-toggle {
