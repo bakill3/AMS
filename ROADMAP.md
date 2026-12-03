@@ -44,6 +44,7 @@ and **blocked** mean what they say. PROGRESS.md has the running log.
 | Local CSPRNG always mixed in | done |
 | Other providers (quantum RNG, hardware), failover, health | done for ANU QRNG | `src/Entropy/FailoverSource.php` tries providers in order with a per-provider cooldown and keeps health in Redis; the entropy inspector shows it. `AnuQrngSource` adds the ANU Quantum Numbers API. ANU does not sign, so its bytes are mixed in, never enter the ledger, and the key is labelled unverified. No hardware provider. |
 | Independent ledger witnesses | planned (the transparency log has them, the entropy ledger does not) |
+| Verified entropy as a supplementary source for MLS groups | planned. MLS groups currently draw randomness from the browser CSPRNG through OpenMLS only; the signed noise seeds v3 keys. |
 | Live-provider validation | **outstanding**: no API key in this environment; verification is tested with fixtures only |
 
 ## 4. Key transparency
