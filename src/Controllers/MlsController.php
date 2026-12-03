@@ -79,7 +79,7 @@ final class MlsController extends Controller
             $request->input('title') === null ? null : $request->string('title'),
             $request->string('group_id'),
             $request->string('commit'),
-            self::welcomeMap($request->input('welcomes')),
+            self::welcomeMap($request->input('welcome'), $request->input('welcome_to')),
         );
 
         return Response::json($result, 201);
@@ -94,7 +94,7 @@ final class MlsController extends Controller
             $this->intParam($params, 'id'),
             (int) $request->input('epoch', 0),
             $request->string('commit'),
-            self::welcomeMap($request->input('welcomes')),
+            self::welcomeMap($request->input('welcome'), $request->input('welcome_to')),
             self::stringList($request->input('add_usernames')),
             self::stringList($request->input('remove_usernames')),
             self::intList($request->input('remove_devices')),
@@ -201,21 +201,27 @@ final class MlsController extends Controller
         return array_values(array_map(static fn (mixed $v): string => is_string($v) ? $v : throw new HttpError(422, 'Expected strings.'), $value));
     }
 
-    /** @return array<string, string> device row id => base64 welcome */
-    private static function welcomeMap(mixed $value): array
+    /**
+     * One Welcome covers every device added by a commit, so the client sends it once
+     * with the list of device rows it is for. A post-quantum Welcome runs to hundreds
+     * of kilobytes; repeating it per device made a large group a multi-megabyte request.
+     *
+     * @return array<int, string> device row id => base64 welcome
+     */
+    private static function welcomeMap(mixed $welcome, mixed $devices): array
     {
-        if ($value === null) {
+        if ($welcome === null && $devices === null) {
             return [];
         }
-        if (!is_array($value)) {
-            throw new HttpError(422, 'Expected a map of device id to welcome.');
+        if (!is_string($welcome) || !is_array($devices) || $devices === []) {
+            throw new HttpError(422, 'Expected a base64 welcome and the device ids it is for.');
         }
         $out = [];
-        foreach ($value as $deviceId => $welcome) {
-            if (!is_string($welcome)) {
-                throw new HttpError(422, 'Expected base64 welcomes.');
+        foreach ($devices as $deviceId) {
+            if (!is_int($deviceId) || $deviceId < 1) {
+                throw new HttpError(422, 'Device ids must be positive integers.');
             }
-            $out[(string) $deviceId] = $welcome;
+            $out[$deviceId] = $welcome;
         }
 
         return $out;

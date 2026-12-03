@@ -147,11 +147,11 @@ export async function create(kind, usernames, title) {
   const groupId = groupIdFor();
   client.createGroup(groupId);
   const { commit, welcome } = client.addMembers(groupId, packages.map((p) => p.key_package));
-  const welcomes = Object.fromEntries(packages.map((p) => [p.id, welcome]));
+  const welcomeTo = packages.map((p) => p.id);
   try {
     const result = await api('/api/mls/conversations', {
       method: 'POST',
-      body: { device_id: device.device_id, kind, usernames, title, group_id: groupId, commit, welcomes },
+      body: { device_id: device.device_id, kind, usernames, title, group_id: groupId, commit, welcome, welcome_to: welcomeTo },
     });
     client.mergePendingCommit(groupId);
     persist();
@@ -185,11 +185,10 @@ export async function commitMembership(c, { add = [], remove = [], removeDevices
   if (!commit) {
     ({ commit } = client.selfUpdate(groupId));
   }
-  const welcomes = welcome ? Object.fromEntries(packages.map((p) => [p.id, welcome])) : {};
   try {
     const result = await api(`/api/mls/conversations/${c.id}/commits`, {
       method: 'POST',
-      body: { device_id: device.device_id, epoch: c.current_epoch, commit, welcomes, add_usernames: add, remove_usernames: remove, remove_devices: removeDevices.map((d) => d.id) },
+      body: { device_id: device.device_id, epoch: c.current_epoch, commit, welcome, welcome_to: welcome ? packages.map((p) => p.id) : null, add_usernames: add, remove_usernames: remove, remove_devices: removeDevices.map((d) => d.id) },
     });
     client.mergePendingCommit(groupId);
     persist();
@@ -210,7 +209,7 @@ export async function addOwnDevice(c, row) {
   try {
     const result = await api(`/api/mls/conversations/${c.id}/commits`, {
       method: 'POST',
-      body: { device_id: device.device_id, epoch: c.current_epoch, commit, welcomes: { [row]: welcome }, add_usernames: [], remove_usernames: [] },
+      body: { device_id: device.device_id, epoch: c.current_epoch, commit, welcome, welcome_to: [row], add_usernames: [], remove_usernames: [] },
     });
     client.mergePendingCommit(groupId);
     persist();

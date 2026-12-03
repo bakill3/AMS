@@ -141,7 +141,7 @@ final class DeliveryService
      * commit as the first entry of the transcript.
      *
      * @param list<string>          $usernames
-     * @param array<string, string> $welcomes device row id => base64 Welcome
+     * @param array<int|string, string> $welcomes device row id => base64 Welcome
      * @return array<string, mixed>
      */
     public function create(int $userId, string $deviceId, string $kind, array $usernames, ?string $title, string $groupId, string $commit, array $welcomes): array
@@ -199,7 +199,7 @@ final class DeliveryService
     /**
      * Append a commit. Must be for the conversation's current epoch; advances it.
      *
-     * @param array<string, string> $welcomes device row id => base64 Welcome, for devices this commit adds
+     * @param array<int|string, string> $welcomes device row id => base64 Welcome, for devices this commit adds
      * @param list<string>          $addUsernames
      * @param list<string>          $removeUsernames
      * @param list<int>             $removeDevices  device row ids this commit drops from the tree
