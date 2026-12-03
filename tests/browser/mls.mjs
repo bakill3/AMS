@@ -13,7 +13,8 @@ const FIXTURE = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'docs'
 const browser = await chromium.launch({ executablePath: process.env.AMS_CHROME || undefined });
 const results = []; const errors = [];
 const ok = (n) => { results.push(`PASS ${n}`); console.log(`PASS ${n}`); };
-const fail = (n, e) => { results.push(`FAIL ${n}: ${e?.message ?? e}`); console.log(`FAIL ${n}: ${e?.message ?? e}`); };
+// Under GitHub Actions a failure is also an annotation, readable from the checks API.
+const fail = (n, e) => { const line = `FAIL ${n}: ${e?.message ?? e}`; results.push(line); console.log(line); if (process.env.GITHUB_ACTIONS) console.log(`::error title=mls::${line.split(String.fromCharCode(10)).join(" | ").slice(0, 900)}`); };
 const step = async (n, fn) => { try { await fn(); ok(n); } catch (e) { fail(n, e); } };
 async function session(label) {
   const ctx = await browser.newContext({ viewport: { width: 1280, height: 820 }, colorScheme: 'dark' });

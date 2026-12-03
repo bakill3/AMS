@@ -14,7 +14,8 @@ const browser = await chromium.launch({ executablePath: process.env.AMS_CHROME |
 const errors = [];
 const results = [];
 const ok = (name) => { results.push(`PASS ${name}`); console.log(`PASS ${name}`); };
-const fail = (name, e) => { results.push(`FAIL ${name}: ${e?.message ?? e}`); console.log(`FAIL ${name}: ${e?.message ?? e}`); };
+// Under GitHub Actions a failure is also an annotation, readable from the checks API.
+const fail = (name, e) => { const line = `FAIL ${name}: ${e?.message ?? e}`; results.push(line); console.log(line); if (process.env.GITHUB_ACTIONS) console.log(`::error title=epoch-keys::${line.split(String.fromCharCode(10)).join(" | ").slice(0, 900)}`); };
 
 async function session(label, viewport = { width: 1440, height: 900 }) {
   const ctx = await browser.newContext({ viewport, deviceScaleFactor: 1, colorScheme: 'dark' });
