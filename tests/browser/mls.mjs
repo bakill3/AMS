@@ -423,6 +423,36 @@ await step('replies, reactions, edits and deletions stay inside the ciphertext',
   await alice.page.screenshot({ path: `${OUT}/mls-replies.png` });
 });
 
+// Federation: a name@host address asks our server to fetch that person from theirs and
+// prove the keys against the other transparency log before the browser sees them.
+// AMS_PEER names a host that reaches an AMS server from where ours runs.
+await step('a remote address resolves to keys proven by the other transparency log', async () => {
+  const peer = process.env.AMS_PEER;
+  if (!peer) { console.log('SKIP federation: AMS_PEER unset'); return; }
+  // Focusing the box first lists people alice knows; the remote row replaces that list.
+  await alice.page.fill('#search', `bob@${peer}`);
+  await alice.page.waitForSelector(`#search-results .row-sub:text-is("@bob@${peer}"), #search-results #remote-error`, { timeout: 30000 });
+  const err = await alice.page.$('#remote-error');
+  if (err) throw new Error('lookup failed: ' + await err.textContent());
+  await alice.page.click(`#search-results .row:has(.row-sub:text-is("@bob@${peer}"))`);
+  await alice.page.waitForSelector('.drawer #remote-fp', { timeout: 15000 });
+  const fp = await alice.page.textContent('#remote-fp');
+  // The same number bob's own key gives in this server's log view.
+  const expected = await bob.page.evaluate(async () => {
+    const C = await import('/assets/crypto.js');
+    const { fpFormat } = await import('/assets/dom.js');
+    const me = await (await fetch('/api/me')).json();
+    return fpFormat(C.fingerprint(C.unb64(me.user.sign_public)));
+  });
+  if (fp !== expected) throw new Error(`remote fingerprint ${fp} differs from bob's own ${expected}`);
+  const devices = await alice.page.locator('.drawer .members .member').count();
+  if (devices < 1) throw new Error('no devices shown for the remote user');
+  await alice.page.screenshot({ path: `${OUT}/federation.png` });
+  await alice.page.keyboard.press('Escape');
+  await alice.page.fill('#search', '');
+  await alice.page.keyboard.press('Escape');
+});
+
 // Sealed-sender posts can go through a privacy relay that cannot read them. The server
 // lists the relays it suggests, signs the gate key with the log key, and the browser
 // seals each request to that key with a fresh reply key.

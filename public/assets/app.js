@@ -1480,9 +1480,60 @@ const userRow = (u, onclick, extra = null) => h('button', { class: 'row', type: 
   h('div', { class: 'row-main' }, h('span', { class: 'row-name' }, u.display_name), h('span', { class: 'row-sub' }, `@${u.username}`)),
   extra);
 
+const REMOTE_ADDRESS = /^@?([a-z0-9_]{3,24})@([a-z0-9.-]+(?::\d{1,5})?)$/i;
+
+/**
+ * `name@host` asks our server to fetch that person from theirs and prove the answer
+ * against the other transparency log. What comes back is shown for verification only;
+ * conversations across servers do not exist yet.
+ */
+async function lookupRemote(address) {
+  const { user, devices, log, host } = await api(`/api/federation/lookup?address=${encodeURIComponent(address)}`);
+  return { user, devices, log, server: host, address };
+}
+
+function openRemoteUser({ user, devices, log, server, address }) {
+  hideResults();
+  openDrawer(`${user.display_name} · ${server}`, [
+    h('div', { class: 'fp' },
+      h('div', { class: 'fp-label' }, `Safety number · ${address}`),
+      h('div', { class: 'fp-value', id: 'remote-fp' }, fpFormat(C.fingerprint(C.unb64(user.sign_public)))),
+      h('div', { class: 'fp-hint' }, `Proven by ${server}'s transparency log, which this server pinned on first contact and checks for consistency with what it saw before.`)),
+    h('div', { class: 'section-title' }, `Devices · ${devices.length}`),
+    devices.length ? h('div', { class: 'members' }, ...devices.map((d) => h('div', { class: 'member' },
+      h('span', { class: 'pillar-icon' }, icon('fingerprint')),
+      h('div', { class: 'member-main' }, h('strong', {}, d.label || 'Device'), h('span', { class: 'mono' }, `MLS ${fpFormat(C.fingerprint(C.unb64(d.mls_signature_public))).slice(0, 19)}`)))))
+      : h('p', { class: 'fine' }, 'No MLS device yet. They need to sign in once with a current browser.'),
+    kv([
+      ['Server', server],
+      ['Log size', String(log.tree_size)],
+      ['Log root', `${log.root_hash.slice(0, 16)}…`],
+    ]),
+    h('p', { class: 'fine' }, 'Conversations with people on other servers are not available yet. Compare this safety number with them in person to be ready when they are.'),
+  ]);
+}
+
 async function runSearch() {
   const q = els.search.value.trim();
   const seq = ++state.searchSeq;
+  const remote = q.match(REMOTE_ADDRESS);
+  if (remote) {
+    els.results.replaceChildren(h('div', { class: 'section-label' }, 'On another server'), h('div', { class: 'empty-note' }, `Asking ${remote[2].toLowerCase()}…`));
+    els.results.hidden = false;
+    let found;
+    try { found = await lookupRemote(`${remote[1]}@${remote[2]}`.toLowerCase()); } catch (e) {
+      if (seq !== state.searchSeq) return;
+      els.results.replaceChildren(h('div', { class: 'section-label' }, 'On another server'), h('div', { class: 'empty-note', id: 'remote-error' }, e.message));
+      return;
+    }
+    if (seq !== state.searchSeq) return;
+    els.results.replaceChildren(
+      h('div', { class: 'section-label' }, 'On another server'),
+      userRow({ ...found.user, username: found.address, id: 0, online: false }, () => openRemoteUser(found),
+        h('span', { class: 'row-sub', title: 'Keys proven by that server\'s transparency log' }, icon('tree'))),
+    );
+    return;
+  }
   let users;
   try { users = await searchUsers(q); } catch { return; }
   if (seq !== state.searchSeq || document.activeElement !== els.search) return;
@@ -1490,7 +1541,7 @@ async function runSearch() {
   els.results.replaceChildren(
     h('div', { class: 'section-label' }, q ? 'People' : 'People you know'),
     ...(rows.length ? rows : [h('div', { class: 'empty-note' }, q
-      ? `No one matches “${q}”. Type a full @username to find someone new; the server only sees a hash bucket.`
+      ? `No one matches “${q}”. Type a full @username to find someone new, or name@server for someone elsewhere; the server only sees a hash bucket.`
       : 'Nobody yet. Type a full @username to find someone.')]),
   );
   els.results.hidden = false;

@@ -7,6 +7,10 @@ x-app-env: &app-env
   DB_PASSWORD: ${DB_PASSWORD:-ams-local-dev}
   REDIS_HOST: redis
   RELAY_URLS: ${RELAY_URLS:-http://localhost:${RELAY_PORT:-8082}}
+  # Federation identity. The browser scenarios look a user up as name@proxy, which
+  # resolves to this same stack from inside the network.
+  AMS_HOST: ${AMS_HOST:-proxy}
+  FEDERATION_ALLOW_HTTP: ${FEDERATION_ALLOW_HTTP:-true}
   APP_KEY: ${APP_KEY:-}
   RANDOMORG_API_KEY: ${RANDOMORG_API_KEY:-}
   ENTROPY_REFILL_BYTES: ${ENTROPY_REFILL_BYTES:-1024}

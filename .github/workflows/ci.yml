@@ -147,6 +147,7 @@ jobs:
         working-directory: tests/browser
         env:
           AMS_URL: http://localhost:8080
+          AMS_PEER: proxy
         run: npm test
       - uses: actions/upload-artifact@v4
         if: always()

@@ -24,9 +24,12 @@ final class CurlTransport implements Transport
         foreach ($headers as $name => $value) {
             $lines[] = "{$name}: {$value}";
         }
+        // Setting POSTFIELDS at all turns the request into a POST, so only do it with a body.
+        if ($body !== '') {
+            curl_setopt($handle, CURLOPT_POSTFIELDS, $body);
+        }
         curl_setopt_array($handle, [
             CURLOPT_CUSTOMREQUEST => $verb === 'GET' ? null : $verb,
-            CURLOPT_POSTFIELDS => $body,
             CURLOPT_HTTPHEADER => $lines,
             CURLOPT_RETURNTRANSFER => true,
             CURLOPT_CONNECTTIMEOUT_MS => (int) ($this->timeoutSeconds * 1000),
