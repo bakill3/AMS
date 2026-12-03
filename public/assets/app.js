@@ -253,6 +253,8 @@ function upsert(c) {
   // The server counts every row as unread, cover rows included; this client knows
   // which of those it has already decrypted and dropped.
   if (existing?.coverUnread && typeof c.unread === 'number') c = { ...c, unread: Math.max(0, c.unread - existing.coverUnread) };
+  // A cover row must not move the conversation up the list or replace its preview.
+  if (existing?.last_message && c.last_message && Cover.isCover(decode(c.last_message).payload)) c = { ...c, last_message: existing.last_message };
   state.conversations.set(c.id, existing ? { ...existing, ...c } : c);
   if (existing && existing.protocol !== c.protocol) {
     // A v3 conversation moved onto MLS. Anything refused as a downgrade while this

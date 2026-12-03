@@ -267,7 +267,7 @@ await step('cover traffic adds stored rows that nobody sees as messages', async 
   const before = await newest(alice.page);
   const bobShown = await shown(bob.page);
   // Unread badges must not move: seeded messages Bob never opened stay unread, cover rows add nothing.
-  const badges = (page) => page.$$eval('.conversation-list .row', (els) => els.map((e) => e.querySelector('.badge')?.textContent ?? '').join(','));
+  const badges = (page) => page.$$eval('.conversation-list .row', (els) => els.map((e) => `${e.querySelector('.row-name')?.textContent}=${e.querySelector('.badge')?.textContent ?? ''}`).sort().join(','));
   const bobBadges = await badges(bob.page);
   // Record every failed post so a CI failure says why (the sealed path is rate limited).
   const failed = [];
