@@ -52,6 +52,26 @@ export function newIdentity() {
 }
 
 export const identityContext = (username) => `ams:identity:v2:${username}`;
+
+/*
+ * Account recovery. A 32-byte code is shown to the user once. Two keys come from it:
+ * one proves possession to the server, the other wraps the identity. The server sees a
+ * hash of the first and ciphertext under the second; the code itself never leaves the
+ * user's hands, so a recovery changes nothing about who can read messages.
+ */
+export const recoveryContext = (username) => `ams:recovery:v1:${username}`;
+export const newRecoveryCode = () => random(32);
+/** 64 hex characters in groups of four, easy to write down and to read back. */
+export const formatRecoveryCode = (bytes) => hex(bytes).toUpperCase().match(/.{4}/g).join('-');
+export function parseRecoveryCode(text) {
+  const clean = text.replace(/[^0-9a-fA-F]/g, '').toLowerCase();
+  if (clean.length !== 64) throw new Error('A recovery code has 64 letters and digits.');
+  return sodium.from_hex(clean);
+}
+export const recoveryKeys = (code) => ({
+  auth: blake2b(concat(utf8('ams:recovery-auth:v1:'), code), 32),
+  wrap: blake2b(concat(utf8('ams:recovery-wrap:v1:'), code), 32),
+});
 export const passkeyContext = (username) => `ams:identity-passkey:v2:${username}`;
 
 export function sealIdentity(boxSecret, signSecret, wrapKey, context) {

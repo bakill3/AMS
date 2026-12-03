@@ -29,6 +29,26 @@ receives the encrypted identity and opens it locally with `unlock_key`.
 
 The unlocked identity lives only in the tab's `sessionStorage`.
 
+**Recovery.** A user may create a recovery code: 32 random bytes shown once as 16 groups
+of 4 hex characters. The browser derives
+
+```
+recovery_auth = BLAKE2b-256("ams:recovery-auth:v1:" ‖ code)
+recovery_wrap = BLAKE2b-256("ams:recovery-wrap:v1:" ‖ code)
+wrapped       = nonce₂₄ ‖ XChaCha20-Poly1305(box_sk ‖ sign_sk, ad = "ams:recovery:v1:{username}", recovery_wrap)
+```
+
+and stores `SHA-256(recovery_auth)` and `wrapped` on the server (`POST /api/account/recovery`,
+one per account; posting again replaces it, `/api/account/recovery/delete` removes it). To
+recover, the browser posts `username, recovery_auth` to `/recover/start` and receives
+`wrapped`; unknown users, accounts without a code and wrong codes get the same answer, and
+the endpoint shares the login rate limit. It opens the identity, derives keys for a new
+password as at registration, and posts them with `recovery_auth` again to
+`/recover/finish`, which replaces `auth_hash`, the KDF parameters and `identity`. The
+public keys, the log entries, every device and every passkey are untouched, so the safety
+number does not change and no conversation is re-keyed. The server never holds the code
+or `recovery_wrap`; whoever holds the code holds the account.
+
 ### Finding people
 
 There is no server-side name search. People you already share a conversation with are

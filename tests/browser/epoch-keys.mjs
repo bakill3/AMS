@@ -239,5 +239,65 @@ await step('transparency page recomputes the Merkle root', async () => {
 
 console.log('\n' + results.filter((r) => r.startsWith('FAIL')).length + ' failures');
 console.log(errors.length ? `ERRORS:\n${errors.join('\n')}` : 'no console errors');
+// Account recovery: a code wraps the identity in the browser; proving it swaps the
+// password and nothing else, so the safety number and the history stay.
+await step('a recovery code resets the password and keeps the identity', async () => {
+  const D = await session('dave');
+  try { await recoveryFlow(D); } catch (e) {
+    console.log('recovery failed at', D.page.url(), '·', (await D.page.textContent('body').catch(() => '')).replace(/\s+/g, ' ').slice(0, 300));
+    await D.page.screenshot({ path: `${OUT}/recovery-fail.png` }).catch(() => {});
+    throw e;
+  }
+});
+async function recoveryFlow(D) {
+  await login(D.page, 'dave');
+  await D.page.click('#me-button');
+  await D.page.waitForSelector('.drawer #recovery-create', { timeout: 15000 });
+  const fpBefore = await D.page.textContent('.drawer .fp-value');
+  await D.page.click('#recovery-create');
+  await D.page.waitForSelector('#recovery-code', { timeout: 15000 });
+  const code = await D.page.textContent('#recovery-code');
+  if (!/^([0-9A-F]{4}-){15}[0-9A-F]{4}$/.test(code)) throw new Error(`unexpected code format: ${code}`);
+  await D.page.click('#recovery-saved');
+  await D.page.waitForSelector('#recovery-status:has-text("set up")', { timeout: 15000 });
+  await D.page.screenshot({ path: `${OUT}/recovery.png` });
+  await D.page.keyboard.press('Escape');
+  // Sign out, forget the password, recover with the code.
+  await D.page.evaluate(() => document.querySelector('#logout-form')?.requestSubmit());
+  await D.page.waitForURL('**/login**', { timeout: 15000 });
+  await D.page.goto(`${BASE}/recover`);
+  await D.page.fill('input[name=username]', 'dave');
+  await D.page.fill('input[name=recovery_code]', code.toLowerCase().replace(/-/g, ' '));
+  await D.page.fill('input[name=password]', 'a brand new passphrase');
+  await Promise.all([D.page.waitForURL('**/chat**', { timeout: 45000 }), D.page.click('#auth-submit')]);
+  await D.page.waitForSelector('.conversation-list .row', { timeout: 20000 });
+  await D.page.click('#me-button');
+  await D.page.waitForSelector('.drawer .fp-value', { timeout: 15000 });
+  const fpAfter = await D.page.textContent('.drawer .fp-value');
+  if (fpAfter !== fpBefore) throw new Error(`safety number changed: ${fpBefore} -> ${fpAfter}`);
+  await D.page.keyboard.press('Escape');
+  // The new password signs in; the old one does not; a wrong code is refused.
+  await D.page.evaluate(() => document.querySelector('#logout-form')?.requestSubmit());
+  await D.page.waitForURL('**/login**', { timeout: 15000 });
+  await D.page.fill('input[name=username]', 'dave');
+  await D.page.fill('input[name=password]', 'atmospheric');
+  await D.page.click('#auth-submit');
+  await D.page.waitForSelector('#auth-error:not([hidden])', { timeout: 30000 });
+  await D.page.fill('input[name=password]', 'a brand new passphrase');
+  await Promise.all([D.page.waitForURL('**/chat**', { timeout: 45000 }), D.page.click('#auth-submit')]);
+  await D.page.waitForSelector('#me-button', { timeout: 20000 });
+  await D.page.evaluate(() => document.querySelector('#logout-form')?.requestSubmit());
+  await D.page.waitForURL('**/login**', { timeout: 15000 });
+  await D.page.goto(`${BASE}/recover`);
+  await D.page.fill('input[name=username]', 'dave');
+  await D.page.fill('input[name=recovery_code]', code.replace(/A/g, 'B').replace(/^[0-9A-F]/, (c) => (c === '0' ? '1' : '0')));
+  await D.page.fill('input[name=password]', 'another new passphrase');
+  await D.page.click('#auth-submit');
+  await D.page.waitForSelector('#auth-error:not([hidden])', { timeout: 30000 });
+  const err = await D.page.textContent('#auth-error span');
+  if (!err.includes("don't match")) throw new Error(`unexpected error for a wrong code: ${err}`);
+  await D.ctx.close();
+}
+
 await browser.close();
 process.exit(results.some((r) => r.startsWith('FAIL')) ? 1 : 0);

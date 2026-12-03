@@ -5,6 +5,7 @@
  * @var string $csrf
  */
 $isLogin = $mode === 'login';
+$isRecover = $mode === 'recover';
 ?>
 <main class="auth">
     <section class="auth-hero">
@@ -47,8 +48,8 @@ $isLogin = $mode === 'login';
                 <span>AMS</span>
             </a>
 
-            <h2><?= $isLogin ? 'Welcome back' : 'Create your account' ?></h2>
-            <p class="muted"><?= $isLogin ? 'Your password unlocks your keys - in this browser only.' : 'Your keys are generated right here. Nobody else ever holds them.' ?></p>
+            <h2><?= $isLogin ? 'Welcome back' : ($isRecover ? 'Recover your account' : 'Create your account') ?></h2>
+            <p class="muted"><?= $isLogin ? 'Your password unlocks your keys - in this browser only.' : ($isRecover ? 'Your recovery code unwraps your keys here, in the browser. Then you choose a new password.' : 'Your keys are generated right here. Nobody else ever holds them.') ?></p>
 
             <div class="alert" role="alert" id="auth-error" hidden>
                 <svg viewBox="0 0 24 24"><path d="M12 9v4M12 17h.01"/><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/></svg>
@@ -61,22 +62,32 @@ $isLogin = $mode === 'login';
                        minlength="3" maxlength="24" pattern="[A-Za-z0-9_]{3,24}" autofocus>
             </label>
 
-            <?php if (!$isLogin): ?>
+            <?php if ($mode === 'register'): ?>
                 <label class="field">
                     <span>Display name <em>optional</em></span>
                     <input name="display_name" autocomplete="name" maxlength="48">
                 </label>
             <?php endif; ?>
 
+            <?php if ($isRecover): ?>
+                <label class="field">
+                    <span>Recovery code</span>
+                    <input name="recovery_code" autocomplete="off" autocapitalize="characters" spellcheck="false" required
+                           placeholder="XXXX-XXXX-XXXX-…" class="mono">
+                    <small class="hint">The 64-character code AMS showed you when you set up recovery.</small>
+                </label>
+            <?php endif; ?>
+
             <label class="field">
-                <span>Password</span>
+                <span><?= $isRecover ? 'New password' : 'Password' ?></span>
                 <input type="password" name="password" required minlength="<?= $isLogin ? 1 : 10 ?>"
                        autocomplete="<?= $isLogin ? 'current-password' : 'new-password' ?>">
-                <?php if (!$isLogin): ?><small class="hint">At least 10 characters. There is no reset: it is the only key to your messages.</small><?php endif; ?>
+                <?php if ($mode === 'register'): ?><small class="hint">At least 10 characters. Without a recovery code there is no reset: it is the only key to your messages.</small><?php endif; ?>
+                <?php if ($isRecover): ?><small class="hint">At least 10 characters. Your keys, devices and passkeys stay as they are.</small><?php endif; ?>
             </label>
 
             <button class="btn btn-primary btn-block" type="submit" id="auth-submit">
-                <span><?= $isLogin ? 'Unlock & sign in' : 'Generate keys & create account' ?></span>
+                <span><?= $isLogin ? 'Unlock & sign in' : ($isRecover ? 'Unwrap keys & set password' : 'Generate keys & create account') ?></span>
                 <svg viewBox="0 0 24 24"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>
             </button>
 
@@ -95,7 +106,9 @@ $isLogin = $mode === 'login';
 
             <p class="switch">
                 <?php if ($isLogin): ?>
-                    New here? <a href="/register">Create an account</a>
+                    New here? <a href="/register">Create an account</a> · <a href="/recover">Lost your password?</a>
+                <?php elseif ($isRecover): ?>
+                    Remembered it? <a href="/login">Sign in</a>
                 <?php else: ?>
                     Already have an account? <a href="/login">Sign in</a>
                 <?php endif; ?>

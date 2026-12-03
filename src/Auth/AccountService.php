@@ -106,6 +106,93 @@ final class AccountService
         return $this->users->verify(self::normalise($username), $authKey);
     }
 
+    /**
+     * Store a recovery key: the hash of a key that proves possession of the recovery code,
+     * and the identity wrapped under a second key derived from the same code. The code
+     * itself exists only on whatever the user wrote it on.
+     *
+     * @param array<string, mixed> $input
+     * @return array{enabled: bool, created_at: ?string}
+     */
+    public function setRecovery(int $userId, array $input): array
+    {
+        $this->users->saveRecovery(
+            $userId,
+            hash('sha256', self::bytes($input, 'recovery_auth', 32), true),
+            self::bytes($input, 'wrapped_identity', self::IDENTITY_BLOB_BYTES),
+        );
+
+        return $this->recoveryStatus($userId);
+    }
+
+    /** @return array{enabled: bool, created_at: ?string} */
+    public function recoveryStatus(int $userId): array
+    {
+        $at = $this->users->recoveryCreatedAt($userId);
+
+        return ['enabled' => $at !== null, 'created_at' => $at];
+    }
+
+    /** @return array{enabled: bool, created_at: ?string} */
+    public function removeRecovery(int $userId): array
+    {
+        $this->users->deleteRecovery($userId);
+
+        return $this->recoveryStatus($userId);
+    }
+
+    /**
+     * First half of a recovery: prove the code, get the wrapped identity back. Unknown
+     * usernames, accounts without a recovery key and wrong codes all fail the same way.
+     */
+    public function startRecovery(string $username, string $recoveryAuthB64): ?string
+    {
+        $row = $this->verifiedRecovery($username, $recoveryAuthB64);
+
+        return $row === null ? null : base64_encode($row['wrapped_identity']);
+    }
+
+    /**
+     * Second half: the browser opened the identity and sealed it under a new password.
+     * Public keys, log entries, devices and passkeys are untouched.
+     *
+     * @param array<string, mixed> $input
+     * @return array<string, mixed>|null the user, or null when the code does not match
+     */
+    public function finishRecovery(string $username, string $recoveryAuthB64, array $input): ?array
+    {
+        $row = $this->verifiedRecovery($username, $recoveryAuthB64);
+        if ($row === null) {
+            return null;
+        }
+        $ops = (int) ($input['kdf_ops'] ?? 0);
+        $mem = (int) ($input['kdf_mem'] ?? 0);
+        if ($ops < Protocol::KDF_OPS || $ops > 10 || $mem < Protocol::KDF_MEM || $mem > 512 * 1024 * 1024) {
+            throw new HttpError(422, 'Key-derivation parameters are too weak.');
+        }
+        $this->users->rotateCredentials(
+            $row['user_id'],
+            self::bytes($input, 'auth_key', 32),
+            self::bytes($input, 'kdf_salt', Protocol::SALT_BYTES),
+            $ops,
+            $mem,
+            self::bytes($input, 'identity_ciphertext', self::IDENTITY_BLOB_BYTES),
+        );
+
+        return $this->users->findById($row['user_id']);
+    }
+
+    /** @return array{user_id: int, auth_hash: string, wrapped_identity: string, created_at: string}|null */
+    private function verifiedRecovery(string $username, string $recoveryAuthB64): ?array
+    {
+        $auth = base64_decode($recoveryAuthB64, true);
+        $row = $this->users->recoveryByUsername(self::normalise($username));
+        $expected = $row === null ? hash('sha256', random_bytes(32), true) : $row['auth_hash'];
+        $ok = $auth !== false && strlen($auth) === 32 && hash_equals($expected, hash('sha256', $auth, true));
+
+        return $ok && $row !== null ? $row : null;
+    }
+
     /** @return array<string, mixed> what a browser needs to unlock this account's private keys */
     public function vaultFor(int $userId): array
     {

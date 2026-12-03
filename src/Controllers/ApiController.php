@@ -37,6 +37,21 @@ final class ApiController extends Controller
         }
     }
 
+    public function recoveryStatus(Request $request): Response
+    {
+        return Response::json(['recovery' => $this->app->accounts()->recoveryStatus($this->userId())]);
+    }
+
+    public function recoverySetup(Request $request): Response
+    {
+        return Response::json(['recovery' => $this->app->accounts()->setRecovery($this->userId(), $request->all())], 201);
+    }
+
+    public function recoveryRemove(Request $request): Response
+    {
+        return Response::json(['recovery' => $this->app->accounts()->removeRecovery($this->userId())]);
+    }
+
     public function discover(Request $request): Response
     {
         $me = $this->userId();

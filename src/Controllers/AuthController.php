@@ -28,6 +28,36 @@ final class AuthController extends Controller
         return Auth::id() !== null ? Response::redirect('/chat') : $this->page('register');
     }
 
+    public function showRecover(Request $request): Response
+    {
+        return Auth::id() !== null ? Response::redirect('/chat') : $this->page('recover');
+    }
+
+    /** Prove the recovery code; get the identity wrapped under the recovery key. */
+    public function recoverStart(Request $request): Response
+    {
+        $this->throttle('recover:' . $request->ip(), 10, 300, 'Too many attempts. Take a breath and try again in a few minutes.');
+        $wrapped = $this->app->accounts()->startRecovery($request->string('username'), $request->string('recovery_auth'));
+        if ($wrapped === null) {
+            throw new HttpError(422, "That username and recovery code don't match.");
+        }
+
+        return Response::json(['wrapped_identity' => $wrapped]);
+    }
+
+    /** Replace the password-derived credentials and sign in. */
+    public function recoverFinish(Request $request): Response
+    {
+        $this->throttle('recover:' . $request->ip(), 10, 300, 'Too many attempts. Take a breath and try again in a few minutes.');
+        $user = $this->app->accounts()->finishRecovery($request->string('username'), $request->string('recovery_auth'), $request->all());
+        if ($user === null) {
+            throw new HttpError(422, "That username and recovery code don't match.");
+        }
+        Auth::login($user['id']);
+
+        return Response::json(['user' => $user, 'csrf' => Csrf::token()]);
+    }
+
     public function params(Request $request): Response
     {
         $this->throttle('params:' . $request->ip(), 60, 300);
@@ -98,7 +128,7 @@ final class AuthController extends Controller
     private function page(string $mode): Response
     {
         return View::page('auth', [
-            'title' => ($mode === 'login' ? 'Sign in' : 'Create account') . ' · AMS',
+            'title' => ['login' => 'Sign in', 'register' => 'Create account', 'recover' => 'Recover your account'][$mode] . ' · AMS',
             'mode' => $mode,
             'demo' => Env::bool('SEED_DEMO'),
             'csrf' => Csrf::token(),

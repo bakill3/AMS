@@ -477,6 +477,9 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width:
    ========================================================================== */
 .head-actions { display: flex; align-items: center; gap: 6px; }
 .mono { font-family: var(--mono); font-size: 12px; overflow-wrap: anywhere; }
+.field input.mono { font-size: 14px; letter-spacing: 0.04em; }
+.modal-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 14px; }
+#recovery-code { user-select: all; letter-spacing: 0.06em; line-height: 1.7; }
 .fine { font-size: 12.5px; color: var(--faint); margin: 0; line-height: 1.55; }
 .center { text-align: center; }
 .ok-text { color: var(--ok); display: inline-flex; align-items: center; gap: 4px; font-weight: 650; }

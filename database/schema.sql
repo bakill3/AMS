@@ -274,3 +274,14 @@ CREATE TABLE IF NOT EXISTS federation_peers (
     first_seen_at   DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
     last_seen_at    DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- Account recovery. The browser derives two keys from a random recovery code it shows the
+-- user once: one proves possession to the server, the other wraps the identity. The server
+-- holds a hash of the first and the ciphertext under the second, and can open neither.
+CREATE TABLE IF NOT EXISTS recovery_keys (
+    user_id          INT UNSIGNED   NOT NULL PRIMARY KEY,
+    auth_hash        BINARY(32)     NOT NULL COMMENT 'SHA-256 of the client-derived recovery auth key',
+    wrapped_identity VARBINARY(255) NOT NULL COMMENT 'Private keys, encrypted in the browser under the recovery wrap key',
+    created_at       DATETIME(3)    NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    CONSTRAINT fk_recovery_user FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

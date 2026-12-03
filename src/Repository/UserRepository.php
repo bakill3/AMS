@@ -118,6 +118,48 @@ final class UserRepository
         return $this->findById((int) $row['id']);
     }
 
+    /**
+     * Replace the password-derived credentials after a recovery. The public keys, the
+     * log entries and every device stay: the identity is the same, only its wrapping changed.
+     */
+    public function rotateCredentials(int $id, #[\SensitiveParameter] string $authKey, string $salt, int $ops, int $mem, string $identityCiphertext): void
+    {
+        $this->pdo->prepare('UPDATE users SET auth_hash = ?, kdf_salt = ?, kdf_ops = ?, kdf_mem = ?, identity_ciphertext = ? WHERE id = ?')
+            ->execute([self::hash($authKey), $salt, $ops, $mem, $identityCiphertext, $id]);
+    }
+
+    public function saveRecovery(int $userId, string $authHash, string $wrappedIdentity): void
+    {
+        $this->pdo->prepare(
+            'INSERT INTO recovery_keys (user_id, auth_hash, wrapped_identity) VALUES (?, ?, ?)
+             ON DUPLICATE KEY UPDATE auth_hash = VALUES(auth_hash), wrapped_identity = VALUES(wrapped_identity), created_at = NOW(3)'
+        )->execute([$userId, $authHash, $wrappedIdentity]);
+    }
+
+    public function deleteRecovery(int $userId): void
+    {
+        $this->pdo->prepare('DELETE FROM recovery_keys WHERE user_id = ?')->execute([$userId]);
+    }
+
+    /** @return array{user_id: int, auth_hash: string, wrapped_identity: string, created_at: string}|null */
+    public function recoveryByUsername(string $username): ?array
+    {
+        $stmt = $this->pdo->prepare('SELECT r.user_id, r.auth_hash, r.wrapped_identity, r.created_at FROM recovery_keys r JOIN users u ON u.id = r.user_id WHERE u.username = ?');
+        $stmt->execute([$username]);
+        $row = $stmt->fetch();
+
+        return $row === false ? null : ['user_id' => (int) $row['user_id'], 'auth_hash' => (string) $row['auth_hash'], 'wrapped_identity' => (string) $row['wrapped_identity'], 'created_at' => (string) $row['created_at']];
+    }
+
+    public function recoveryCreatedAt(int $userId): ?string
+    {
+        $stmt = $this->pdo->prepare('SELECT created_at FROM recovery_keys WHERE user_id = ?');
+        $stmt->execute([$userId]);
+        $value = $stmt->fetchColumn();
+
+        return $value === false ? null : (string) $value;
+    }
+
     /** @return array{identity_ciphertext: string, kdf_salt: string, kdf_ops: int, kdf_mem: int}|null */
     public function vault(int $id): ?array
     {

@@ -1843,6 +1843,7 @@ function openKeyDrawer() {
 async function openSettings() {
   const safety = C.safetyNumber(state.identity.signPublic, state.identity.boxPublic);
   const passkeyList = h('div', { class: 'members' }, h('span', { class: 'fine' }, 'Loading…'));
+  const recoveryBox = h('div', { class: 'members' }, h('span', { class: 'fine' }, 'Loading…'));
   const deviceList = h('div', { class: 'members' }, h('span', { class: 'fine' }, 'Loading…'));
   const addPasskey = h('button', { class: 'btn btn-ghost btn-block', type: 'button', onclick: registerPasskey }, icon('passkey'), 'Add a passkey');
   if (!Passkeys.supported()) { addPasskey.disabled = true; addPasskey.lastChild.textContent = 'Passkeys are not supported in this browser'; }
@@ -1856,6 +1857,8 @@ async function openSettings() {
     passkeyList,
     addPasskey,
     h('p', { class: 'fine' }, 'With the WebAuthn PRF extension, a passkey both signs you in and unlocks your end-to-end keys - no password needed.'),
+    h('div', { class: 'section-title' }, 'Recovery'),
+    recoveryBox,
     h('div', { class: 'section-title' }, 'Devices'),
     deviceList,
     h('p', { class: 'fine' }, 'Each device holds its own MLS signature key, bound to your account key and recorded in the transparency log. A device you do not recognise means someone holds your identity key: revoke it and change your password.'),
@@ -1894,6 +1897,50 @@ async function openSettings() {
     renderPasskeys(passkeyList, passkeys);
   } catch (e) { passkeyList.replaceChildren(h('span', { class: 'fine' }, e.message)); }
   renderDevices(deviceList).catch((e) => deviceList.replaceChildren(h('span', { class: 'fine' }, e.message)));
+  api('/api/account/recovery').then(({ recovery }) => renderRecovery(recoveryBox, recovery)).catch((e) => recoveryBox.replaceChildren(h('span', { class: 'fine' }, e.message)));
+}
+
+function renderRecovery(box, recovery) {
+  const when = recovery.created_at ? dateTimeFmt.format(new Date(`${recovery.created_at}Z`.replace(' ', 'T'))) : null;
+  box.replaceChildren(
+    h('div', { class: 'member', id: 'recovery-status' },
+      h('span', { class: 'pillar-icon small' }, icon('key')),
+      h('div', { class: 'member-main' },
+        h('strong', {}, recovery.enabled ? 'Recovery code set up' : 'No recovery code'),
+        h('span', {}, recovery.enabled ? `Created ${when}. Anyone holding the code can reset your password and read your messages; keep it offline.` : 'Without one, a forgotten password means the messages are gone. The code wraps your keys here in the browser; the server cannot use it.')),
+      recovery.enabled ? h('button', {
+        class: 'icon-btn', type: 'button', title: 'Remove the recovery code', id: 'recovery-remove',
+        onclick: async () => {
+          if (!confirm('Remove the recovery code? A forgotten password can then not be reset.')) return;
+          try { const { recovery: r } = await api('/api/account/recovery/delete', { method: 'POST', body: {} }); renderRecovery(box, r); toast('Recovery code removed.', 'ok'); } catch (e) { toast(e.message); }
+        },
+      }, icon('trash')) : null),
+    h('button', { class: 'btn btn-ghost btn-block', type: 'button', id: 'recovery-create', onclick: () => createRecoveryCode(box) }, icon('key'), recovery.enabled ? 'Replace the recovery code' : 'Create a recovery code'),
+  );
+}
+
+/** Make a code, wrap the identity under it, store the wrapped copy, and show the code exactly once. */
+async function createRecoveryCode(box) {
+  const code = C.newRecoveryCode();
+  const rk = C.recoveryKeys(code);
+  try {
+    const { recovery } = await api('/api/account/recovery', {
+      method: 'POST',
+      body: {
+        recovery_auth: C.b64(rk.auth),
+        wrapped_identity: C.b64(C.sealIdentity(state.identity.boxSecret, state.identity.signSecret, rk.wrap, C.recoveryContext(me.username))),
+      },
+    });
+    renderRecovery(box, recovery);
+  } catch (e) { toast(e.message); return; }
+  const text = C.formatRecoveryCode(code);
+  openModal('Your recovery code', [
+    h('p', { class: 'muted' }, 'Write it down and keep it away from this device. It is shown once; AMS keeps only an encrypted copy of your keys that this code opens.'),
+    h('div', { class: 'fp' }, h('div', { class: 'fp-value', id: 'recovery-code' }, text)),
+    h('div', { class: 'modal-actions' },
+      h('button', { class: 'btn btn-ghost', type: 'button', onclick: async () => { try { await navigator.clipboard.writeText(text); toast('Copied. Paste it somewhere safe, then clear the clipboard.', 'ok'); } catch { toast('Copy failed; write it down instead.'); } } }, 'Copy'),
+      h('button', { class: 'btn btn-primary', type: 'button', id: 'recovery-saved', onclick: closeModal }, 'I have written it down')),
+  ]);
 }
 
 async function renderDevices(container) {

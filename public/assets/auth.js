@@ -78,16 +78,51 @@ async function register(username, displayName, password) {
   Vault.save(result.user, identity);
 }
 
+/**
+ * Recovery: prove the code, open the identity it wraps, seal it again under a new
+ * password. The server swaps the password-derived credentials and nothing else.
+ */
+async function recover(username, codeText, password) {
+  if (password.length < 10) throw new Error('Use a new password with at least 10 characters.');
+  const code = C.parseRecoveryCode(codeText);
+  const rk = C.recoveryKeys(code);
+  busy(true, 'Proving your recovery code…');
+  const { wrapped_identity: wrapped } = await api('/recover/start', { method: 'POST', body: { username, recovery_auth: C.b64(rk.auth) }, redirectOn401: false });
+  busy(true, 'Unwrapping your private keys…');
+  const identity = C.openIdentity(C.unb64(wrapped), rk.wrap, C.recoveryContext(username));
+  busy(true, 'Deriving keys for the new password with Argon2id (64 MiB)…');
+  await paint();
+  const salt = C.random(16);
+  const keys = C.deriveKeys(password, salt);
+  busy(true, 'Sealing your keys under the new password…');
+  const result = await api('/recover/finish', {
+    method: 'POST',
+    redirectOn401: false,
+    body: {
+      username,
+      recovery_auth: C.b64(rk.auth),
+      auth_key: C.b64(keys.auth),
+      kdf_salt: C.b64(salt),
+      kdf_ops: C.KDF_OPS,
+      kdf_mem: C.KDF_MEM,
+      identity_ciphertext: C.b64(C.sealIdentity(identity.boxSecret, identity.signSecret, keys.unlock, C.identityContext(username))),
+    },
+  });
+  setCsrf(result.csrf);
+  Vault.save(result.user, identity);
+}
+
 form.addEventListener('submit', async (event) => {
   event.preventDefault();
   errorBox.hidden = true;
   const username = form.elements.username.value.trim().toLowerCase();
   const password = form.elements.password.value;
-  if (!username || !password) return show('Enter your username and password.');
+  if (!username || !password) return show(mode === 'recover' ? 'Enter your username, recovery code and a new password.' : 'Enter your username and password.');
 
   try {
     await C.ready();
     if (mode === 'login') await login(username, password);
+    else if (mode === 'recover') await recover(username, form.elements.recovery_code.value, password);
     else await register(username, form.elements.display_name?.value.trim() ?? '', password);
     busy(true, 'Done. Opening AMS…');
     location.href = '/chat';

@@ -30,6 +30,8 @@ been independently audited.
 - Tor hidden service profile with `Onion-Location`.
 - Replies with quotes, six-emoji reactions, edits and deletions, all inside
   the encrypted payload so the server stores indistinguishable rows.
+- Account recovery with an offline code that wraps the identity in the browser;
+  the server stores a hash and a ciphertext it cannot open.
 - Federated identity: `/.well-known/ams` server document signed by the log key,
   signed server-to-server requests with pinned keys, and `name@host` lookups
   verified against the remote transparency log (head, inclusion and
@@ -56,7 +58,7 @@ been independently audited.
 - Post-quantum signatures once OpenMLS ships registered code points
   ([docs/PQ-AUTH.md](docs/PQ-AUTH.md)); a policy pushed to clients mid-session
   rather than on the next sign-in.
-- Encrypted account recovery and device sync without an open session.
+- Device sync without an open session.
 - Anonymous delivery queues; relaying of fetches as well as posts.
 - Cross-server conversations (store-and-forward of MLS messages and Welcomes
   between servers) and identity portability.

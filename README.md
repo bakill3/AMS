@@ -53,7 +53,9 @@ Signatures stay Ed25519, so authentication is classical ([docs/PQ-AUTH.md](docs/
 
 **Across servers.** A server with `AMS_HOST` set publishes a signed server document and answers signed requests from other servers. Looking up `name@other.server` fetches that user's keys and devices together with the other log's head, inclusion proofs and a consistency proof; the asking server pins the other log's key on first contact and refuses anything the log does not vouch for. Conversations between servers are not implemented yet.
 
-**Not implemented.** Cross-server conversations, encrypted account recovery, forwarding, mentions, disappearing messages, calls, on-device AI, reproducible wasm builds and signed releases. AMS has not been independently audited.
+**If the password is lost.** A recovery code, created in Settings and shown once, wraps the keys in the browser. Proving it sets a new password and changes nothing else: same keys, same devices, same passkeys, same safety number. The server holds a hash and a ciphertext it cannot open.
+
+**Not implemented.** Cross-server conversations, forwarding, mentions, disappearing messages, calls, on-device AI, reproducible wasm builds and signed releases. AMS has not been independently audited.
 
 <img src="docs/brand/divider.svg" width="100%" alt="">
 

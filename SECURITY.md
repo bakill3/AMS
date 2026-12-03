@@ -11,6 +11,7 @@ safety depends on it; use [Signal](https://signal.org) for that.
 | The server operator reading messages | ✅ | Messages are encrypted and signed in the browser. The server stores ciphertext only. |
 | A database dump or stolen backup | ✅ | Only ciphertext, sealed keys and password-encrypted identities. |
 | A stolen password hash | ✅ | The server never sees the password; it stores an Argon2id hash of a derived key. |
+| A forgotten password | ✅ (opt-in) | A recovery code created in the browser wraps the keys; the server stores only a hash of a derived key and the wrapped copy. Whoever holds the code holds the account. |
 | Forged messages, or messages moved between chats | ✅ | Ed25519 signatures plus associated data bind each message to conversation, epoch and sender. The server and every recipient verify them. |
 | Replayed, dropped or reordered messages | ✅ (detected) | A per-sender counter inside the signed data. The server refuses a counter that is not the next one; recipients flag a repeat or a gap. |
 | A malicious server swapping in its own public key | ✅ (detectable) | Key transparency: clients only encrypt to keys in an append-only, signed Merkle log, and audit their own entries. Safety numbers allow out-of-band checks. |

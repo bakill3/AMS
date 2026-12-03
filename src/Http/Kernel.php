@@ -35,6 +35,7 @@ final class Kernel
             ->get('/', [ChatController::class, 'home'])
             ->get('/login', [AuthController::class, 'showLogin'])
             ->get('/register', [AuthController::class, 'showRegister'])
+            ->get('/recover', [AuthController::class, 'showRecover'])
             ->get('/chat', [ChatController::class, 'show'], $auth)
             ->get('/ledger', [PublicController::class, 'ledgerPage'], $public)
             ->get('/transparency', [PublicController::class, 'transparencyPage'], $public)
@@ -43,6 +44,8 @@ final class Kernel
             ->get('/api/auth/params', [AuthController::class, 'params'])
             ->post('/login', [AuthController::class, 'login'])
             ->post('/register', [AuthController::class, 'register'])
+            ->post('/recover/start', [AuthController::class, 'recoverStart'])
+            ->post('/recover/finish', [AuthController::class, 'recoverFinish'])
             ->post('/logout', [AuthController::class, 'logout'])
             ->post('/passkeys/login/options', [AuthController::class, 'passkeyLoginOptions'])
             ->post('/passkeys/login', [AuthController::class, 'passkeyLogin'])
@@ -56,6 +59,9 @@ final class Kernel
 
             // App
             ->get('/api/me', [ApiController::class, 'me'], $auth)
+            ->get('/api/account/recovery', [ApiController::class, 'recoveryStatus'], $auth)
+            ->post('/api/account/recovery', [ApiController::class, 'recoverySetup'], $auth)
+            ->post('/api/account/recovery/delete', [ApiController::class, 'recoveryRemove'], $auth)
             ->get('/api/users/discover', [ApiController::class, 'discover'], $auth)
             ->get('/api/presence', [ApiController::class, 'presence'], $auth)
             ->get('/api/entropy', [ApiController::class, 'entropy'], $auth)
