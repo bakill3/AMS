@@ -160,6 +160,8 @@ await step('passkey registration with PRF-wrapped identity', async () => {
   await A.page.keyboard.press('Escape');
 });
 await step('passkey sign-in unlocks keys without password', async () => {
+  await A.page.keyboard.press('Escape'); // the settings drawer from the previous step may still be closing
+  await A.page.waitForSelector('#scrim', { state: 'hidden', timeout: 5000 }).catch(() => {});
   await A.page.click('#logout-form button');
   await A.page.waitForURL('**/login**');
   await A.page.click('#passkey-login');
