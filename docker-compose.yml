@@ -51,6 +51,23 @@ services:
     restart: unless-stopped
 
   # Async Server-Sent Events: one PHP process, thousands of connections.
+  # A second AMS identity on the same database, so the browser scenarios can look a
+  # user up across servers (name@peer) and verify the answer against a transparency
+  # log reached over the network. Not needed outside tests.
+  peer:
+    image: ams:latest
+    environment:
+      <<: *app-env
+      AMS_HOST: peer
+    volumes:
+      - storage:/var/www/html/storage
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
   realtime:
     build:
       context: .

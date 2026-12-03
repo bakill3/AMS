@@ -208,7 +208,10 @@ await step('revoking the second device blocks sending until a member removes its
   let clicked = false;
   for (let i = 0; i < n && !clicked; i++) {
     const t = await rows.nth(i).textContent();
-    if (t.includes(secondId.slice(0, 8)) && !t.includes('(this one)')) { await rows.nth(i).locator('button').click(); clicked = true; }
+    if (t.includes(secondId.slice(0, 8)) && !t.includes('(this one)')) {
+      await Promise.all([alice.page.waitForResponse((r) => r.url().includes('/revoke') && r.request().method() === 'POST', { timeout: 15000 }), rows.nth(i).locator('button').click()]);
+      clicked = true;
+    }
   }
   if (!clicked) throw new Error('second device not listed for revocation');
   await alice.page.keyboard.press('Escape');

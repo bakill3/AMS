@@ -498,17 +498,27 @@ final class DeliveryService
     public function revokeDevice(int $userId, string $deviceId): array
     {
         $device = $this->devices->find($userId, $deviceId);
-        if ($device === null || !$this->devices->revoke($userId, $deviceId)) {
+        if ($device === null) {
             throw new HttpError(404, 'Device not found.');
         }
         $user = $this->users->findById($userId) ?? throw new HttpError(401, 'Unknown user.');
-        $this->devices->discardUnclaimed($device['id']);
-        $this->conversations->deleteWelcomesForDevice($device['id']);
-        $this->log->appendDeviceRevocation($userId, $user['username'], $deviceId);
+        // One transaction: nobody may see the device revoked while its groups are not yet
+        // flagged, or a member could post into a group the revoked leaf still reads.
+        $affected = $this->conversations->transaction(function () use ($userId, $deviceId, $device, $user): array {
+            if (!$this->devices->revoke($userId, $deviceId)) {
+                throw new HttpError(404, 'Device not found.');
+            }
+            $this->devices->discardUnclaimed($device['id']);
+            $this->conversations->deleteWelcomesForDevice($device['id']);
+            $this->log->appendDeviceRevocation($userId, $user['username'], $deviceId);
+            $affected = $this->conversations->conversationsOfDevice($device['id']);
+            foreach ($affected as $conversationId) {
+                $this->conversations->setRotationRequired($conversationId, true);
+            }
 
-        $affected = $this->conversations->conversationsOfDevice($device['id']);
+            return $affected;
+        });
         foreach ($affected as $conversationId) {
-            $this->conversations->setRotationRequired($conversationId, true);
             $this->events->publish($this->conversations->memberIds($conversationId), 'conversation.updated', ['conversation_id' => $conversationId]);
         }
         $this->events->publish([$userId], 'device.revoked', ['device' => ['id' => $device['id'], 'device_id' => $deviceId]]);
