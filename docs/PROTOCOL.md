@@ -127,6 +127,26 @@ ciphertext = XChaCha20-Poly1305(padded, ad, nonce₂₄, key)
 signature  = Ed25519.sign(sender.sign_sk, "ams:sig:v3:{conversation_id}:{epoch}:{sender_id}:{counter}:" ‖ nonce ‖ ciphertext)
 ```
 
+`id` is 8 random bytes in hex chosen by the sender; it is how other payloads refer to
+this one. A payload may also carry one of:
+
+```
+reply: {id, who, text}      quotes payload `id`; `who` and a 140-char excerpt let the
+                            reply render where the original is not loaded
+react: {to, emoji, on}      adds (on: true) or removes (on: false) one of six emoji on
+                            payload `to`; the newest row per (emoji, sender) wins
+edit:  {of}                 with `text`: replaces the text of payload `of`
+del:   {of}                 removes the text and attachments of payload `of`
+```
+
+`react`, `edit` and `del` payloads are control payloads: a client applies them to the
+message they name and never shows them as messages. An edit or deletion is honoured only
+when its sender is the sender of the original, as established by the signature (v3) or
+the credential or sealed-sender tag (MLS); a reaction is honoured from any member. The
+server stores each as one more padded row and cannot tell a reaction from a message.
+Deleting cannot reach a copy another device already decrypted, and the attachment's
+ciphertext stays on the server until the conversation is deleted.
+
 The server verifies the signature against the sender's registered Ed25519 key and
 rejects anything else, then stores and relays `{version, counter, nonce, ciphertext,
 signature}`. Recipients verify the signature again before decrypting. The associated

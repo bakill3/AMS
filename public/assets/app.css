@@ -340,6 +340,35 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width:
 .msg.tampered .bubble { background: rgba(251, 113, 133, 0.1); border: 1px solid rgba(251, 113, 133, 0.45); color: #fecdd3; font-style: italic; }
 
 .seen { font-size: 11.5px; color: var(--faint); margin: 3px 4px 0; display: inline-flex; align-items: center; gap: 4px; }
+
+/* Replies, reactions, edits */
+.msg { position: relative; }
+.quote { display: flex; flex-direction: column; gap: 1px; width: 100%; text-align: left; margin: -2px 0 7px; padding: 6px 10px; border: 0; border-left: 3px solid var(--teal); border-radius: 8px; background: rgba(7, 10, 18, 0.35); color: inherit; font: inherit; font-size: 12.5px; cursor: pointer; white-space: normal; }
+.msg.peer .quote { background: rgba(148, 163, 184, 0.08); }
+.quote strong { font-size: 11.5px; color: var(--teal); }
+.msg.me .quote strong { color: #ccfbf1; }
+.quote span { opacity: 0.8; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.msg.flash .bubble { animation: flash 1.2s var(--ease); }
+@keyframes flash { 0%, 40% { box-shadow: 0 0 0 3px rgba(94, 234, 212, 0.55); } 100% { box-shadow: none; } }
+.msg.deleted .bubble { background: transparent; border: 1px dashed var(--line-strong); color: var(--muted); font-style: italic; box-shadow: none; }
+.edited { opacity: 0.9; }
+.reactions { display: flex; flex-wrap: wrap; gap: 4px; margin: -8px 6px 0; position: relative; z-index: 1; }
+.msg.me .reactions { justify-content: flex-end; }
+.reaction { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--line-strong); background: var(--panel-solid); color: var(--text); font: inherit; font-size: 13px; cursor: pointer; }
+.reaction.mine { border-color: var(--teal); background: rgba(94, 234, 212, 0.14); }
+.reaction small { font-size: 11px; color: var(--muted); }
+.msg-actions { position: absolute; top: -14px; display: flex; gap: 2px; padding: 3px; border-radius: 12px; border: 1px solid var(--line-strong); background: var(--panel-solid); box-shadow: 0 10px 30px -14px rgba(0, 0, 0, 0.8); opacity: 0; pointer-events: none; transition: opacity 0.15s; z-index: 2; }
+.msg.peer .msg-actions { left: 8px; }
+.msg.me .msg-actions { right: 8px; }
+.msg:hover .msg-actions, .msg:focus-within .msg-actions { opacity: 1; pointer-events: auto; }
+.msg-actions .act { border: 0; background: none; color: var(--muted); font: inherit; font-size: 15px; line-height: 1; width: 28px; height: 28px; display: grid; place-items: center; border-radius: 8px; cursor: pointer; }
+.msg-actions .act:hover { background: rgba(148, 163, 184, 0.14); color: var(--text); }
+.msg-actions .act.danger:hover { color: var(--danger); }
+.msg-actions .act svg { width: 15px; height: 15px; }
+.tray-chip.context { border-color: rgba(129, 140, 248, 0.4); background: rgba(129, 140, 248, 0.1); color: #e0e7ff; max-width: 100%; }
+.tray-chip.context > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.attach-tray { display: flex; flex-wrap: wrap; gap: 6px; }
+.messages.cipher .msg-actions, .messages.cipher .reactions, .messages.cipher .quote { display: none; }
 .seen svg { width: 13px; height: 13px; color: var(--teal); }
 
 /* Cipher view */

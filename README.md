@@ -45,11 +45,13 @@ Signatures stay Ed25519, so authentication is classical ([docs/PQ-AUTH.md](docs/
 
 **Which suite.** The server publishes a signed, versioned list of allowed, preferred and deprecated MLS ciphersuites. Browsers pin the version so the list can only tighten, publish key packages on the preferred suite, and re-key a group on a deprecated suite before the next message. Three suites are compiled in; the hybrid ML-KEM-768 + X25519 one with AES-128-GCM is the default.
 
+**Inside the ciphertext.** Replies quote the original, six emoji react, and the sender can edit or delete a message. Each of these is one more padded row to the server, which cannot tell a reaction from a message.
+
 **Through a relay.** A sealed post can travel through a privacy relay somebody else runs ([relay/](relay/)). The request is sealed to a server key signed by the transparency log, the answer is sealed to a one-time key the browser put inside, so the relay reads nothing and the server never sees the browser's address. Chosen per browser in Settings.
 
 **The older protocol, still supported.** Conversations created before MLS, or with someone who has no device yet, use the v3 design: one key per epoch, seeded from signed noise and rotated whenever someone joins or leaves. A conversation is pinned to its protocol, and both sides refuse mixed envelopes. v3 has no post-quantum protection, no per-message forward secrecy and no sealed sender. A v3 conversation can be upgraded in place from its key panel once every member has a device; the old messages stay readable and keep their v3 properties.
 
-**Not implemented.** Federation, encrypted account recovery, replies, reactions and the other messaging features, calls, on-device AI, reproducible wasm builds and signed releases. AMS has not been independently audited.
+**Not implemented.** Federation, encrypted account recovery, forwarding, mentions, disappearing messages, calls, on-device AI, reproducible wasm builds and signed releases. AMS has not been independently audited.
 
 <img src="docs/brand/divider.svg" width="100%" alt="">
 

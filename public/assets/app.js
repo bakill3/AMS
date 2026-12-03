@@ -74,9 +74,71 @@ const sameSender = (a, b) => (a.sender_id ?? a.sender_name) === (b.sender_id ?? 
 const userIdByName = (username) => [...state.users.values()].find((u) => u.username === username)?.id ?? null;
 
 function thread(id) {
-  if (!state.threads.has(id)) state.threads.set(id, { messages: [], pending: [], ids: new Set(), loaded: false, hasMore: false, loading: false });
+  if (!state.threads.has(id)) state.threads.set(id, { messages: [], pending: [], ids: new Set(), byPid: new Map(), orphans: new Map(), loaded: false, hasMore: false, loading: false });
   return state.threads.get(id);
 }
+
+/* -------------------------------------------------------------------------- */
+/* Replies, reactions, edits and deletions                                      */
+/*                                                                            */
+/* All of it travels inside the encrypted payload, keyed by the payload id the  */
+/* sender chose, so the server stores one more opaque row and learns nothing.  */
+/* A payload with `react`, `edit` or `del` is a control payload: it changes the */
+/* message it points at and is never shown as a message itself. Edits and      */
+/* deletions are honoured only from the original sender; reactions from anyone */
+/* in the group. Each control row carries the server's id, so a late page of   */
+/* history cannot undo a newer state.                                          */
+/* -------------------------------------------------------------------------- */
+
+const REACTIONS = ['👍', '❤️', '😂', '😮', '😢', '🔥'];
+const isControl = (p) => !!(p && (p.react || p.edit || p.del));
+const controlTarget = (p) => p.react?.to ?? p.edit?.of ?? p.del?.of ?? null;
+
+/** Apply one control message to its target, or park it until the target arrives. Returns true if it was a control message. */
+function absorb(t, msg) {
+  const p = msg.payload;
+  if (!isControl(p)) return false;
+  const pid = controlTarget(p);
+  if (typeof pid !== 'string') return true;
+  const target = t.byPid.get(pid);
+  if (!target) {
+    if (!t.orphans.has(pid)) t.orphans.set(pid, []);
+    t.orphans.get(pid).push(msg);
+    return true;
+  }
+  const same = (target.sender_id ?? target.sender_name) === (msg.sender_id ?? msg.sender_name) && (target.sender_id != null || target.sender_name != null);
+  if (p.react && typeof p.react.emoji === 'string' && REACTIONS.includes(p.react.emoji)) {
+    target.reactions ??= new Map();
+    const who = msg.sender_id ?? msg.sender_name ?? '?';
+    const perEmoji = target.reactions.get(p.react.emoji) ?? new Map();
+    const prev = perEmoji.get(who);
+    if (!prev || prev.id < msg.id) perEmoji.set(who, { on: p.react.on !== false, id: msg.id });
+    target.reactions.set(p.react.emoji, perEmoji);
+  } else if (p.edit && same && typeof p.text === 'string' && !target.deleted) {
+    if (!target.editedId || target.editedId < msg.id) {
+      target.payload = { ...target.payload, text: p.text };
+      target.editedId = msg.id;
+    }
+  } else if (p.del && same) {
+    target.deleted = true;
+    target.payload = { ...target.payload, text: '', att: [] };
+  }
+  return true;
+}
+
+/** Index a shown message by its payload id and apply anything that was waiting for it. */
+function indexMessage(t, msg) {
+  const pid = msg.payload?.id;
+  if (typeof pid !== 'string') return;
+  t.byPid.set(pid, msg);
+  for (const ctl of t.orphans.get(pid) ?? []) absorb(t, ctl);
+  t.orphans.delete(pid);
+}
+
+const reactionCounts = (m) => [...(m.reactions ?? [])].map(([emoji, per]) => {
+  const who = [...per].filter(([, v]) => v.on).map(([w]) => w);
+  return { emoji, count: who.length, mine: who.includes(me.id) };
+}).filter((r) => r.count > 0);
 
 /* -------------------------------------------------------------------------- */
 /* Keys & decryption                                                           */
@@ -207,8 +269,11 @@ function addEnvelope(env) {
   // Cover traffic decrypts like anything else and is dropped here, so the server's
   // row count and the thread the user sees differ by design.
   if (Cover.isCover(msg.payload)) return null;
+  // A reaction, edit or deletion changes another message and is not shown itself.
+  if (absorb(t, msg)) { msg.control = true; return msg; }
   t.messages.push(msg);
   t.messages.sort((a, b) => a.id - b.id);
+  indexMessage(t, msg);
   return msg;
 }
 
@@ -236,6 +301,8 @@ function retryUndecoded(conversationId) {
       changed = true;
       return [];
     }
+    if (absorb(t, again)) { changed = true; return []; }
+    if (again.payload) indexMessage(t, again);
     return [again];
   });
   if (changed) {
@@ -404,6 +471,11 @@ function previewText(c) {
   if (msg.status === 'handshake') return c.protocol === 'mls' ? '🔐 Group keys updated' : '';
   if (msg.status !== 'ok') return '⚠ Unverified message';
   if (Cover.isCover(msg.payload)) return '🕶 Cover traffic';
+  if (isControl(msg.payload)) {
+    const actor = msg.sender_id === me.id ? 'You' : senderName(msg).split(' ')[0];
+    const did = msg.payload.react ? (msg.payload.react.on === false ? 'removed a reaction' : `reacted ${msg.payload.react.emoji}`) : msg.payload.edit ? 'edited a message' : 'deleted a message';
+    return `${actor} ${did}`;
+  }
   const att = msg.payload.att?.[0];
   return who + (msg.payload.text?.replace(/\s+/g, ' ') || (att ? `📎 ${att.name}` : ''));
 }
@@ -473,6 +545,9 @@ async function openConversation(id) {
   els.empty.hidden = true;
   els.thread.hidden = false;
   clearAttachment();
+  state.replyTo = null;
+  state.editing = null;
+  renderComposerContext();
   renderHeader();
   renderList();
 
@@ -624,11 +699,115 @@ function messageNode(c, m, { cont, gap, seen }) {
   const media = h('div', { class: 'bubble-media' });
   fillBubble(c, m, text, meta, media, state.cipher);
 
-  const node = h('div', { class: classes.join(' '), dataset: { id: String(m.id) } },
+  if (m.deleted) classes.push('deleted');
+
+  const node = h('div', { class: classes.join(' '), dataset: { id: String(m.id), ...(m.payload?.id ? { pid: m.payload.id } : {}) } },
     !mine && c.kind === 'group' && !cont ? h('span', { class: 'sender' }, senderName(m)) : null,
-    h('div', { class: 'bubble' }, media, text, meta));
+    h('div', { class: 'bubble' }, quoteNode(c, m), media, text, meta),
+    reactionsNode(c, m),
+    m.pending || m.deleted || (m.status && m.status !== 'ok') ? null : actionsNode(c, m));
   if (seen) node.append(h('span', { class: 'seen' }, icon('checks'), seen));
   return node;
+}
+
+/** The quoted message a reply points at. The excerpt travels inside the reply, so it shows even when the original is not loaded. */
+function quoteNode(c, m) {
+  const r = m.payload?.reply;
+  if (!r || typeof r.id !== 'string') return null;
+  const target = thread(c.id).byPid.get(r.id);
+  const who = target ? (target.sender_id === me.id ? 'You' : senderName(target)) : (r.who ?? 'Earlier message');
+  const excerpt = target ? (target.deleted ? 'Message deleted' : target.payload?.text || (target.payload?.att?.[0] ? `📎 ${target.payload.att[0].name}` : '')) : (r.text ?? '');
+  return h('button', {
+    class: 'quote', type: 'button', title: 'Go to the original message',
+    onclick: () => {
+      const node = els.messages.querySelector(`.msg[data-pid="${r.id}"]`);
+      if (!node) { toast('The original is further up than what is loaded.'); return; }
+      node.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      node.classList.remove('flash'); void node.offsetWidth; node.classList.add('flash');
+    },
+  }, h('strong', {}, who), h('span', {}, excerpt.replace(/\s+/g, ' ').slice(0, 140)));
+}
+
+function reactionsNode(c, m) {
+  const counts = reactionCounts(m);
+  if (!counts.length) return null;
+  return h('div', { class: 'reactions' }, ...counts.map((r) => h('button', {
+    class: `reaction${r.mine ? ' mine' : ''}`, type: 'button', title: r.mine ? 'Remove your reaction' : 'React the same way',
+    onclick: () => react(c, m, r.emoji, !r.mine),
+  }, r.emoji, h('small', {}, String(r.count)))));
+}
+
+function actionsNode(c, m) {
+  const mine = m.sender_id === me.id;
+  return h('div', { class: 'msg-actions', role: 'toolbar', 'aria-label': 'Message actions' },
+    ...REACTIONS.map((e) => h('button', { class: 'act', type: 'button', 'data-act': 'react', 'data-emoji': e, title: `React ${e}`, onclick: () => react(c, m, e, !reactionCounts(m).some((r) => r.emoji === e && r.mine)) }, e)),
+    h('button', { class: 'act', type: 'button', 'data-act': 'reply', title: 'Reply', onclick: () => startReply(m) }, icon('reply')),
+    mine && !m.payload?.att?.length ? h('button', { class: 'act', type: 'button', 'data-act': 'edit', title: 'Edit', onclick: () => startEdit(m) }, icon('edit')) : null,
+    mine ? h('button', { class: 'act danger', type: 'button', 'data-act': 'delete', title: 'Delete for everyone', onclick: () => deleteMessage(c, m) }, icon('trash')) : null);
+}
+
+async function react(c, m, emoji, on) {
+  if (typeof m.payload?.id !== 'string') return;
+  try {
+    const { message } = await transmit(c, { v: 2, id: C.hex(C.random(8)), ts: Date.now(), react: { to: m.payload.id, emoji, on } });
+    addEnvelope(message);
+    if (c.protocol === 'mls') retryUndecoded(c.id);
+    if (state.activeId === c.id) renderMessages();
+    Cover.onActivity();
+  } catch (e) { toast(e.message); }
+}
+
+async function deleteMessage(c, m) {
+  if (typeof m.payload?.id !== 'string' || !confirm('Delete this message for everyone? Devices that already decrypted it may keep a copy.')) return;
+  try {
+    const { message } = await transmit(c, { v: 2, id: C.hex(C.random(8)), ts: Date.now(), del: { of: m.payload.id } });
+    addEnvelope(message);
+    if (state.activeId === c.id) renderMessages();
+    renderList();
+  } catch (e) { toast(e.message); }
+}
+
+function startReply(m) {
+  if (typeof m.payload?.id !== 'string') return;
+  state.editing = null;
+  state.replyTo = m;
+  renderComposerContext();
+  els.input.focus();
+}
+
+function startEdit(m) {
+  if (typeof m.payload?.id !== 'string') return;
+  state.replyTo = null;
+  state.editing = m;
+  clearAttachment();
+  els.input.value = m.payload.text ?? '';
+  autosize();
+  updateComposer();
+  renderComposerContext();
+  els.input.focus();
+  els.input.setSelectionRange(els.input.value.length, els.input.value.length);
+}
+
+function clearComposerContext() {
+  if (state.editing) { els.input.value = ''; autosize(); updateComposer(); }
+  state.replyTo = null;
+  state.editing = null;
+  renderComposerContext();
+}
+
+/** The chip above the composer that says what the next message does: reply to, or edit. */
+function renderComposerContext() {
+  const existing = els.tray.querySelector('.tray-chip.context');
+  existing?.remove();
+  const m = state.replyTo ?? state.editing;
+  if (!m) { if (!els.tray.children.length) els.tray.hidden = true; return; }
+  const who = m.sender_id === me.id ? 'yourself' : senderName(m);
+  const excerpt = (m.payload?.text || (m.payload?.att?.[0] ? `📎 ${m.payload.att[0].name}` : '')).replace(/\s+/g, ' ').slice(0, 90);
+  els.tray.hidden = false;
+  els.tray.prepend(h('span', { class: 'tray-chip context', id: 'composer-context' },
+    icon(state.editing ? 'edit' : 'reply'),
+    h('span', {}, h('strong', {}, state.editing ? 'Editing' : `Replying to ${who}`), excerpt ? ` · ${excerpt}` : ''),
+    h('button', { class: 'tray-x', type: 'button', 'aria-label': 'Cancel', onclick: clearComposerContext }, icon('x'))));
 }
 
 function fillBubble(c, m, text, meta, media, cipher) {
@@ -663,11 +842,14 @@ function fillBubble(c, m, text, meta, media, cipher) {
   if (m.status && m.status !== 'ok') {
     text.textContent = STATUS_TEXT[m.status];
     if (m.reason) text.title = m.reason;
+  } else if (m.deleted) {
+    text.textContent = '🗑 Message deleted';
   } else {
     text.textContent = m.payload?.text ?? '';
     for (const att of m.payload?.att ?? []) media.append(attachmentNode(c, att));
   }
   meta.append(timeFmt.format(new Date(m.created_at)));
+  if (m.editedId && !m.deleted) meta.append(h('span', { class: 'edited', title: 'Edited by the sender' }, ' · edited'));
   if (m.pending) meta.append(' · encrypting…');
   else if (m.status === 'ok') meta.append(h('span', { class: 'verified', title: 'Signature verified · decrypted locally' }, icon('shield')));
   if (m.gap) meta.append(h('span', { class: 'gap', title: `${m.gap} earlier message${m.gap > 1 ? 's' : ''} from this sender never arrived` }, ` · ${m.gap} missing`));
@@ -802,11 +984,25 @@ async function send(retried = false) {
   updateComposer();
   state.lastTypingSent = 0;
 
-  const payload = { v: 2, id: C.hex(C.random(8)), ts: Date.now(), text, ...(att ? { att: [att] } : {}) };
+  const editing = state.editing;
+  const replyTo = state.replyTo;
+  state.editing = null;
+  state.replyTo = null;
+  renderComposerContext();
+  if (editing && text === (editing.payload.text ?? '')) return;
+
+  // An edit changes the text only; attachments stay as they were sent.
+  const payload = { v: 2, id: C.hex(C.random(8)), ts: Date.now(), text, ...(att && !editing ? { att: [att] } : {}) };
+  if (editing) payload.edit = { of: editing.payload.id };
+  if (replyTo) {
+    // The excerpt lets the reply render even where the original is not loaded.
+    const who = replyTo.sender_id === me.id ? 'You' : senderName(replyTo);
+    payload.reply = { id: replyTo.payload.id, who, text: (replyTo.payload.text || (replyTo.payload.att?.[0] ? `📎 ${replyTo.payload.att[0].name}` : '')).slice(0, 140) };
+  }
   const t = thread(c.id);
-  const temp = { id: `tmp-${++tempSeq}`, conversation_id: c.id, sender_id: me.id, payload, status: 'ok', created_at: new Date().toISOString(), pending: true };
-  t.pending.push(temp);
-  renderMessages({ scroll: 'bottom' });
+  const temp = editing ? null : { id: `tmp-${++tempSeq}`, conversation_id: c.id, sender_id: me.id, payload, status: 'ok', created_at: new Date().toISOString(), pending: true };
+  if (temp) t.pending.push(temp);
+  renderMessages({ scroll: editing ? 'auto' : 'bottom' });
 
   try {
     const { message } = await transmit(c, payload);
@@ -925,6 +1121,7 @@ function setAttachment(att) {
   els.tray.hidden = false;
   els.tray.replaceChildren(h('span', { class: 'tray-chip' }, icon('paperclip'), `${att.name} · ${bytes(att.size)} · encrypted`,
     h('button', { class: 'tray-x', type: 'button', 'aria-label': 'Remove attachment', onclick: clearAttachment }, icon('x'))));
+  renderComposerContext();
   updateComposer();
 }
 
@@ -933,6 +1130,7 @@ function clearAttachment() {
   els.tray.hidden = true;
   els.tray.replaceChildren();
   els.fileInput.value = '';
+  renderComposerContext();
   updateComposer();
 }
 
@@ -974,6 +1172,19 @@ function onMessage(env) {
     if (i !== -1) { t.pending.splice(i, 1); rendered.add(env.id); }
   }
   const msg = addEnvelope(env);
+  if (msg?.control) {
+    // A reaction, edit or deletion of a message already here: redraw, and let a
+    // reaction from someone else count as something new to see.
+    const c = state.conversations.get(env.conversation_id);
+    if (c) c.last_message = env;
+    if (!mine && msg.payload.react) {
+      if (state.activeId === env.conversation_id && !document.hidden) markRead(env.conversation_id);
+      else if (c) c.unread = (c.unread || 0) + 1;
+    } else if (!mine && state.activeId === env.conversation_id && !document.hidden) markRead(env.conversation_id);
+    if (state.activeId === env.conversation_id) renderMessages();
+    renderList();
+    return;
+  }
   if (!msg) {
     // A cover row from someone else: the server counted it unread. Mark it seen if the
     // conversation is open. Otherwise discount it and re-derive the count from the
@@ -1848,7 +2059,7 @@ function wire() {
   document.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); els.search.focus(); }
     else if (e.altKey && e.key.toLowerCase() === 'c' && state.activeId !== null) { e.preventDefault(); setCipher(!state.cipher); }
-    else if (e.key === 'Escape') { if (!els.modal.hidden) closeModal(); else if (els.drawer.classList.contains('open')) closeDrawer(); }
+    else if (e.key === 'Escape') { if (!els.modal.hidden) closeModal(); else if (els.drawer.classList.contains('open')) closeDrawer(); else if (state.replyTo || state.editing) clearComposerContext(); }
   });
   document.addEventListener('visibilitychange', () => { if (!document.hidden && state.activeId !== null) markRead(state.activeId); });
 }
