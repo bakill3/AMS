@@ -312,7 +312,8 @@ groups.
 
 **Envelopes.** An MLS envelope has `version = 4`, `kind` of `message`, `commit` or
 `proposal`, the sender's `device_id`, and `ciphertext` holding one serialised
-`MlsMessage` (PrivateMessage). `nonce` and `signature` are null: authentication is
+`MlsMessage` (PrivateMessage) whose application data is the JSON payload of §4 padded
+to the same 256 / 1024 / 4096 / 16384 / 65536 byte buckets. `nonce` and `signature` are null: authentication is
 inside the MLS message. The server does not verify anything about the content.
 
 **Ordering.** A Commit must name the conversation's current epoch; it advances the

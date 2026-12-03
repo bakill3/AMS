@@ -350,7 +350,9 @@ export function registerDeliveryKey(c) {
 
 /** Encrypt for the group and tag it for delivery. Returns {message, tag}; nothing is sent yet. */
 export function seal(c, payload) {
-  const message = client.encrypt(c.group_id, C.utf8(JSON.stringify(payload)));
+  // Padded to the same size buckets as v3, so a reaction, a short text and cover
+  // traffic all leave the group as ciphertexts of the same length.
+  const message = client.encrypt(c.group_id, C.pad(C.utf8(JSON.stringify(payload))));
   // The sender ratchet moved. Save before the network, or a tab closed mid-request
   // would come back and reuse a generation the others have already burned.
   persist();
@@ -378,7 +380,9 @@ export function process(c, env) {
     const out = client.process(c.group_id, env.ciphertext);
     persist();
     if (out.kind === 'message' && out.plaintext) {
-      return { kind: 'message', payload: JSON.parse(new TextDecoder().decode(out.plaintext)), sender: out.sender };
+      // Messages from before padding end in the JSON's closing brace, not in 0x80 0x00….
+      const plain = out.plaintext[out.plaintext.length - 1] === 0x7d ? out.plaintext : C.unpad(out.plaintext);
+      return { kind: 'message', payload: JSON.parse(new TextDecoder().decode(plain)), sender: out.sender };
     }
     return { kind: out.kind };
   } catch (e) {
