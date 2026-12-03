@@ -292,6 +292,85 @@ await step('cover traffic adds stored rows that nobody sees as messages', async 
   await alice.page.keyboard.press('Escape');
 });
 
+// The server signs its ciphersuite policy with the transparency log key and the browser
+// pins the version. A tab that believes a newer policy ignores the server's older one,
+// and a group on a suite the policy no longer allows is re-keyed before the next send.
+const X25519_ONLY = 'MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519';
+const HYBRID = 'MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519';
+const groupConvId = await alice.page.evaluate((name) => Number([...document.querySelectorAll('#conversation-list .row')].find((r) => r.querySelector('.row-name')?.textContent === name)?.dataset.id ?? location.hash.match(/#c(\d+)/)?.[1]), groupName);
+const reopen = async (s) => {
+  // Same tab, so the unlocked identity is still in sessionStorage; the MLS core and the
+  // policy are loaded again from scratch.
+  await s.page.goto(`${BASE}/chat`);
+  await s.page.waitForSelector('.conversation-list .row', { timeout: 20000 });
+  await s.page.click(`#conversation-list .row-name:text-is("${groupName}")`);
+  await s.page.waitForSelector(`#peer-name:text-is("${groupName}")`, { timeout: 15000 });
+};
+const suiteShown = async (s) => {
+  await s.page.click('#key-chip');
+  await s.page.waitForSelector('.drawer #suite-status', { timeout: 15000 });
+  const r = await s.page.evaluate(() => ({ suite: document.querySelector('.drawer .source-card strong').textContent, status: document.querySelector('#suite-status').textContent }));
+  await s.page.keyboard.press('Escape');
+  return r;
+};
+await step('the ciphersuite policy is signed by the log key and a tampered one is refused', async () => {
+  const r = await bob.page.evaluate(async () => {
+    const C = await import('/assets/crypto.js');
+    const { policy } = await (await fetch('/api/mls/policy')).json();
+    const { head } = await (await fetch('/api/transparency/head')).json();
+    const body = JSON.stringify({ allowed: policy.allowed, preferred: policy.preferred, deprecated: policy.deprecated, version: policy.version });
+    const sig = C.unb64(policy.signature);
+    const good = C.verifyDetached(sig, C.utf8(`ams:mls-policy:v1:${body}`), C.unb64(head.log_public_key));
+    const tampered = C.verifyDetached(sig, C.utf8(`ams:mls-policy:v1:${body.replace('"version":', '"version":1')}`), C.unb64(head.log_public_key));
+    const pinned = JSON.parse(localStorage.getItem('ams.mls.policy') || 'null');
+    return { good, tampered, sameKey: head.log_public_key === policy.log_public_key, pinnedVersion: pinned?.version, version: policy.version, preferred: policy.preferred };
+  });
+  if (!r.good || !r.sameKey) throw new Error('policy signature does not verify under the log key: ' + JSON.stringify(r));
+  if (r.tampered) throw new Error('a tampered policy verified');
+  if (r.pinnedVersion !== r.version) throw new Error(`browser pinned version ${r.pinnedVersion}, server says ${r.version}`);
+  const shown = await suiteShown(bob);
+  if (shown.suite !== r.preferred || !shown.status.includes('Preferred')) throw new Error('inspector does not show the preferred suite: ' + JSON.stringify(shown));
+});
+await step('a deprecated suite re-keys the group before the next send, and back again', async () => {
+  // Pretend every tab has already seen a newer policy that only allows the classical suite.
+  const fake = { allowed: [X25519_ONLY], preferred: X25519_ONLY, deprecated: [HYBRID], version: 99 };
+  for (const s of [alice, bob, carol]) {
+    await s.page.evaluate((p) => localStorage.setItem('ams.mls.policy', JSON.stringify(p)), fake);
+    await reopen(s);
+  }
+  const problem = await bob.page.evaluate(async () => (await import('/assets/mls.js')).policyInfo()?.problem ?? null);
+  if (!problem || !problem.includes('older')) throw new Error('the server\'s older policy was not refused: ' + problem);
+  let shown = await suiteShown(bob);
+  if (!shown.status.includes('Deprecated')) throw new Error('inspector does not flag the deprecated suite: ' + JSON.stringify(shown));
+  const first = await alice.page.evaluate(async (id) => (await (await fetch(`/api/conversations/${id}`)).json()).conversation.group_id, groupConvId);
+  const text = `after re-key ${suffix}`;
+  await bob.page.fill('#composer-input', text);
+  await bob.page.click('#send-btn');
+  await alice.page.waitForSelector(`#messages .msg.peer .bubble:has-text("${text}")`, { timeout: 45000 });
+  await carol.page.waitForSelector(`#messages .msg.peer .bubble:has-text("${text}")`, { timeout: 45000 });
+  const second = await alice.page.evaluate(async (id) => (await (await fetch(`/api/conversations/${id}`)).json()).conversation.group_id, groupConvId);
+  if (second === first) throw new Error('the group was not re-keyed');
+  shown = await suiteShown(bob);
+  if (shown.suite !== X25519_ONLY) throw new Error('group is not on the classical suite: ' + JSON.stringify(shown));
+  // Forget the pretend policy: the real one takes over and the group moves back to hybrid.
+  for (const s of [alice, bob, carol]) {
+    await s.page.evaluate(() => localStorage.removeItem('ams.mls.policy'));
+    await reopen(s);
+  }
+  const back = `back on hybrid ${suffix}`;
+  await alice.page.fill('#composer-input', back);
+  await alice.page.click('#send-btn');
+  await bob.page.waitForSelector(`#messages .msg.peer .bubble:has-text("${back}")`, { timeout: 45000 });
+  await carol.page.waitForSelector(`#messages .msg.peer .bubble:has-text("${back}")`, { timeout: 45000 });
+  shown = await suiteShown(bob);
+  if (shown.suite !== HYBRID || !shown.status.includes('Preferred')) throw new Error('group did not return to the preferred suite: ' + JSON.stringify(shown));
+  // The whole history is still readable on every tab.
+  for (const s of [alice, bob, carol]) {
+    await s.page.waitForSelector(`#messages .msg .bubble:has-text("mls hello ${suffix}")`, { timeout: 15000 });
+  }
+  await bob.page.screenshot({ path: `${OUT}/mls-rekey.png` });
+});
+
 await alice.page.screenshot({ path: `${OUT}/alice.png` });
 await bob.page.screenshot({ path: `${OUT}/bob.png` });
 await browser.close();

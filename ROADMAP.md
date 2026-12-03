@@ -9,6 +9,11 @@ been independently audited.
 - MLS (RFC 9420) direct and group conversations on the hybrid post-quantum
   ciphersuite `MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519` (OpenMLS 0.9,
   compiled to WebAssembly from `core/`).
+- Ciphersuite policy: the server publishes which suites are allowed, preferred
+  and deprecated, signed with the transparency log key and versioned; browsers
+  pin the version, publish key packages on the preferred suite and re-key a
+  group on a deprecated suite before the next message. Three suites compiled
+  in (hybrid AES-128, hybrid AES-256, classical X25519).
 - Sealed sender for MLS conversations: application messages are posted without
   a session and stored with no sender.
 - Device identities with cryptographic revocation; a new device is added to
@@ -39,9 +44,9 @@ been independently audited.
 
 ## Planned
 
-- Cryptographic agility: authenticated ciphersuite negotiation, emergency
-  deprecation, post-quantum signatures once OpenMLS ships registered code
-  points ([docs/PQ-AUTH.md](docs/PQ-AUTH.md)), AES-256 suite evaluation.
+- Post-quantum signatures once OpenMLS ships registered code points
+  ([docs/PQ-AUTH.md](docs/PQ-AUTH.md)); a policy pushed to clients mid-session
+  rather than on the next sign-in.
 - Encrypted account recovery and device sync without an open session.
 - A relay independent of Tor; anonymous delivery queues.
 - Federation between servers with store-and-forward and identity portability.

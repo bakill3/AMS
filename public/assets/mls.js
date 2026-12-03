@@ -18,9 +18,12 @@ let device = null;      // {device_id, row, label, mlsSign, suite}
 let wrapKey = null;     // 32 bytes, derived from the identity
 let store = null;       // localStorage for the owning tab, sessionStorage otherwise
 let keys = null;        // {snapshot, device} storage keys, per account
+let policy = null;      // {allowed, preferred, deprecated, version, problem?} as last verified
+const POLICY_KEY = 'ams.mls.policy';
 
 export const available = () => client !== null;
 export const deviceInfo = () => device;
+export const policyInfo = () => policy;
 
 async function loadCore() {
   if (core) return core;
@@ -29,6 +32,55 @@ async function loadCore() {
   core = mod;
   return core;
 }
+
+/**
+ * Which ciphersuites this deployment allows. The server publishes the policy signed
+ * with its transparency log key, which the audit pins (trust on first use), and a
+ * version that may only grow, so neither the server nor anyone in front of it can
+ * hand this browser an older, weaker policy once it has seen a newer one. A policy
+ * that fails any check is ignored in favour of the last good one, or of the build's
+ * own default, which is the strongest suite it knows.
+ */
+async function loadPolicy() {
+  let cached = null;
+  try { cached = JSON.parse(localStorage.getItem(POLICY_KEY) || 'null'); } catch { /* storage unavailable */ }
+  const fallback = (problem) => {
+    policy = cached ? { ...cached, problem } : { allowed: [core.ciphersuiteName()], preferred: core.ciphersuiteName(), deprecated: [], version: 0, problem };
+  };
+  let p;
+  try { ({ policy: p } = await api('/api/mls/policy')); } catch { return fallback('The ciphersuite policy could not be fetched; using the last one seen.'); }
+  let pinnedLog = null;
+  try { pinnedLog = JSON.parse(localStorage.getItem('ams.transparency') || 'null')?.logKey ?? null; } catch { /* storage unavailable */ }
+  if (pinnedLog && pinnedLog !== p.log_public_key) return fallback('The ciphersuite policy is signed by a key other than the pinned transparency log key.');
+  const body = { allowed: p.allowed, preferred: p.preferred, deprecated: p.deprecated, version: p.version };
+  const signed = C.utf8(`ams:mls-policy:v1:${JSON.stringify(body)}`);
+  let valid = false;
+  try { valid = C.verifyDetached(C.unb64(p.signature), signed, C.unb64(p.log_public_key)); } catch { valid = false; }
+  if (!valid) return fallback('The ciphersuite policy signature is invalid.');
+  if (!Array.isArray(body.allowed) || !body.allowed.length || body.allowed[0] !== body.preferred) return fallback('The ciphersuite policy is malformed.');
+  if (cached && body.version < cached.version) return fallback(`The server offered policy version ${body.version}, older than the ${cached.version} already seen.`);
+  policy = body;
+  try { localStorage.setItem(POLICY_KEY, JSON.stringify(body)); } catch { /* storage unavailable */ }
+}
+
+/** The suite new groups and key packages use: the policy's preference, if this build has it. */
+function suite() {
+  const supported = core.supportedCiphersuites();
+  return (policy?.allowed ?? []).find((s) => supported.includes(s)) ?? core.ciphersuiteName();
+}
+const allowed = (s) => (policy ? policy.allowed.includes(s) : s === core.ciphersuiteName());
+
+/** 'preferred' | 'allowed' | 'deprecated' | 'unknown' for one suite name. */
+export function suiteStatus(s) {
+  if (!policy) return s === core.ciphersuiteName() ? 'preferred' : 'unknown';
+  if (s === suite()) return 'preferred';
+  if (policy.allowed.includes(s)) return 'allowed';
+  if (policy.deprecated.includes(s)) return 'deprecated';
+  return 'unknown';
+}
+export const suiteOf = (c) => { try { return client.groupCiphersuite(c.group_id); } catch { return null; } };
+/** A group on a suite the policy no longer allows is re-keyed onto the preferred one before the next send. */
+export const needsRekey = (c) => { const s = suiteOf(c); return s !== null && !allowed(s); };
 
 function snapshotKey(identity) {
   // Domain-separated from everything else the identity signs or seals.
@@ -80,6 +132,8 @@ function restore() {
  */
 export async function init(me, identity) {
   try { await loadCore(); } catch (e) { console.warn('ams-core failed to load; MLS conversations are unavailable', e); return false; }
+  await loadPolicy();
+  if (policy.problem) console.warn(policy.problem);
   wrapKey = snapshotKey(identity);
   keys = { snapshot: `ams.mls.${me.id}`, device: `ams.mls.${me.id}.device` };
   store = (await claimOwnership(me.id)) ? localStorage : sessionStorage;
@@ -87,10 +141,10 @@ export async function init(me, identity) {
     // The server may have revoked us while we were away.
     const mine = await api('/api/devices').catch(() => null);
     if (mine && mine.devices.some((d) => d.device_id === device.device_id)) {
-      if (device.suite !== core.ciphersuiteName()) {
+      if (device.suite !== suite()) {
         // Packages published under the old suite would make every add fail; replace them.
         await topUpKeyPackages(true).catch(() => {});
-        device.suite = core.ciphersuiteName();
+        device.suite = suite();
         persist();
       } else {
         await topUpKeyPackages().catch(() => {});
@@ -110,7 +164,7 @@ export async function init(me, identity) {
     method: 'POST',
     body: { device_id: deviceId, label, mls_signature_public: mlsPublic, registration_signature: signature },
   });
-  device = { device_id: deviceId, row: registered.id, label, mlsSign: mlsPublic, suite: core.ciphersuiteName(), me: me.username };
+  device = { device_id: deviceId, row: registered.id, label, mlsSign: mlsPublic, suite: suite(), me: me.username };
   await topUpKeyPackages();
   persist();
   return true;
@@ -121,22 +175,23 @@ export async function topUpKeyPackages(replace = false) {
   const have = replace ? 0 : (mine.devices.find((d) => d.device_id === device.device_id)?.packages ?? 0);
   if (have >= MIN_KEY_PACKAGES) return;
   const packages = [];
-  for (let i = have; i < MIN_KEY_PACKAGES * 2; i++) packages.push(client.keyPackage());
+  for (let i = have; i < MIN_KEY_PACKAGES * 2; i++) packages.push(client.keyPackageFor(suite()));
   await api(`/api/devices/${device.device_id}/key-packages`, { method: 'POST', body: { key_packages: packages, replace } });
   persist();
 }
 
 /** Claim one key package per device of each user. Returns [{id, user_id, device_id, key_package}] for devices that had one. */
-// A device that has not signed in since the ciphersuite changed still has old packages
-// on the server. It joins once it comes back and republishes.
-const usable = (d) => {
+// A device that has not signed in since the policy changed still has old packages on
+// the server. It joins once it comes back and republishes. A package must match the
+// group it is added to (MLS has one suite per group) and still be allowed.
+const usable = (d, target = suite()) => {
   if (!d.key_package) return false;
-  try { return client.keyPackageCiphersuite(d.key_package) === core.ciphersuiteName(); } catch { return false; }
+  try { const s = client.keyPackageCiphersuite(d.key_package); return s === target && allowed(s); } catch { return false; }
 };
 
-async function claim(usernames) {
+async function claim(usernames, target = suite()) {
   const { devices } = await api('/api/mls/key-packages/claim', { method: 'POST', body: { usernames } });
-  const packages = devices.filter(usable);
+  const packages = devices.filter((d) => usable(d, target));
   if (!packages.length) throw new Error('None of those people have an MLS-capable device online yet.');
   return packages;
 }
@@ -147,7 +202,7 @@ const groupIdFor = () => C.hex(C.random(16));
 export async function create(kind, usernames, title) {
   const packages = await claim(usernames);
   const groupId = groupIdFor();
-  client.createGroup(groupId);
+  client.createGroupWith(groupId, suite());
   const { commit, welcome } = client.addMembers(groupId, packages.map((p) => p.key_package));
   const welcomeTo = packages.map((p) => p.id);
   try {
@@ -165,9 +220,11 @@ export async function create(kind, usernames, title) {
 }
 
 /**
- * Move a v3 conversation onto MLS: build a fresh group, add every other device of every
- * member (our own other devices included), and hand the server the founding commit.
- * The server keeps the v3 epochs so the old history still decrypts with the old keys.
+ * Move a conversation onto a fresh MLS group: add every other device of every member
+ * (our own other devices included) and hand the server the founding commit. For a v3
+ * conversation this is the upgrade; the server keeps the v3 epochs so the old history
+ * still decrypts with the old keys. For an MLS conversation it is a re-key onto the
+ * preferred ciphersuite; the old group's messages stay readable from local state.
  */
 export async function migrate(c) {
   const { devices } = await api('/api/mls/key-packages/claim', { method: 'POST', body: { usernames: c.members.map((m) => m.username) } });
@@ -175,7 +232,7 @@ export async function migrate(c) {
   const missing = c.members.filter((m) => m.username !== device.me && !packages.some((p) => p.user_id === m.id)).map((m) => m.username);
   if (missing.length) throw new Error(`No MLS device yet for ${missing.join(', ')}. They need to sign in once with a current browser first.`);
   const groupId = groupIdFor();
-  client.createGroup(groupId);
+  client.createGroupWith(groupId, suite());
   try {
     const { commit, welcome } = client.addMembers(groupId, packages.map((p) => p.key_package));
     const result = await api(`/api/mls/conversations/${c.id}/migrate`, {
@@ -200,7 +257,7 @@ export async function commitMembership(c, { add = [], remove = [], removeDevices
   const groupId = c.group_id;
   let commit; let welcome = null; let packages = [];
   if (add.length) {
-    packages = await claim(add);
+    packages = await claim(add, client.groupCiphersuite(groupId));
     ({ commit, welcome } = client.addMembers(groupId, packages.map((p) => p.key_package)));
   }
   if (remove.length || removeDevices.length) {
@@ -231,9 +288,9 @@ export async function commitMembership(c, { add = [], remove = [], removeDevices
 /** Bring another device of my own into a group I am in. `row` is its server id. */
 export async function addOwnDevice(c, row) {
   const { devices } = await api('/api/mls/key-packages/claim', { method: 'POST', body: { usernames: [device.me] } });
-  const mine = devices.find((d) => d.id === row && d.key_package);
-  if (!mine) throw new Error('That device has no key package yet.');
   const groupId = c.group_id;
+  const mine = devices.find((d) => d.id === row && usable(d, client.groupCiphersuite(groupId)));
+  if (!mine) throw new Error('That device has no key package for this group\'s ciphersuite yet.');
   const { commit, welcome } = client.addMembers(groupId, [mine.key_package]);
   try {
     const result = await api(`/api/mls/conversations/${c.id}/commits`, {

@@ -244,9 +244,41 @@ appends a `type: "device-revoked"` entry, so the owner's audit knows which bindi
 are dead, and the id can never be registered again: the binding signature is public,
 so replaying it must not revive the device.
 
-**Key packages.** Each device publishes MLS KeyPackages (ciphersuite
-`MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519`, see below), 20 at a time, topped up when fewer
-than 10 remain. Claiming a package for a user consumes one per device of that user.
+**Ciphersuite policy.** The wasm core knows three suites:
+`MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519` (hybrid, the build default),
+`MLS_128_MLKEM768X25519_AES256GCM_SHA384_Ed25519` and
+`MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519`. Which of them a deployment uses is a
+server decision, published at `GET /api/mls/policy` as
+`{allowed, preferred, deprecated, version, signature, log_public_key}` where
+`preferred` is the first entry of `allowed`. The signature is Ed25519 by the
+transparency log key over `"ams:mls-policy:v1:" ‖ JSON({allowed, preferred,
+deprecated, version})` with the keys in that order. The operator sets the lists with
+`MLS_CIPHERSUITES` and `MLS_CIPHERSUITES_DEPRECATED` and bumps `MLS_POLICY_VERSION`
+whenever they change.
+
+The browser fetches the policy once per session, after loading the core. It refuses a
+policy signed by a key other than the log key its audit pinned, one whose signature
+does not verify, and one whose version is lower than the version stored in
+`localStorage` from an earlier visit; in each case it keeps the last good policy, or
+the build default if it has none. A refused policy is shown in the MLS inspector. So a
+server, or anyone in front of it, can tighten the policy for a browser that has seen
+the server before, but cannot loosen it.
+
+**Key packages.** Each device publishes MLS KeyPackages on the preferred suite, 20 at
+a time, topped up when fewer than 10 remain. A device that finds the preferred suite
+changed since its last visit replaces every package it has on the server. Claiming a
+package for a user consumes one per device of that user; the claimer ignores a package
+whose suite is not allowed or does not match the group it is adding to (an MLS group
+has one suite for its whole life).
+
+**Re-keying.** A group on a suite the policy no longer allows is moved, by whichever
+member sends next, onto a fresh group on the preferred suite through the same request
+that upgrades a v3 conversation (below): a new group id, a founding commit, and a Welcome
+for every other device. Devices without a package on the new suite are dropped from the
+member list until they sign in again, and any Welcome they had not fetched for the old
+group is deleted. The old group's messages stay readable from the local MLS state. A
+member can also trigger the move from the inspector while the suite is still allowed
+but no longer preferred.
 
 **Groups.** The creator builds the group locally, adds one leaf per claimed package,
 and posts the Commit and the Welcome in one request together with the member list.
@@ -387,7 +419,7 @@ This hides when you talk, not with whom.
 - **Post-quantum only for MLS key establishment.** New MLS groups use the hybrid
   X-Wing KEM (ML-KEM-768 + X25519) from draft-ietf-mls-pq-ciphersuites, through
   OpenMLS. Signatures are still Ed25519, v3 conversations seal epoch keys with X25519
-  only, and groups created before the switch keep the classical suite. The draft's
+  only, and a group stays on its suite until a member re-keys it (§8). The draft's
   ciphersuite number may change before it is an RFC. Post-quantum *authentication*
   (ML-DSA credentials) is deliberately not attempted yet; [PQ-AUTH.md](PQ-AUTH.md)
   records what the standards and libraries offer today and why we wait.

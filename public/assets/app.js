@@ -416,7 +416,7 @@ function renderList() {
   }
   els.list.replaceChildren(...conversations.map((c) => {
     const source = epochInfo(c)?.source;
-    return h('button', { class: `row${c.id === state.activeId ? ' active' : ''}${c.unread ? ' unread' : ''}`, type: 'button', onclick: () => openConversation(c.id) },
+    return h('button', { class: `row${c.id === state.activeId ? ' active' : ''}${c.unread ? ' unread' : ''}`, type: 'button', 'data-id': c.id, onclick: () => openConversation(c.id) },
       convAvatar(c),
       h('div', { class: 'row-main' },
         h('div', { class: 'row-top' },
@@ -838,6 +838,18 @@ async function send(retried = false) {
 }
 
 /**
+ * Move a conversation onto a fresh MLS group on the ciphersuite the deployment
+ * prefers now. Used to upgrade a v3 conversation and to re-key an MLS group whose
+ * suite the policy has deprecated.
+ */
+async function rekey(c) {
+  const { conversation } = await Mls.migrate(c);
+  upsert(conversation);
+  await ensureSealed(conversation).catch(() => {});
+  return current()?.id === conversation.id ? current() : conversation;
+}
+
+/**
  * Encrypt and post one payload on whichever protocol the conversation runs. This is
  * the whole network side of sending; cover traffic uses it too, so a cover message
  * is built, padded, sealed and stored exactly like a real one.
@@ -845,6 +857,7 @@ async function send(retried = false) {
 async function transmit(c, payload) {
   if (c.protocol === 'mls') {
     if (!state.mls || !Mls.haveGroup(c)) throw new Error('This device has not joined the group yet. Reload to pick up the welcome.');
+    if (Mls.needsRekey(c)) c = await rekey(c);
     c = await ensureFreshEpoch(c);
     c = await ensureSealed(c);
     const { message: blob, tag } = Mls.seal(c, payload);
@@ -1377,11 +1390,22 @@ function memberRow(m) {
       icon(inLog ? 'tree' : 'alert'), inLog ? `#${logged.index}` : '!'));
 }
 
+/** Plain words for an MLS ciphersuite name. */
+function describeSuite(name) {
+  if (!name) return '';
+  const kem = name.includes('MLKEM768X25519') ? 'hybrid ML-KEM-768 + X25519 (X-Wing)' : name.includes('DHKEMX25519') ? 'X25519 only, no post-quantum protection' : 'unknown';
+  const aead = name.includes('AES256GCM') ? 'AES-256-GCM' : name.includes('AES128GCM') ? 'AES-128-GCM' : name.includes('CHACHA20') ? 'ChaCha20-Poly1305' : 'unknown';
+  return `Key establishment is ${kem}, AEAD ${aead}, signatures Ed25519.`;
+}
+
 function openMlsDrawer(c, reaudited = false) {
   const inTree = state.mls && Mls.haveGroup(c);
   const leaves = inTree ? Mls.membersOf(c) : [];
   const stale = c.stale_devices ?? [];
   const mine = Mls.deviceInfo();
+  const suite = inTree ? Mls.suiteOf(c) : null;
+  const suiteState = suite ? Mls.suiteStatus(suite) : null;
+  const policy = Mls.policyInfo();
   // Each leaf's signature key is compared with the device binding the transparency log
   // holds for that account. A leaf the log never saw means the server, or someone with
   // the account's identity key, slipped a device into the tree without logging it.
@@ -1414,6 +1438,14 @@ function openMlsDrawer(c, reaudited = false) {
         try { await rotate(c); toast(stale.length ? 'Stale devices removed; new epoch' : 'Fresh leaf keys; new epoch', 'ok'); openKeyDrawer(); } catch (err) { toast(err.message); }
       },
     }, icon('rotate'), stale.length ? 'Remove stale devices' : 'Rotate my keys'),
+    inTree && suiteState !== 'preferred' ? h('button', {
+      class: 'btn btn-ghost', id: 'rekey-mls', type: 'button',
+      onclick: async (e) => {
+        if (!confirm('Re-key this conversation onto the preferred ciphersuite? Everyone gets a fresh group; one device per member must have signed in since.')) return;
+        e.currentTarget.disabled = true;
+        try { const conversation = await rekey(c); await refreshConversation(conversation.id); toast('Re-keyed onto a fresh group.', 'ok'); openKeyDrawer(); } catch (err) { toast(err.message); e.currentTarget.disabled = false; }
+      },
+    }, icon('shield'), 'Re-key to preferred suite') : null,
     c.kind === 'group' ? h('button', { class: 'btn btn-ghost', type: 'button', onclick: () => { closeDrawer(); openAddPeople(c); } }, icon('plus'), 'Add people') : null,
     c.kind === 'group' ? h('button', {
       class: 'btn btn-danger', type: 'button',
@@ -1438,11 +1470,18 @@ function openMlsDrawer(c, reaudited = false) {
       h('div', { class: 'fp-hint' }, c.sealed
         ? `Sealed sender is on for this epoch: messages are posted with no session, and the server stores which group they belong to, not who wrote them. Delivery key ${inTree ? C.hex(C.blake2b(Mls.exportSecret(c, 'ams:sealed-sender:v1', 32), 8)) : '?'} (hash; compare with another member).`
         : 'Sealed sender turns on with the first message of this epoch, when a member registers its delivery key.')),
-    h('div', { class: 'source-card' },
-      h('span', { class: 'pillar-icon' }, icon('shield')),
+    h('div', { class: `source-card${suiteState && suiteState !== 'preferred' ? ' local' : ''}` },
+      h('span', { class: 'pillar-icon' }, icon(suiteState === 'deprecated' || suiteState === 'unknown' ? 'alert' : 'shield')),
       h('div', {},
-        h('strong', {}, mine?.suite ?? 'MLS'),
-        h('span', {}, 'RFC 9420 via OpenMLS. Key establishment is hybrid ML-KEM-768 + X25519 (X-Wing), AEAD AES-128-GCM, signatures Ed25519. Every message is encrypted under a key used once.'))),
+        h('strong', {}, suite ?? mine?.suite ?? 'MLS'),
+        h('span', {}, `RFC 9420 via OpenMLS. ${describeSuite(suite ?? mine?.suite)} Every message is encrypted under a key used once.`),
+        h('span', { class: `receipt-status${suiteState === 'preferred' ? ' ok-text' : suiteState ? ' bad-text' : ''}`, id: 'suite-status' },
+          suiteState === 'preferred' ? `Preferred by this server's signed ciphersuite policy (version ${policy?.version ?? 0}).`
+            : suiteState === 'allowed' ? 'Still allowed by the ciphersuite policy, but no longer preferred. Re-key to move.'
+              : suiteState === 'deprecated' ? 'Deprecated by the ciphersuite policy. The next message re-keys the group onto the preferred suite.'
+                : suiteState === 'unknown' ? 'Not in the ciphersuite policy. The next message re-keys the group onto the preferred suite.'
+                  : 'Join the group to see which suite it runs on.'),
+        policy?.problem ? h('span', { class: 'fine warn' }, policy.problem) : null)),
     h('div', { class: 'section-title' }, `Devices in the tree · ${leaves.length}`),
     h('div', { class: 'members' }, ...(leaves.length ? leafRows : [h('span', { class: 'fine' }, 'This device has not joined the group.')])),
     stale.length ? h('p', { class: 'fine warn' }, `${stale.length} stale device${stale.length === 1 ? '' : 's'} must be removed before anyone can send.`) : null,
@@ -1500,9 +1539,7 @@ function openKeyDrawer() {
         if (!confirm('Move this conversation onto MLS? Everyone needs a device that has signed in since. Old messages stay readable; new ones get a fresh key each, hybrid post-quantum key exchange and sealed sender.')) return;
         e.currentTarget.disabled = true;
         try {
-          const { conversation } = await Mls.migrate(c);
-          upsert(conversation);
-          await ensureSealed(conversation).catch(() => {});
+          const conversation = await rekey(c);
           await refreshConversation(conversation.id);
           toast('Moved onto MLS. New messages use the group ratchet.', 'ok');
           openKeyDrawer();
