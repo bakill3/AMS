@@ -298,11 +298,17 @@ await step('cover traffic adds stored rows that nobody sees as messages', async 
 const X25519_ONLY = 'MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519';
 const HYBRID = 'MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519';
 const groupConvId = await alice.page.evaluate((name) => Number([...document.querySelectorAll('#conversation-list .row')].find((r) => r.querySelector('.row-name')?.textContent === name)?.dataset.id ?? location.hash.match(/#c(\d+)/)?.[1]), groupName);
-const reopen = async (s) => {
+const reopen = async (s, expectSuite) => {
   // Same tab, so the unlocked identity is still in sessionStorage; the MLS core and the
-  // policy are loaded again from scratch.
+  // policy are loaded again from scratch. A device whose preferred suite changed
+  // republishes its key packages on load; wait for that, or a re-key that needs them
+  // would find this member missing.
   await s.page.goto(`${BASE}/chat`);
   await s.page.waitForSelector('.conversation-list .row', { timeout: 20000 });
+  await s.page.waitForFunction((want) => {
+    const entry = Object.entries(localStorage).find(([k]) => k.endsWith('.device'));
+    return !!entry && JSON.parse(entry[1]).suite === want;
+  }, expectSuite, { timeout: 30000 });
   await s.page.click(`#conversation-list .row-name:text-is("${groupName}")`);
   await s.page.waitForSelector(`#peer-name:text-is("${groupName}")`, { timeout: 15000 });
 };
@@ -336,7 +342,7 @@ await step('a deprecated suite re-keys the group before the next send, and back 
   const fake = { allowed: [X25519_ONLY], preferred: X25519_ONLY, deprecated: [HYBRID], version: 99 };
   for (const s of [alice, bob, carol]) {
     await s.page.evaluate((p) => localStorage.setItem('ams.mls.policy', JSON.stringify(p)), fake);
-    await reopen(s);
+    await reopen(s, X25519_ONLY);
   }
   const problem = await bob.page.evaluate(async () => (await import('/assets/mls.js')).policyInfo()?.problem ?? null);
   if (!problem || !problem.includes('older')) throw new Error('the server\'s older policy was not refused: ' + problem);
@@ -355,7 +361,7 @@ await step('a deprecated suite re-keys the group before the next send, and back 
   // Forget the pretend policy: the real one takes over and the group moves back to hybrid.
   for (const s of [alice, bob, carol]) {
     await s.page.evaluate(() => localStorage.removeItem('ams.mls.policy'));
-    await reopen(s);
+    await reopen(s, HYBRID);
   }
   const back = `back on hybrid ${suffix}`;
   await alice.page.fill('#composer-input', back);
@@ -369,6 +375,52 @@ await step('a deprecated suite re-keys the group before the next send, and back 
     await s.page.waitForSelector(`#messages .msg .bubble:has-text("mls hello ${suffix}")`, { timeout: 15000 });
   }
   await bob.page.screenshot({ path: `${OUT}/mls-rekey.png` });
+});
+
+// Replies, reactions, edits and deletions travel inside the encrypted payload. The
+// server stores one more opaque row for each; only members see what it did.
+await step('replies, reactions, edits and deletions stay inside the ciphertext', async () => {
+  const hello = `mls hello ${suffix}`;
+  const bobMsg = bob.page.locator(`#messages .msg.peer:has-text("${hello}")`).first();
+  await bobMsg.hover();
+  await bobMsg.locator('.msg-actions [data-act=reply]').click();
+  await bob.page.waitForSelector('#composer-context:has-text("Replying to")', { timeout: 5000 });
+  const replyText = `reply ${suffix}`;
+  await bob.page.fill('#composer-input', replyText);
+  await bob.page.click('#send-btn');
+  const aliceReply = alice.page.locator(`#messages .msg.peer:has-text("${replyText}")`).first();
+  await aliceReply.waitFor({ timeout: 45000 });
+  const quoted = await aliceReply.locator('.quote span').textContent();
+  if (!quoted.includes(hello)) throw new Error(`alice's copy of the reply does not quote the original: ${quoted}`);
+  await aliceReply.hover();
+  await aliceReply.locator('.msg-actions [data-act=react][data-emoji="👍"]').click();
+  const bobOwn = bob.page.locator(`#messages .msg.me:has-text("${replyText}")`).first();
+  await bobOwn.locator('.reactions .reaction:has-text("👍")').waitFor({ timeout: 45000 });
+  await bob.page.waitForSelector(`#conversation-list .row:has-text("${groupName}") .row-preview:has-text("reacted 👍")`, { timeout: 15000 }).catch(() => {});
+  await bobOwn.hover();
+  await bobOwn.locator('.msg-actions [data-act=edit]').click();
+  await bob.page.waitForSelector('#composer-context:has-text("Editing")', { timeout: 5000 });
+  const edited = `${replyText} (edited)`;
+  await bob.page.fill('#composer-input', edited);
+  await bob.page.click('#send-btn');
+  await alice.page.waitForSelector(`#messages .msg.peer:has-text("${edited}") .edited`, { timeout: 45000 });
+  await carol.page.waitForSelector(`#messages .msg.peer:has-text("${edited}") .edited`, { timeout: 45000 });
+  const n = await alice.page.locator(`#messages .msg:has-text("${replyText}")`).count();
+  if (n !== 1) throw new Error(`alice shows ${n} copies of the edited message`);
+  const stillReacted = await alice.page.locator(`#messages .msg:has-text("${edited}") .reactions .reaction:has-text("👍")`).count();
+  if (stillReacted !== 1) throw new Error('the reaction did not survive the edit');
+  bob.page.once('dialog', (d) => d.accept());
+  const bobEdited = bob.page.locator(`#messages .msg.me:has-text("${edited}")`).first();
+  await bobEdited.hover();
+  await bobEdited.locator('.msg-actions [data-act=delete]').click();
+  await alice.page.waitForSelector('#messages .msg.deleted:has-text("Message deleted")', { timeout: 45000 });
+  await carol.page.waitForSelector('#messages .msg.deleted:has-text("Message deleted")', { timeout: 45000 });
+  const leaked = await alice.page.evaluate((s) => document.querySelector('#messages').textContent.includes(`reply ${s}`), suffix);
+  if (leaked) throw new Error('the deleted text is still shown');
+  const rows = await alice.page.evaluate(async (id) => (await (await fetch(`/api/conversations/${id}/messages`)).json()).messages, groupConvId);
+  const dump = JSON.stringify(rows);
+  if (dump.includes('reply ') || dump.includes('👍') || dump.includes('"react"') || dump.includes('"edit"') || dump.includes('"del"')) throw new Error('control payloads are visible to the server');
+  await alice.page.screenshot({ path: `${OUT}/mls-replies.png` });
 });
 
 // Sealed-sender posts can go through a privacy relay that cannot read them. The server
