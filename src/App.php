@@ -8,9 +8,11 @@ use Deost\Ams\Auth\AccountService;
 use Deost\Ams\Auth\PasskeyService;
 use Deost\Ams\Chat\ChatService;
 use Deost\Ams\Crypto\Vault;
+use Deost\Ams\Entropy\AnuQrngSource;
 use Deost\Ams\Entropy\CurlTransport;
 use Deost\Ams\Entropy\EntropyLedger;
 use Deost\Ams\Entropy\EntropyPool;
+use Deost\Ams\Entropy\FailoverSource;
 use Deost\Ams\Entropy\RandomOrgSource;
 use Deost\Ams\Http\Kernel;
 use Deost\Ams\Mls\DeliveryService;
@@ -91,8 +93,18 @@ final class App
     public function entropy(): EntropyPool
     {
         return $this->once(EntropyPool::class, function () {
-            $apiKey = Env::get('RANDOMORG_API_KEY', Env::get('RANDOMORG_API'));
-            $remote = $apiKey !== null ? new RandomOrgSource(trim($apiKey, "'\" "), new CurlTransport()) : null;
+            // Signed first: a random.org batch can be audited, an ANU batch cannot.
+            $sources = [];
+            $http = new CurlTransport();
+            $randomOrg = Env::get('RANDOMORG_API_KEY', Env::get('RANDOMORG_API'));
+            if ($randomOrg !== null && trim($randomOrg, "'\" ") !== '') {
+                $sources[] = new RandomOrgSource(trim($randomOrg, "'\" "), $http);
+            }
+            $anu = Env::get('ANU_QRNG_API_KEY');
+            if ($anu !== null && trim($anu, "'\" ") !== '') {
+                $sources[] = new AnuQrngSource(trim($anu, "'\" "), $http);
+            }
+            $remote = $sources === [] ? null : new FailoverSource($this->redis(), $sources);
 
             return new EntropyPool($this->redis(), $remote, $this->ledger(), Env::int('ENTROPY_REFILL_BYTES', 1024));
         });

@@ -17,6 +17,7 @@ namespace Deost\Ams\Entropy;
  */
 final class RandomOrgSource implements EntropySource
 {
+    public const NAME = 'random.org';
     public const ENDPOINT = 'https://api.random.org/json-rpc/4/invoke';
 
     public function __construct(
@@ -24,6 +25,11 @@ final class RandomOrgSource implements EntropySource
         private readonly HttpTransport $http,
         private readonly float $timeoutSeconds = 5.0,
     ) {
+    }
+
+    public function name(): string
+    {
+        return self::NAME;
     }
 
     public function fetch(int $bytes): EntropyBatch

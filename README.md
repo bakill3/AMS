@@ -226,6 +226,7 @@ AMS_URL=http://localhost:8080 npm test
 | Variable | Default | Description |
 |---|---|---|
 | `RANDOMORG_API_KEY` | (empty) | random.org key with Signed API access; enables signed noise and the ledger |
+| `ANU_QRNG_API_KEY` | (empty) | ANU Quantum Numbers key; a second provider, unsigned, used when random.org is down or absent |
 | `APP_KEY` | auto | Server secret (signs the transparency log, derives decoy salts). Protects no messages |
 | `ENTROPY_REFILL_BYTES` | `1024` | Noise per random.org request (32 key seeds) |
 | `ROTATE_EVERY_MESSAGES` / `ROTATE_EVERY_SECONDS` | `500` / `604800` | Scheduled key rotation |

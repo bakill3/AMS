@@ -68,6 +68,27 @@ final class EntropyPoolTest extends IntegrationTestCase
         self::assertSame(2, $stats['keys_from_local']);
     }
 
+    public function testUnsignedProvidersAreMixedInButNeverLedgered(): void
+    {
+        $this->appWithDatabase();
+        (new EntropyPool($this->redis, null, null))->flush();
+        $before = $this->ledger->summary()['batches'];
+        $pool = new EntropyPool($this->redis, new FakeUnsignedSource(), $this->ledger, refillBytes: 64);
+
+        $draw = $pool->draw(1);
+        self::assertSame('anu-qrng', $draw['source']);
+        self::assertFalse($draw['verifiable']);
+        self::assertSame(32, strlen((string) base64_decode($draw['chunk'], true)), 'the chunk travels with the draw');
+        self::assertArrayNotHasKey('signature', $draw);
+        self::assertSame($before, $this->ledger->summary()['batches'], 'nothing unsigned enters the ledger');
+
+        $claimed = $pool->claim($draw['draw_id'], 1);
+        self::assertNotNull($claimed);
+        self::assertSame('anu-qrng', $claimed['source']);
+        self::assertNull($claimed['serial'] ?? null);
+        self::assertSame(1, $pool->stats()['keys_from_unsigned']);
+    }
+
     public function testWorksWithoutAnyRemoteSource(): void
     {
         $pool = new EntropyPool($this->redis, null, $this->ledger);
@@ -76,6 +97,19 @@ final class EntropyPoolTest extends IntegrationTestCase
         self::assertSame(EntropyPool::SOURCE_LOCAL, $draw['source']);
         self::assertSame(['source' => 'local', 'serial' => null, 'index' => null], $pool->claim($draw['draw_id'], 1));
         self::assertFalse($pool->stats()['configured']);
+    }
+}
+
+final class FakeUnsignedSource implements EntropySource
+{
+    public function name(): string
+    {
+        return 'anu-qrng';
+    }
+
+    public function fetch(int $bytes): EntropyBatch
+    {
+        return new EntropyBatch(random_bytes($bytes), 0, '{}', '', '2026-12-01 00:00:00Z', provider: 'anu-qrng', signed: false);
     }
 }
 
@@ -90,6 +124,12 @@ final class FakeSignedSource implements EntropySource
         $this->serial = random_int(1_000_000, 9_000_000_000);
     }
 
+
+    public function name(): string
+    {
+        return 'random.org';
+
+    }
     public function fetch(int $bytes): EntropyBatch
     {
         $this->calls++;

@@ -15,9 +15,9 @@ final class CurlTransport implements HttpTransport
         ]);
     }
 
-    public function getRaw(string $url, float $timeoutSeconds): string
+    public function getRaw(string $url, float $timeoutSeconds, array $headers = []): string
     {
-        return $this->request($url, $timeoutSeconds, [CURLOPT_HTTPHEADER => ['Accept: application/json']]);
+        return $this->request($url, $timeoutSeconds, [CURLOPT_HTTPHEADER => ['Accept: application/json', ...$headers]]);
     }
 
     /** @param array<int, mixed> $options */

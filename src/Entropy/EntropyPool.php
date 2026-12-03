@@ -17,13 +17,18 @@ namespace Deost\Ams\Entropy;
  * mixes that chunk with its own local randomness. The draw ID is single-use and
  * the server later records which chunk seeded which key epoch.
  *
- * If random.org is unreachable or not configured, draws fall back to "local": the
- * browser then uses only its own CSPRNG. The key is still fine; the ledger just records that no noise was used.
+ * An unsigned provider (ANU QRNG) is handled differently: its chunks are queued as
+ * raw bytes, handed to the browser as-is, and never enter the ledger, because there
+ * is no receipt anyone could check. The draw names the provider so the client can
+ * say "mixed in, not verified".
+ *
+ * If no provider is reachable or configured, draws fall back to "local": the browser
+ * then uses only its own CSPRNG. The key is still fine; the ledger just records that no noise was used.
  */
 final class EntropyPool
 {
     public const CHUNK_BYTES = 32;
-    public const SOURCE_NOISE = 'random.org';
+    public const SOURCE_NOISE = RandomOrgSource::NAME;
     public const SOURCE_LOCAL = 'local';
 
     private const POOL = 'ams:entropy:pool';
@@ -57,6 +62,16 @@ final class EntropyPool
         }
 
         $drawId = bin2hex(random_bytes(16));
+
+        // "raw:<provider>:<base64 chunk>" is an unsigned provider's chunk, carried in the queue itself.
+        if (is_string($ref) && str_starts_with($ref, 'raw:')) {
+            [, $provider, $chunk] = explode(':', $ref, 3);
+            $this->redis->hIncrBy(self::STATS, 'draws_unsigned', 1);
+            $this->redis->set(self::DRAW . $drawId, json_encode(['user' => $userId, 'source' => $provider]), ['ex' => 600]);
+
+            return ['draw_id' => $drawId, 'source' => $provider, 'chunk' => $chunk, 'chunk_bytes' => self::CHUNK_BYTES, 'verifiable' => false];
+        }
+
         $batch = null;
         if (is_string($ref) && $this->ledger !== null) {
             [$serial, $index] = array_map('intval', explode(':', $ref, 2));
@@ -78,6 +93,7 @@ final class EntropyPool
         return [
             'draw_id' => $drawId,
             'source' => self::SOURCE_NOISE,
+            'verifiable' => true,
             'serial' => $batch['serial'],
             'index' => $index,
             'chunk_bytes' => self::CHUNK_BYTES,
@@ -114,7 +130,7 @@ final class EntropyPool
         ];
     }
 
-    /** Fetch a fresh signed batch from random.org. Returns true when chunks were added. */
+    /** Fetch a fresh batch from the first provider that answers. Returns true when chunks were added. */
     public function refill(): bool
     {
         if ($this->remote === null || $this->ledger === null || $this->redis->exists(self::COOLDOWN)) {
@@ -127,14 +143,22 @@ final class EntropyPool
         try {
             $batch = $this->remote->fetch($this->refillBytes);
             $chunks = intdiv(strlen($batch->bytes), self::CHUNK_BYTES);
-            $this->ledger->store($batch, $chunks);
-            $this->redis->rPush(self::POOL, ...array_map(static fn (int $i) => "{$batch->serial}:{$i}", range(0, $chunks - 1)));
+            if ($batch->signed) {
+                $this->ledger->store($batch, $chunks);
+                $this->redis->rPush(self::POOL, ...array_map(static fn (int $i) => "{$batch->serial}:{$i}", range(0, $chunks - 1)));
+            } else {
+                $this->redis->rPush(self::POOL, ...array_map(
+                    static fn (int $i) => "raw:{$batch->provider}:" . base64_encode(substr($batch->bytes, $i * self::CHUNK_BYTES, self::CHUNK_BYTES)),
+                    range(0, $chunks - 1),
+                ));
+            }
 
             $this->redis->hIncrBy(self::STATS, 'refills', 1);
             $this->redis->hIncrBy(self::STATS, 'noise_bytes', strlen($batch->bytes));
             $this->redis->hMSet(self::STATS, array_filter([
                 'last_refill_at' => time(),
-                'last_serial' => $batch->serial,
+                'last_provider' => $batch->provider,
+                'last_serial' => $batch->signed ? $batch->serial : null,
                 'bits_left' => $batch->bitsLeft,
                 'requests_left' => $batch->requestsLeft,
                 'last_error' => '',
@@ -171,6 +195,7 @@ final class EntropyPool
             'cooling_down' => $this->remote !== null && (bool) $this->redis->exists(self::COOLDOWN),
             'pool_keys' => (int) $this->redis->lLen(self::POOL),
             'keys_from_noise' => $int('draws_noise') ?? 0,
+            'keys_from_unsigned' => $int('draws_unsigned') ?? 0,
             'keys_from_local' => $int('draws_local') ?? 0,
             'noise_bytes' => $int('noise_bytes') ?? 0,
             'refills' => $int('refills') ?? 0,
@@ -178,7 +203,9 @@ final class EntropyPool
             'bits_left' => $int('bits_left'),
             'requests_left' => $int('requests_left'),
             'last_refill_at' => $int('last_refill_at'),
+            'last_provider' => ($stats['last_provider'] ?? '') !== '' ? $stats['last_provider'] : null,
             'last_error' => ($stats['last_error'] ?? '') !== '' ? $stats['last_error'] : null,
+            'providers' => $this->remote instanceof FailoverSource ? $this->remote->health() : [],
         ];
     }
 

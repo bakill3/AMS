@@ -92,4 +92,9 @@ final class FakeTransport implements HttpTransport
 
         return $this->response;
     }
+
+    public function getRaw(string $url, float $timeoutSeconds, array $headers = []): string
+    {
+        return $this->response;
+    }
 }

@@ -3,6 +3,27 @@
 Newest first. Each entry says what was built, how it was verified, and what it
 did not do. ROADMAP.md has the status of every roadmap item.
 
+## 2026-12-03: A second entropy provider, failover and health
+
+**Built.** `FailoverSource` tries the configured providers in order, puts a
+provider that failed on a cooldown so one outage does not slow every refill,
+and keeps per-provider health in Redis for the entropy inspector. The ANU
+Quantum Numbers API is the second provider. It does not sign its responses,
+so its bytes are queued raw, mixed into a key together with the browser's own
+randomness, never written to the public ledger, and the key is labelled as
+mixed but unverified rather than verified. The inspector lists each provider
+with its state and counts keys from signed, unsigned and local randomness
+separately.
+
+**Verified.** Unit tests for the failover order, the cooldown, the health
+rows, and ANU payload checks with a scripted transport. PHPStan level 8 clean.
+No live ANU key was used; the ANU path is tested against the documented
+response shape only, and the roadmap marks it as such.
+
+**Not done.** No hardware RNG provider. The random.org key in `.env` is
+still whatever the operator set; the live path was not exercised in this
+session.
+
 ## 2026-12-03: One Welcome per commit, not one per device
 
 **Built.** The client used to post the same MLS Welcome once for every device it

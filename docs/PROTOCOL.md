@@ -85,6 +85,13 @@ The browser **must**:
 
 If random.org is unavailable the draw has `source = "local"` and no noise.
 
+**Other providers.** A deployment may configure the ANU Quantum Numbers API as a
+second provider. The server tries providers in order (signed first) and rests a failed
+one for a few minutes. ANU does not sign, so its bytes are handed to the browser raw
+(`verifiable: false`), mixed into the key with local randomness, and never enter the
+ledger. The epoch records `anu-qrng` as its source and the client labels the key as
+mixed but not verified. Verification claims are made only for random.org batches.
+
 ## 3. Conversation keys and epochs
 
 ```

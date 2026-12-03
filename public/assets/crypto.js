@@ -183,6 +183,13 @@ export async function verifyRandomOrg(randomJson, signatureB64) {
  * tampered batch is refused outright.
  */
 export async function noiseFromDraw(draw) {
+  // An unsigned provider (ANU QRNG) hands over raw bytes with nothing to check. They are
+  // still mixed in with local randomness, but the key is reported as not verified.
+  if (draw.verifiable === false && typeof draw.chunk === 'string') {
+    const noise = unb64(draw.chunk);
+    if (noise.length !== CHUNK_BYTES) throw new Error('Entropy chunk has the wrong size.');
+    return { noise, verified: false, provider: draw.source };
+  }
   if (draw.source !== 'random.org') return { noise: null, verified: false };
 
   if (!(await verifyRandomOrg(draw.random, draw.signature))) {
@@ -195,11 +202,11 @@ export async function noiseFromDraw(draw) {
   const bytes = unb64(random.data[0]);
   const start = draw.index * CHUNK_BYTES;
   if (start + CHUNK_BYTES > bytes.length) throw new Error('Entropy chunk out of range.');
-  return { noise: bytes.slice(start, start + CHUNK_BYTES), verified: true };
+  return { noise: bytes.slice(start, start + CHUNK_BYTES), verified: true, provider: 'random.org' };
 }
 
 /** A fresh conversation key, seeded by a verified draw. */
 export async function keyFromDraw(draw) {
-  const { noise, verified } = await noiseFromDraw(draw);
-  return { key: mixKey(noise), verified };
+  const { noise, verified, provider = null } = await noiseFromDraw(draw);
+  return { key: mixKey(noise), verified, provider };
 }

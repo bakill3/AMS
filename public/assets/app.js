@@ -353,7 +353,9 @@ async function rotate(c, addUsers = []) {
 function announceKey(verified, draw) {
   toast(verified
     ? `Fresh key from signed atmospheric noise ⛈️ (random.org #${draw.serial} verified)`
-    : 'Fresh key from your device\'s randomness', 'ok');
+    : draw.verifiable === false
+      ? `Fresh key mixed with ${draw.source} noise (unsigned, so not verified)`
+      : 'Fresh key from your device\'s randomness', 'ok');
   refreshEntropy();
 }
 
@@ -1371,8 +1373,12 @@ function openKeyDrawer() {
   const receipt = h('div', { class: `source-card${noise ? '' : ' local'}` },
     h('span', { class: 'pillar-icon' }, icon(noise ? 'cloud' : 'cpu')),
     h('div', {},
-      h('strong', {}, noise ? `Seeded by random.org batch #${info.entropy_serial}, chunk ${info.entropy_index}` : 'Seeded by local randomness'),
-      h('span', { class: 'receipt-status' }, noise ? 'Checking random.org\'s signature in your browser…' : 'random.org was unavailable when this key was made, so your browser\'s CSPRNG supplied all 256 bits.')));
+      h('strong', {}, noise ? `Seeded by random.org batch #${info.entropy_serial}, chunk ${info.entropy_index}` : info?.source && info.source !== 'local' ? `Mixed with ${info.source} noise` : 'Seeded by local randomness'),
+      h('span', { class: 'receipt-status' }, noise
+        ? 'Checking random.org\'s signature in your browser…'
+        : info?.source && info.source !== 'local'
+          ? `${info.source} does not sign its output, so there is no receipt to check. Your browser\'s CSPRNG was mixed in as well.`
+          : 'No outside provider was available when this key was made, so your browser\'s CSPRNG supplied all 256 bits.')));
 
   if (noise) {
     receiptFor(info.entropy_serial).then(({ batch, valid }) => {
@@ -1533,12 +1539,22 @@ function openEntropyDrawer() {
       ['Gaps in serials', number(l?.missing_serials)],
     ]),
     h('a', { class: 'btn btn-ghost btn-block', href: '/ledger', target: '_blank' }, icon('ledger'), 'Open the entropy ledger'),
+    ...(s.providers?.length ? [
+      h('div', { class: 'section-title' }, 'Providers'),
+      kv(s.providers.map((p) => [
+        `${p.name}${p.signed ? ' (signed)' : ' (unsigned)'}`,
+        p.cooling_down ? `cooling down after ${p.failures} failure${p.failures === 1 ? '' : 's'}` : p.error ? `last error: ${p.error}` : p.ok_at ? 'healthy' : 'not tried yet',
+      ])),
+    ] : []),
     h('div', { class: 'section-title' }, 'Pool'),
     kv([
       ['Key seeds ready', number(s.pool_keys)],
+      ['Keys from signed noise', number(s.keys_from_noise)],
+      ...(s.keys_from_unsigned ? [['Keys from unsigned noise', number(s.keys_from_unsigned)]] : []),
+      ['Keys from local randomness', number(s.keys_from_local)],
       ['random.org bits left today', number(s.bits_left)],
       ['random.org requests left', number(s.requests_left)],
-      ['Last batch', s.last_serial ? `#${s.last_serial}` : '—'],
+      ['Last batch', s.last_serial ? `#${s.last_serial}` : s.last_provider ? `${s.last_provider} (unsigned)` : '—'],
       ...(s.last_error ? [['Last error', s.last_error]] : []),
     ]),
   ]);

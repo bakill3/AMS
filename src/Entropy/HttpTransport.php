@@ -14,4 +14,13 @@ interface HttpTransport
      * @throws EntropyUnavailable on network failure or an HTTP error status
      */
     public function postRaw(string $url, array $payload, float $timeoutSeconds): string;
+
+    /**
+     * GET and return the raw response body.
+     *
+     * @param list<string> $headers extra request headers, "Name: value"
+     *
+     * @throws EntropyUnavailable on network failure or an HTTP error status
+     */
+    public function getRaw(string $url, float $timeoutSeconds, array $headers = []): string;
 }
