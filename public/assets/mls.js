@@ -8,6 +8,7 @@
 // opened at the same time cannot share a ratchet, so it becomes a throwaway device
 // that lives only as long as that tab.
 import * as C from './crypto.js';
+import * as Relay from './relay.js';
 import { api } from './api.js';
 
 const MIN_KEY_PACKAGES = 10;
@@ -132,8 +133,9 @@ function restore() {
  */
 export async function init(me, identity) {
   try { await loadCore(); } catch (e) { console.warn('ams-core failed to load; MLS conversations are unavailable', e); return false; }
-  await loadPolicy();
+  await Promise.all([loadPolicy(), Relay.init()]);
   if (policy.problem) console.warn(policy.problem);
+  if (Relay.problem()) console.warn(Relay.problem());
   wrapKey = snapshotKey(identity);
   keys = { snapshot: `ams.mls.${me.id}`, device: `ams.mls.${me.id}.device` };
   store = (await claimOwnership(me.id)) ? localStorage : sessionStorage;
@@ -358,11 +360,10 @@ export function seal(c, payload) {
 
 /** Post a sealed message without cookie or CSRF token. */
 export function postSealed(c, message, tag) {
-  return api(`/api/mls/conversations/${c.id}/sealed`, {
-    method: 'POST',
-    body: { epoch: c.current_epoch, message, tag },
-    anonymous: true,
-  });
+  const path = `/api/mls/conversations/${c.id}/sealed`;
+  const body = { epoch: c.current_epoch, message, tag };
+  if (Relay.enabled()) return Relay.post(path, body);
+  return api(path, { method: 'POST', body, anonymous: true });
 }
 
 /**

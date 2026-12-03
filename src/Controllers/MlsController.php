@@ -7,6 +7,7 @@ namespace Deost\Ams\Controllers;
 use Deost\Ams\Http\HttpError;
 use Deost\Ams\Http\Request;
 use Deost\Ams\Http\Response;
+use Deost\Ams\Mls\RelayGate;
 
 /** HTTP face of the MLS delivery service. Blobs travel as base64; the service decodes and validates them. */
 final class MlsController extends Controller
@@ -199,14 +200,47 @@ final class MlsController extends Controller
             throw new HttpError(429, 'Slow down a little - this group is receiving messages very quickly.');
         }
 
-        $result = $this->app->mls()->sendSealed(
-            $id,
-            (int) $request->input('epoch', 0),
-            $request->string('message'),
-            $request->string('tag'),
-        );
+        return Response::json($this->sealedPost($id, $request->all()), 201);
+    }
 
-        return Response::json($result, 201);
+    /** The relay gate's key, signed by the log key, and the relays this deployment suggests. */
+    public function relayKey(): Response
+    {
+        return Response::json(['relay' => $this->app->relayGate()->describe()])->withHeader('Access-Control-Allow-Origin', '*');
+    }
+
+    /**
+     * A sealed-sender post that arrived through a privacy relay. The per-address limit
+     * is charged to the relay, which carries many browsers, so it is wider than the
+     * direct one; the per-group limit is the same either way. The answer is always 200
+     * with a sealed body, so the relay cannot tell an accepted post from a refused one.
+     */
+    public function relayInbox(Request $request): Response
+    {
+        if (!$this->app->rateLimiter()->attempt('relay-ip:' . $request->ip(), 1200, 10)) {
+            throw new HttpError(429, 'This relay is forwarding faster than the server accepts.');
+        }
+        $sealed = $this->app->relayGate()->handle($request->string('sealed'), function (string $path, array $body): array {
+            $id = RelayGate::conversationFor($path);
+            if (!$this->app->rateLimiter()->attempt("sealed:{$id}", 300, 10)) {
+                throw new HttpError(429, 'Slow down a little - this group is receiving messages very quickly.');
+            }
+
+            return ['status' => 201, 'body' => $this->sealedPost($id, $body)];
+        });
+
+        return Response::json(['sealed' => $sealed]);
+    }
+
+    /**
+     * @param array<string, mixed> $body
+     * @return array<string, mixed>
+     */
+    private function sealedPost(int $id, array $body): array
+    {
+        $string = static fn (string $key): string => is_string($body[$key] ?? null) ? $body[$key] : throw new HttpError(422, "Missing {$key}.");
+
+        return $this->app->mls()->sendSealed($id, (int) ($body['epoch'] ?? 0), $string('message'), $string('tag'));
     }
 
     /** @return list<string> */

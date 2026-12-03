@@ -75,6 +75,7 @@ export function mixKey(noise) {
 }
 
 export const sealKey = (key, recipientBoxPublic) => sodium.crypto_box_seal(key, recipientBoxPublic);
+export const boxKeypair = () => sodium.crypto_box_keypair();
 export const openKey = (sealed, boxPublic, boxSecret) => sodium.crypto_box_seal_open(sealed, boxPublic, boxSecret);
 
 /* ---------------------------------------------------------------- messages */

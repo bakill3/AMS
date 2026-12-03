@@ -6,6 +6,7 @@ import * as Passkeys from './passkeys.js';
 import { audit } from './transparency.js';
 import * as Mls from './mls.js';
 import * as Cover from './cover.js';
+import * as Relay from './relay.js';
 import { api, apiBytes, setCsrf } from './api.js';
 import {
   $, h, icon, avatar, toast, debounce, timeFmt, dateTimeFmt, shortTime, dayLabel, number, bytes, fpFormat, scramble,
@@ -1613,6 +1614,15 @@ async function openSettings() {
       h('div', { class: 'member-main' },
         h('strong', {}, 'Send cover traffic'),
         h('span', {}, 'This browser sends empty messages on a random schedule, and a few more after real ones. The server cannot tell them apart, so it learns less about when you talk. It still sees which conversations they land in, and every one is a stored row.'))),
+    h('label', { class: 'toggle-row' },
+      h('select', { id: 'relay-select', disabled: !Relay.relays().length, onchange: (e) => { Relay.choose(e.target.value || null); toast(e.target.value ? `Sealed posts now go through ${e.target.value}.` : 'Sealed posts go straight to the server.', 'ok'); } },
+        h('option', { value: '' }, 'Directly to this server'),
+        ...Relay.relays().map((u) => h('option', { value: u, selected: Relay.chosen() === u }, u))),
+      h('div', { class: 'member-main' },
+        h('strong', {}, 'Privacy relay for sealed posts'),
+        h('span', {}, Relay.problem() ? Relay.problem()
+          : Relay.relays().length ? 'Messages in MLS conversations are posted without a session. Through a relay the server does not see this browser\'s address either, and the relay sees neither the conversation nor the answer. The relay still sees your address and this server\'s.'
+            : 'This server lists no relays. An operator adds them with RELAY_URLS.'))),
     h('div', { class: 'section-title' }, 'Your public keys'),
     kv([['X25519', C.b64(state.identity.boxPublic)], ['Ed25519', C.b64(state.identity.signPublic)]]),
   ]);

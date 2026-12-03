@@ -371,6 +371,36 @@ await step('a deprecated suite re-keys the group before the next send, and back 
   await bob.page.screenshot({ path: `${OUT}/mls-rekey.png` });
 });
 
+// Sealed-sender posts can go through a privacy relay that cannot read them. The server
+// lists the relays it suggests, signs the gate key with the log key, and the browser
+// seals each request to that key with a fresh reply key.
+await step('a sealed post through the privacy relay arrives with no sender and no session', async () => {
+  const info = await carol.page.evaluate(async () => (await (await fetch('/api/relay/key')).json()).relay);
+  if (!info.relays.length) { console.log('SKIP relay: the server lists no relays (RELAY_URLS unset)'); return; }
+  const relayUrl = info.relays[0];
+  await carol.page.click('#me-button');
+  await carol.page.waitForSelector('.drawer #relay-select', { timeout: 15000 });
+  await carol.page.selectOption('#relay-select', relayUrl);
+  await carol.page.keyboard.press('Escape');
+  const chosen = await carol.page.evaluate(() => localStorage.getItem('ams.relay'));
+  if (chosen !== relayUrl) throw new Error(`relay not chosen: ${chosen}`);
+  const seen = [];
+  const onRequest = (req) => { if (req.url().startsWith(relayUrl)) seen.push(req.method()); };
+  carol.page.on('request', onRequest);
+  const text = `via relay ${suffix}`;
+  await carol.page.fill('#composer-input', text);
+  await carol.page.click('#send-btn');
+  await alice.page.waitForSelector(`#messages .msg.peer .bubble:has-text("${text}")`, { timeout: 45000 });
+  await bob.page.waitForSelector(`#messages .msg.peer .bubble:has-text("${text}")`, { timeout: 45000 });
+  carol.page.off('request', onRequest);
+  if (!seen.includes('POST')) throw new Error(`no POST went to the relay; relay requests seen: ${seen.join(', ') || 'none'}`);
+  const rows = await alice.page.evaluate(async (id) => (await (await fetch(`/api/conversations/${id}/messages`)).json()).messages, groupConvId);
+  const last = rows[rows.length - 1];
+  if (last.sender_id !== null || last.sender) throw new Error('the relayed row names a sender: ' + JSON.stringify({ sender_id: last.sender_id, sender: last.sender }));
+  await carol.page.evaluate(() => localStorage.removeItem('ams.relay'));
+  await carol.page.screenshot({ path: `${OUT}/relay.png` });
+});
+
 await alice.page.screenshot({ path: `${OUT}/alice.png` });
 await bob.page.screenshot({ path: `${OUT}/bob.png` });
 await browser.close();

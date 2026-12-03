@@ -92,6 +92,8 @@ final class Kernel
             ->post('/api/mls/conversations/{id}/delivery-key', [MlsController::class, 'deliveryKey'], $auth)
             // No session, no cookie: the server learns the group, not the member.
             ->post('/api/mls/conversations/{id}/sealed', [MlsController::class, 'sendSealed'], $public)
+            ->get('/api/relay/key', [MlsController::class, 'relayKey'], $public)
+            ->post('/api/relay/inbox', [MlsController::class, 'relayInbox'], $public)
             ->get('/api/stream', [StreamController::class, 'stream'], $auth);
     }
 
@@ -137,6 +139,10 @@ final class Kernel
         $connect = "'self'";
         if (($realtime = Env::get('REALTIME_PUBLIC_URL')) !== null) {
             $connect .= ' ' . preg_replace('#^(https?://[^/]+).*$#', '$1', $realtime);
+        }
+        // Browsers may only talk to relays the operator lists; the page cannot be pointed elsewhere.
+        foreach (App::relayUrls() as $relay) {
+            $connect .= ' ' . $relay;
         }
 
         return [

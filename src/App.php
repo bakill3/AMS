@@ -16,6 +16,7 @@ use Deost\Ams\Entropy\FailoverSource;
 use Deost\Ams\Entropy\RandomOrgSource;
 use Deost\Ams\Http\Kernel;
 use Deost\Ams\Mls\DeliveryService;
+use Deost\Ams\Mls\RelayGate;
 use Deost\Ams\Mls\SuitePolicy;
 use Deost\Ams\Realtime\EventBus;
 use Deost\Ams\Realtime\Presence;
@@ -170,6 +171,33 @@ final class App
             (string) Env::get('MLS_CIPHERSUITES_DEPRECATED', ''),
             Env::int('MLS_POLICY_VERSION', 1),
         ));
+    }
+
+    public function relayGate(): RelayGate
+    {
+        return $this->once(RelayGate::class, fn () => new RelayGate(
+            $this->vault()->derive('relay-gate-box-key'),
+            $this->transparency(),
+            self::relayUrls(),
+        ));
+    }
+
+    /**
+     * RELAY_URLS: comma-separated origins of privacy relays this deployment suggests.
+     *
+     * @return list<string>
+     */
+    public static function relayUrls(): array
+    {
+        $urls = [];
+        foreach (explode(',', (string) Env::get('RELAY_URLS', '')) as $url) {
+            $url = rtrim(trim($url), '/');
+            if (preg_match('#^https?://[^/\s]+$#', $url) === 1) {
+                $urls[] = $url;
+            }
+        }
+
+        return $urls;
     }
 
     public function mls(): DeliveryService

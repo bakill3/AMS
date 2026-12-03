@@ -349,6 +349,22 @@ current one (409) or an epoch with no key yet (404). The tag is unique per
 conversation, so the same blob cannot be delivered twice. Rate limits for the sealed
 endpoint are per group and per address, since there is no account to charge.
 
+**Privacy relay.** A sealed post still reaches the server from the sender's address.
+A browser that does not want that chooses a relay the server lists (`RELAY_URLS`,
+offered in Settings and added to the page's `connect-src`). The server publishes an
+X25519 gate key at `GET /api/relay/key`, signed with the transparency log key over
+`"ams:relay-key:v1:" ‖ public_key`; the browser checks it against the pinned log key.
+It then seals `{path, body, reply_key}` to that key with `crypto_box_seal`, where
+`reply_key` is a fresh X25519 key for this one request, and posts `{target, sealed}` to
+the relay with no cookies. The relay forwards `{sealed}` to `target/api/relay/inbox`
+with nothing identifying the browser. The server opens the box, accepts only
+`/api/mls/conversations/{id}/sealed` paths, applies the same checks as a direct sealed
+post, and answers `{status, body}` sealed to `reply_key`, always with HTTP 200 towards
+the relay. The relay learns who talks to which server and when; the server learns which
+group and loses the address. Both halves run by one party learn what the server alone
+would. The relay is a single file, `relay/index.php`, that forwards only to the origins
+in its `RELAY_TARGETS`.
+
 The delivery key proves membership of one epoch and nothing more: it is not a message
 key, it changes with every commit, and a member who leaves cannot derive the next one.
 Commits and proposals are still posted with a session, because the server has to

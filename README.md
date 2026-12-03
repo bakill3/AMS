@@ -45,9 +45,11 @@ Signatures stay Ed25519, so authentication is classical ([docs/PQ-AUTH.md](docs/
 
 **Which suite.** The server publishes a signed, versioned list of allowed, preferred and deprecated MLS ciphersuites. Browsers pin the version so the list can only tighten, publish key packages on the preferred suite, and re-key a group on a deprecated suite before the next message. Three suites are compiled in; the hybrid ML-KEM-768 + X25519 one with AES-128-GCM is the default.
 
+**Through a relay.** A sealed post can travel through a privacy relay somebody else runs ([relay/](relay/)). The request is sealed to a server key signed by the transparency log, the answer is sealed to a one-time key the browser put inside, so the relay reads nothing and the server never sees the browser's address. Chosen per browser in Settings.
+
 **The older protocol, still supported.** Conversations created before MLS, or with someone who has no device yet, use the v3 design: one key per epoch, seeded from signed noise and rotated whenever someone joins or leaves. A conversation is pinned to its protocol, and both sides refuse mixed envelopes. v3 has no post-quantum protection, no per-message forward secrecy and no sealed sender. A v3 conversation can be upgraded in place from its key panel once every member has a device; the old messages stay readable and keep their v3 properties.
 
-**Not implemented.** A relay independent of Tor, federation, encrypted account recovery, replies, reactions and the other messaging features, calls, on-device AI, reproducible wasm builds and signed releases. AMS has not been independently audited.
+**Not implemented.** Federation, encrypted account recovery, replies, reactions and the other messaging features, calls, on-device AI, reproducible wasm builds and signed releases. AMS has not been independently audited.
 
 <img src="docs/brand/divider.svg" width="100%" alt="">
 
@@ -161,7 +163,7 @@ tests/                    PHPUnit (unit, integration, adversarial) · Playwright
 | Weak or dishonest randomness provider | Protected for v3 keys. Signed batches are verified, unsigned ones never enter the ledger, browser randomness is always mixed in. MLS keys come from the browser CSPRNG. |
 | Recorded traffic read by a future quantum computer | Protected for MLS conversations (ML-KEM-768 + X25519). Not for v3. Authentication is classical in both. |
 | Past messages after a stolen key | Protected in MLS (per-message keys). Not in v3. |
-| Server learning who wrote a message | Protected in MLS (sealed sender). Not in v3. The poster's IP is visible on the clear web; over Tor it is not. |
+| Server learning who wrote a message | Protected in MLS (sealed sender). Not in v3. The poster's IP is visible on the clear web unless the post goes through a privacy relay or Tor. |
 | Server learning who you look up | Partly. One of 256 hash buckets, not the name. Thin on a small deployment. |
 | Server learning who talks to whom and when | Partly. Membership is visible. Timing is blurred only when cover traffic is on. |
 | Compromised browser, or a server shipping malicious JavaScript | Not protected. SRI and a strict CSP limit injection, but the server still serves the code that does the cryptography. |

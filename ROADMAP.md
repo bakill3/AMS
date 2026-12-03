@@ -28,6 +28,9 @@ been independently audited.
   ANU QRNG as an unsigned second provider.
 - Private contact discovery by hash bucket.
 - Tor hidden service profile with `Onion-Location`.
+- Privacy relay for sealed-sender posts: a one-file relay anyone can run,
+  requests and answers sealed with libsodium boxes, the server's gate key signed
+  by the transparency log, relays allow-listed in the page's CSP.
 - Zero-knowledge accounts, passkeys with WebAuthn PRF, encrypted attachments,
   fixed-size padding, cover traffic (opt in, per browser).
 - CI: PHPUnit on PHP 8.2 to 8.4, PHPStan level 8, Rust tests and wasm build on
@@ -48,7 +51,7 @@ been independently audited.
   ([docs/PQ-AUTH.md](docs/PQ-AUTH.md)); a policy pushed to clients mid-session
   rather than on the next sign-in.
 - Encrypted account recovery and device sync without an open session.
-- A relay independent of Tor; anonymous delivery queues.
+- Anonymous delivery queues; relaying of fetches as well as posts.
 - Federation between servers with store-and-forward and identity portability.
 - Messaging features: replies, reactions, edits, forwarding, mentions, pins,
   search over local history, disappearing messages, voice messages, calls.
