@@ -129,6 +129,23 @@ jobs:
           workspaces: core
       - run: cargo test
       - run: cargo build --release --target wasm32-unknown-unknown
+      # The committed wasm must be what core/ builds. Same toolchain and wasm-bindgen as
+      # the lockfile; a mismatch means someone committed a binary the source does not
+      # explain. Reported as a warning until the build has proven reproducible on Linux.
+      - name: Reproducible wasm check
+        continue-on-error: true
+        run: |
+          set -e
+          curl -fsSL https://github.com/rustwasm/wasm-bindgen/releases/download/0.2.130/wasm-bindgen-0.2.130-x86_64-unknown-linux-musl.tar.gz | tar xz
+          ./wasm-bindgen-0.2.130-x86_64-unknown-linux-musl/wasm-bindgen --target web --out-dir /tmp/wasm-check --out-name ams_core target/wasm32-unknown-unknown/release/ams_core.wasm
+          for f in ams_core_bg.wasm ams_core.js ams_core.d.ts ams_core_bg.wasm.d.ts; do
+            if cmp -s "/tmp/wasm-check/$f" "../public/assets/core/$f"; then
+              echo "reproduced $f ($(sha256sum "/tmp/wasm-check/$f" | cut -c1-16))"
+            else
+              echo "::warning title=wasm::$f built from core/ differs from the committed file ($(stat -c %s "/tmp/wasm-check/$f") vs $(stat -c %s "../public/assets/core/$f") bytes)"
+              exit 1
+            fi
+          done
 
   browser:
     name: Browser scenarios (Playwright)
