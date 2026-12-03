@@ -20,20 +20,21 @@ safety depends on it; use [Signal](https://signal.org) for that.
 | Traffic analysis of message length | ✅ (partial) | Payloads are padded to fixed size buckets. |
 | A compromised device or browser | ❌ (while it lasts) | Unlocked keys are in memory and `sessionStorage` of that tab. MLS state is in `localStorage`, sealed under a key derived from the unlocked identity. Once the owner revokes the device from another session, the next commit removes its leaf and it cannot read anything sent after that. |
 | A server talking clients down to the weaker v3 protocol | ✅ | A conversation keeps its protocol; the server refuses mixed envelopes and refuses to create v3 conversations between people who all have MLS devices. Clients refuse to decode an envelope of the wrong version. |
-| A malicious server serving modified JavaScript | ❌ | A limit of every web-based E2E app. A signed desktop client is on the roadmap. |
+| A malicious server serving modified JavaScript | ❌ | A limit of every web-based E2E app. SRI and a strict CSP limit injection, but the server serves the code that does the cryptography. |
 | Past messages after an identity key is stolen | ✅ MLS / ❌ v3 | MLS conversations get per-message forward secrecy and post-compromise security from the group ratchet (OpenMLS). Older v3 conversations have per-epoch keys only. |
 | Someone with your identity key adding a device | ✅ (detectable) | Every device binding and revocation is logged in the transparency log; your own client checks that each live binding is a device it created, and a revoked id cannot be re-registered with its old signature. |
 | Someone recording traffic today to decrypt with a quantum computer later | ✅ MLS / ❌ v3 | New MLS groups establish keys with ML-KEM-768 + X25519 (X-Wing). v3 conversations use X25519 only. Signatures remain Ed25519, so a quantum adversary could still forge, just not read. |
-| Metadata (who talks to whom, when) | ❌ | Visible to the server. |
+| The server learning who wrote a message | ✅ MLS / ❌ v3 | Sealed sender: MLS messages are posted without a session and stored with no sender. The poster's IP is still visible on the clear web; over the Tor profile it is not. |
+| The server learning who you look up | ✅ (partial) | Contact discovery sends one of 256 hash buckets, not the name. Thin on a small deployment. |
+| Metadata (who talks to whom, when) | ❌ | Membership is visible to the server. Timing is blurred only when a user turns on cover traffic. |
 
 The full construction is specified in [docs/PROTOCOL.md](docs/PROTOCOL.md).
 
 ## How AMS compares
 
 AMS does **not** claim to be as secure as Signal. Signal has signed native apps and
-years of formal analysis. AMS now gets its ratchets from the same kind of
-reviewed libraries (OpenMLS, vodozemac) instead of writing its own, but the glue around
-them is new and unaudited. AMS goes further in one narrow area: the randomness behind
+years of formal analysis. AMS gets its ratchets from reviewed libraries (OpenMLS, vodozemac) instead of
+writing its own, but the glue around them is new and unaudited. AMS goes further in one narrow area: the randomness behind
 every key is **auditable**, with random.org signatures you can verify in your browser
 and a public ledger with gap-free serial numbers.
 

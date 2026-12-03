@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace Deost\Ams\Tests\Integration;
 
 use Deost\Ams\Crypto\Protocol;
-use Deost\Ams\Http\HttpError;
 use Deost\Ams\Repository\UserRepository;
 
 /**

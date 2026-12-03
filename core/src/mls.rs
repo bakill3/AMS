@@ -141,9 +141,6 @@ impl MlsClient {
             .ok_or_else(|| Error::Input(format!("not in group {group_id}")))
     }
 
-    /// Add members by their KeyPackages. Returns `{commit, welcome}`; the caller
-    /// must deliver the commit to existing members and the welcome to the new ones,
-    /// then call `mergePendingCommit` once the server has accepted the commit.
     /// Which ciphersuite a serialised KeyPackage was made for. Packages published
     /// before a suite change are still on the server; the caller skips those.
     pub fn key_package_ciphersuite(&self, key_package: &str) -> Result<String> {
@@ -153,6 +150,9 @@ impl MlsClient {
         Ok(format!("{:?}", kp.ciphersuite()))
     }
 
+    /// Add members by their KeyPackages. Returns `{commit, welcome}`; the caller
+    /// must deliver the commit to existing members and the welcome to the new ones,
+    /// then call `mergePendingCommit` once the server has accepted the commit.
     pub fn add_members(&self, group_id: &str, key_packages: &[String]) -> Result<CommitOut> {
         let mut group = self.group(group_id)?;
         let mut packages = Vec::with_capacity(key_packages.len());

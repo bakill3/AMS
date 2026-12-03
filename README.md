@@ -5,11 +5,10 @@
 <p align="center">
   <a href="https://github.com/bakill3/AMS/actions/workflows/ci.yml"><img src="https://github.com/bakill3/AMS/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="LICENSE.md"><img src="https://img.shields.io/badge/license-MIT-2dd4bf" alt="MIT license"></a>
-  <a href="docs/PROTOCOL.md"><img src="https://img.shields.io/badge/protocol-documented-60a5fa" alt="Protocol documentation"></a>
 </p>
 
 <p align="center">
-  <b>AMS is an open-source, self-hosted messenger where the cryptography is checkable, not promised.</b><br>
+  <b>AMS is an open-source, self-hosted messenger whose security claims you can check yourself.</b><br>
   Messages are encrypted in the browser with hybrid post-quantum MLS. The server stores ciphertext with no sender on the row.<br>
   Every public key and every batch of randomness sits in a public log your browser verifies.
 </p>
@@ -27,7 +26,7 @@
 
 ## What is implemented
 
-Everything on these cards exists in the code, is wired into the app and has tests that ran in CI. [ROADMAP.md](ROADMAP.md) keeps the honest status of every item, including the ones that are not here.
+Everything below is in the code, wired into the app and covered by tests that run in CI. [ROADMAP.md](ROADMAP.md) lists what is not.
 
 <table>
   <tr>
@@ -42,21 +41,11 @@ Everything on these cards exists in the code, is wired into the app and has test
   </tr>
 </table>
 
-**In more detail**
-
-- **Hybrid post-quantum MLS.** New conversations, direct and group, are MLS (RFC 9420) groups on `MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519` from the MLS working group's post-quantum draft, as implemented by OpenMLS 0.9 and compiled to wasm from [core/](core/). Signatures stay Ed25519, so authentication is classical ([docs/PQ-AUTH.md](docs/PQ-AUTH.md) says why).
-- **Sealed sender.** The browser posts MLS messages without a session. Membership is proved with a tag under a per-epoch key exported from the group, so an outsider cannot post and a removed member loses the key at the next commit. Recipients attribute messages from the MLS credential.
-- **Device identities, revocation and multi-device sync.** Each browser profile is a device with its own signature key, bound to the account key in the transparency log. Revoking a device blocks sending in every group it sat in until a member commits the leaf out, which the next sender does automatically. A new device is added to every group by one of the owner's open sessions and receives that session's opened history, sealed to the account key.
-- **Key transparency with witnesses.** Identity keys and device bindings go into an RFC 9162 Merkle log with a signed tree head. The browser verifies inclusion and consistency proofs, checks every entry under its own name, and pins the log key. Witnesses cosign heads they checked against their own copy and cross-check each other; clients pin the witness set and require a majority. The group inspector shows whether the log binds each leaf's key to its device.
-- **Auditable entropy with failover.** random.org's signed batches are stored verbatim in a public ledger with serial-gap detection and verified in the browser against random.org's pinned key. Providers are tried in order with per-provider cooldown and health in Redis; the ANU Quantum Numbers API is the second provider. ANU does not sign, so its bytes are mixed in but never ledgered. Browser randomness is always mixed in.
-- **Private contact discovery.** No name search on the server. The browser hashes the username, asks for one of 256 buckets and matches locally.
-- **Tor.** A compose profile publishes the stack as a v3 onion service, the server sends `Onion-Location` on the clear web, and the client shows a badge on the onion origin ([docs/TOR.md](docs/TOR.md)).
-- **Zero-knowledge accounts.** Argon2id in the browser derives a login key and a vault key; the password never reaches the server. Passkeys sign in and, with the WebAuthn PRF extension, unlock the keys without the password.
-- **The rest of a chat app.** Realtime delivery over Server-Sent Events from a ReactPHP process. Attachments encrypted in the browser before upload. Fixed-size padding. Subresource Integrity on every script, a CSP with no inline scripts, no third-party requests.
+Signatures stay Ed25519, so authentication is classical ([docs/PQ-AUTH.md](docs/PQ-AUTH.md) explains why). A new device is added to every group by one of the owner's open sessions and receives that session's opened history. Accounts are zero-knowledge: Argon2id in the browser derives a login key and a vault key, and passkeys with the WebAuthn PRF extension unlock the keys without the password. Contact discovery sends a hash bucket, not the name. Attachments are encrypted before upload, payloads are padded to fixed sizes, and an opt-in setting sends cover traffic the server cannot tell from real messages.
 
 **The older protocol, still supported.** Conversations created before MLS, or with someone who has no device yet, use the v3 design: one key per epoch, seeded from signed noise and rotated whenever someone joins or leaves. A conversation is pinned to its protocol, and both sides refuse mixed envelopes. v3 has no post-quantum protection, no per-message forward secrecy and no sealed sender. A v3 conversation can be upgraded in place from its key panel once every member has a device; the old messages stay readable and keep their v3 properties.
 
-**Not implemented.** Traffic shaping against timing analysis, a relay independent of Tor, federation, encrypted account recovery, replies and reactions and the other messaging features, calls, on-device AI, reproducible wasm builds and signed releases. AMS has not been independently audited.
+**Not implemented.** A relay independent of Tor, federation, encrypted account recovery, replies, reactions and the other messaging features, calls, on-device AI, reproducible wasm builds and signed releases. AMS has not been independently audited.
 
 <img src="docs/brand/divider.svg" width="100%" alt="">
 
@@ -88,7 +77,7 @@ Everything on these cards exists in the code, is wired into the app and has test
   <img src="docs/screenshots/mobile-cipher.png" alt="Cipher view on mobile" width="30%">
 </p>
 
-<sub>These screenshots predate the MLS inspector and sealed sender; they will be refreshed with the release. Neither public page needs an account.</sub>
+<sub>The screenshots predate the MLS inspector and sealed sender. Neither public page needs an account.</sub>
 
 <img src="docs/brand/divider.svg" width="100%" alt="">
 
@@ -172,7 +161,7 @@ tests/                    PHPUnit (unit, integration, adversarial) · Playwright
 | Past messages after a stolen key | Protected in MLS (per-message keys). Not in v3. |
 | Server learning who wrote a message | Protected in MLS (sealed sender). Not in v3. The poster's IP is visible on the clear web; over Tor it is not. |
 | Server learning who you look up | Partly. One of 256 hash buckets, not the name. Thin on a small deployment. |
-| Server learning who talks to whom and when | Not protected. Membership and timing are visible; traffic shaping is planned. |
+| Server learning who talks to whom and when | Partly. Membership is visible. Timing is blurred only when cover traffic is on. |
 | Compromised browser, or a server shipping malicious JavaScript | Not protected. SRI and a strict CSP limit injection, but the server still serves the code that does the cryptography. |
 | Independent audit | None. |
 
@@ -182,7 +171,7 @@ tests/                    PHPUnit (unit, integration, adversarial) · Playwright
 
 I started AMS in 2024 with one idea: use random.org's atmospheric noise (radio static from receivers tuned between stations) to generate encryption keys for a chat app. That first version never really worked, and the "encryption" was a character shift.
 
-Version 2 was a rewrite around the same idea, done properly. random.org's Signed API signs every batch of noise, the browser verifies that signature before mixing the noise into a key, and a public ledger keeps every batch so anyone can check where the randomness came from. End-to-end encryption, a transparency log for keys and a server that only ever handles ciphertext grew around that. The current version adds MLS groups, device identities, sealed sender and the Rust core. The signed noise still seeds v3 keys and the ledger still records every batch; MLS groups draw their randomness from the browser through OpenMLS, and feeding them verified entropy as a supplementary source is on the roadmap.
+Version 2 was a rewrite around the same idea, done properly. random.org's Signed API signs every batch of noise, the browser verifies that signature before mixing the noise into a key, and a public ledger keeps every batch so anyone can check where the randomness came from. End-to-end encryption, a transparency log for keys and a server that only ever handles ciphertext grew around that. The current version adds MLS groups, device identities, sealed sender and the Rust core. The signed noise still seeds v3 keys and the ledger still records every batch; MLS groups draw their randomness from the browser through OpenMLS.
 
 ## Development
 
@@ -194,11 +183,11 @@ cd tests/browser && npm install && npx playwright install chromium
 AMS_URL=http://localhost:8080 npm test                         # v3 and MLS browser scenarios
 ```
 
-CI runs PHPUnit on PHP 8.2 to 8.4, PHPStan, the Rust tests and wasm build on a pinned toolchain, the Docker smoke test, both browser scenarios against the full stack, dependency advisories for Composer, Cargo and npm, and publishes a CycloneDX software bill of materials on every run. The browser scenarios cover registration, realtime delivery, attachments, group rotation, passkeys, device revocation, history transfer to a new device, sealed sender, contact discovery, the inspector's log check and a rejected downgrade.
+CI runs PHPUnit on PHP 8.2 to 8.4, PHPStan, the Rust tests and wasm build on a pinned toolchain, the Docker smoke test, both browser scenarios against the full stack, dependency advisories for Composer, Cargo and npm, and publishes a CycloneDX software bill of materials on every run. The browser scenarios cover registration, realtime delivery, attachments, group rotation, passkeys, device revocation, history transfer to a new device, sealed sender, contact discovery, the inspector's log check, a rejected downgrade, the v3 to MLS migration and cover traffic.
 
-The wasm module in `public/assets/core` is committed as a build output. A rebuild with the pinned toolchain reproduces the JavaScript glue byte for byte but not yet the wasm binary, so nothing verifies that the distributed module matches the source. That is tracked in the roadmap.
+The wasm module in `public/assets/core` is committed as a build output. A rebuild with the pinned toolchain reproduces the JavaScript glue byte for byte but not yet the wasm binary, so nothing verifies that the distributed module matches the source.
 
-The artwork in `docs/brand/` is generated; the noise in it is a seeded random walk, not real atmospheric noise.
+The artwork in `docs/brand/` is drawn by `docs/brand/generate.js`.
 
 ## License
 
