@@ -90,6 +90,8 @@ final class DeliveryService
         $device = $this->requireDevice($userId, $deviceId);
         if ($replace) {
             $this->devices->discardUnclaimed($device['id']);
+        } else {
+            $this->devices->discardExpired($device['id']);
         }
         $raw = [];
         foreach ($packages as $b64) {

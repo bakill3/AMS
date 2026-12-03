@@ -16,7 +16,8 @@ use PDO;
  */
 final class DeviceRepository
 {
-    public function __construct(private readonly PDO $pdo)
+    /** @param int $ttlDays how long an unclaimed key package stays claimable */
+    public function __construct(private readonly PDO $pdo, private readonly int $ttlDays = 30)
     {
     }
 
@@ -72,10 +73,10 @@ final class DeviceRepository
         }
         $marks = implode(',', array_fill(0, count($userIds), '?'));
         $stmt = $this->pdo->prepare(
-            "SELECT d.*, (SELECT COUNT(*) FROM key_packages k WHERE k.device_id = d.id AND k.claimed_at IS NULL) AS packages
+            "SELECT d.*, (SELECT COUNT(*) FROM key_packages k WHERE k.device_id = d.id AND k.claimed_at IS NULL AND k.created_at > NOW(3) - INTERVAL ? DAY) AS packages
              FROM devices d WHERE d.user_id IN ($marks) AND d.revoked_at IS NULL ORDER BY d.user_id, d.id"
         );
-        $stmt->execute(array_values($userIds));
+        $stmt->execute([$this->ttlDays, ...array_values($userIds)]);
 
         return array_values(array_map(self::present(...), $stmt->fetchAll()));
     }
@@ -137,10 +138,24 @@ final class DeviceRepository
         $this->pdo->prepare('DELETE FROM key_packages WHERE device_id = ? AND claimed_at IS NULL')->execute([$deviceId]);
     }
 
+    /**
+     * Drop unclaimed packages older than the TTL. A package that sat on the server for
+     * weeks is one whose private key has sat in a browser's storage just as long; the
+     * device publishes fresh ones instead.
+     */
+    public function discardExpired(int $deviceId): int
+    {
+        $stmt = $this->pdo->prepare('DELETE FROM key_packages WHERE device_id = ? AND claimed_at IS NULL AND created_at <= NOW(3) - INTERVAL ? DAY');
+        $stmt->execute([$deviceId, $this->ttlDays]);
+
+        return $stmt->rowCount();
+    }
+
+    /** Unclaimed packages still young enough to hand out. */
     public function unclaimedCount(int $deviceId): int
     {
-        $stmt = $this->pdo->prepare('SELECT COUNT(*) FROM key_packages WHERE device_id = ? AND claimed_at IS NULL');
-        $stmt->execute([$deviceId]);
+        $stmt = $this->pdo->prepare('SELECT COUNT(*) FROM key_packages WHERE device_id = ? AND claimed_at IS NULL AND created_at > NOW(3) - INTERVAL ? DAY');
+        $stmt->execute([$deviceId, $this->ttlDays]);
 
         return (int) $stmt->fetchColumn();
     }
@@ -157,10 +172,10 @@ final class DeviceRepository
         $out = [];
         $this->pdo->beginTransaction();
         try {
-            $pick = $this->pdo->prepare('SELECT id, key_package FROM key_packages WHERE device_id = ? AND claimed_at IS NULL ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED');
+            $pick = $this->pdo->prepare('SELECT id, key_package FROM key_packages WHERE device_id = ? AND claimed_at IS NULL AND created_at > NOW(3) - INTERVAL ? DAY ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED');
             $claim = $this->pdo->prepare('UPDATE key_packages SET claimed_by = ?, claimed_at = NOW(3) WHERE id = ?');
             foreach ($deviceIds as $deviceId) {
-                $pick->execute([$deviceId]);
+                $pick->execute([$deviceId, $this->ttlDays]);
                 $row = $pick->fetch();
                 if (!$row) {
                     continue;

@@ -163,7 +163,7 @@ final class App
 
     public function devices(): DeviceRepository
     {
-        return $this->once(DeviceRepository::class, fn () => new DeviceRepository($this->pdo()));
+        return $this->once(DeviceRepository::class, fn () => new DeviceRepository($this->pdo(), Env::int('KEY_PACKAGE_TTL_DAYS', 30)));
     }
 
     public function suitePolicy(): SuitePolicy

@@ -286,7 +286,10 @@ the server before, but cannot loosen it.
 
 **Key packages.** Each device publishes MLS KeyPackages on the preferred suite, 20 at
 a time, topped up when fewer than 10 remain. A device that finds the preferred suite
-changed since its last visit replaces every package it has on the server. Claiming a
+changed since its last visit replaces every package it has on the server. An unclaimed
+package older than `KEY_PACKAGE_TTL_DAYS` (30 by default) is never handed out again and
+is deleted the next time its device publishes; the device does not count it and tops up,
+so the private half of a stale package is not kept waiting in a browser for months. Claiming a
 package for a user consumes one per device of that user; the claimer ignores a package
 whose suite is not allowed or does not match the group it is adding to (an MLS group
 has one suite for its whole life).
