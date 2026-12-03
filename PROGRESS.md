@@ -3,6 +3,17 @@
 Newest first. Each entry says what was built, how it was verified, and what it
 did not do. ROADMAP.md has the status of every roadmap item.
 
+## 2026-12-03: SBOM in CI
+
+**Built.** A `sbom` job runs Syft over the repository and publishes a CycloneDX
+JSON bill of materials as a workflow artifact. It covers Composer, Cargo and
+the browser-test npm packages (that lock file is generated in the job, since
+it is not committed). The job fails if the document lists fewer than fifty
+components, which would mean a lock file was not picked up.
+
+**Not done.** Nothing signs the SBOM or a release, and the committed wasm
+module is not checked against the Rust source it claims to come from.
+
 ## 2026-12-03: Crypto inspector upgrade
 
 **Built.** The group inspector now checks every leaf against the transparency

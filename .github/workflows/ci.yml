@@ -169,3 +169,30 @@ jobs:
           node-version: 22
       - run: npm install --package-lock-only --no-audit --no-fund && npm audit --audit-level=high
         working-directory: tests/browser
+
+  sbom:
+    name: Software bill of materials
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      # The browser-test lock file is not committed; generate it so those packages are listed too.
+      - run: npm install --package-lock-only --no-audit --no-fund
+        working-directory: tests/browser
+      # Syft reads composer.lock, core/Cargo.lock and tests/browser/package-lock.json.
+      - uses: anchore/sbom-action@v0
+        with:
+          path: .
+          format: cyclonedx-json
+          output-file: ams-sbom.cdx.json
+          upload-artifact: false
+      - run: |
+          node -e 'const s=require("./ams-sbom.cdx.json"); const n=(s.components||[]).length; console.log(n, "components"); if (n < 50) process.exit(1);'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sbom
+          path: ams-sbom.cdx.json

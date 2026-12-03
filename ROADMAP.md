@@ -93,6 +93,7 @@ Planned. None started. These need the device-identity and ratchet work first.
 | Rust tests (6, covering ratchet properties) | done |
 | Rust and wasm build in CI | done |
 | Dependency advisories (`cargo audit`, `composer audit`, `npm audit`) | done, CI job `audit`. `core/.cargo/audit.toml` lists six ignored RustSEC advisories, each checked with `cargo tree -i` on both targets: four are lockfile-only (optional OpenMLS providers never compiled), crypto-bigint is compiled but only reached by the P-curve suites this crate never selects, curve25519-dalek 4.1.3 is compiled but its buggy AVX-512 path is gated behind a nightly cfg. All six are fixed only in the openmls 0.10 release candidates, which change key derivation for the PQ suite; taking that is a migration, not an update. |
-| SBOM, signed releases | planned |
+| SBOM | done, CI job `sbom`. Syft writes a CycloneDX bill of materials over `composer.lock`, `core/Cargo.lock` and the browser-test lock file on every run and keeps it as an artifact; the job fails if it finds suspiciously few components. |
+| Signed releases, reproducible builds | planned. The wasm module is committed as a build output and nothing checks that it matches `core/`. |
 | Fuzzing, property tests, formal models | planned |
 | Independent audit | not done. AMS has not been audited. |
