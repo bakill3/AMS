@@ -45,7 +45,7 @@ Signatures stay Ed25519, so authentication is classical ([docs/PQ-AUTH.md](docs/
 
 **Which suite.** The server publishes a signed, versioned list of allowed, preferred and deprecated MLS ciphersuites. Browsers pin the version so the list can only tighten, publish key packages on the preferred suite, and re-key a group on a deprecated suite before the next message. Three suites are compiled in; the hybrid ML-KEM-768 + X25519 one with AES-128-GCM is the default.
 
-**Inside the ciphertext.** Replies quote the original, six emoji react, and the sender can edit or delete a message. Each of these is one more padded row to the server, which cannot tell a reaction from a message.
+**Inside the ciphertext.** Replies quote the original, six emoji react, the sender can edit or delete a message, text can be forwarded, members can be mentioned, and a timer makes messages disappear from every device. Each of these is one more padded row to the server, which cannot tell a reaction from a message.
 
 **Through a relay.** A sealed post can travel through a privacy relay somebody else runs ([relay/](relay/)). The request is sealed to a server key signed by the transparency log, the answer is sealed to a one-time key the browser put inside, so the relay reads nothing and the server never sees the browser's address. Chosen per browser in Settings.
 
@@ -55,7 +55,7 @@ Signatures stay Ed25519, so authentication is classical ([docs/PQ-AUTH.md](docs/
 
 **If the password is lost.** A recovery code, created in Settings and shown once, wraps the keys in the browser. Proving it sets a new password and changes nothing else: same keys, same devices, same passkeys, same safety number. The server holds a hash and a ciphertext it cannot open.
 
-**Not implemented.** Cross-server conversations, forwarding, mentions, disappearing messages, calls, on-device AI, reproducible wasm builds and signed releases. AMS has not been independently audited.
+**Not implemented.** Cross-server conversations, pins, search, voice messages, calls, on-device AI, reproducible wasm builds and signed releases. AMS has not been independently audited.
 
 <img src="docs/brand/divider.svg" width="100%" alt="">
 

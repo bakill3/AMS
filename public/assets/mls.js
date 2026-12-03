@@ -456,6 +456,12 @@ function recallRaw(messageId) {
   }
 }
 
+/** Drop the kept plaintext of one message, e.g. when it disappears. */
+export function forgetMessage(messageId) {
+  if (!store || !keys) return;
+  try { store.removeItem(`${keys.snapshot}.m.${messageId}`); } catch { /* ignore */ }
+}
+
 /** Drop this device's local state (after the server revoked it). */
 export function forget() {
   if (store && keys) forgetAll();

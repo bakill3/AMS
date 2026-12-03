@@ -426,6 +426,55 @@ await step('replies, reactions, edits and deletions stay inside the ciphertext',
   await alice.page.screenshot({ path: `${OUT}/mls-replies.png` });
 });
 
+// Disappearing messages, mentions and forwarding ride inside the payload too.
+await step('a timer makes messages vanish from every device; mentions and forwards render', async () => {
+  // Bob sets a 30 second timer; everyone sees the notice.
+  await bob.page.click('#timer-btn');
+  await bob.page.waitForSelector('#modal #timer-30', { timeout: 10000 });
+  await bob.page.click('#modal #timer-30');
+  await alice.page.waitForSelector('#messages .sys:has-text("set messages to disappear after 30 seconds")', { timeout: 45000 });
+  const status = await bob.page.textContent('#peer-status');
+  if (!status.includes('30 seconds')) throw new Error(`bob's header does not show the timer: ${status}`);
+  const text = `vanish @alice ${suffix}`;
+  await bob.page.fill('#composer-input', text);
+  await bob.page.click('#send-btn');
+  const onAlice = alice.page.locator(`#messages .msg.peer:has-text("${text}")`).first();
+  await onAlice.waitFor({ timeout: 45000 });
+  if (!(await onAlice.locator('.bubble-meta .expiring').count())) throw new Error('the message does not show its countdown');
+  if (!(await onAlice.locator('.mention.me').count())) throw new Error('alice is not highlighted as mentioned');
+  const preview = await alice.page.textContent(`#conversation-list .row:has(.row-name:text-is("${groupName}")) .row-preview`);
+  if (!preview.startsWith('@ ')) throw new Error(`alice's preview does not flag the mention: ${preview}`);
+  const rowId = await alice.page.evaluate(async (id) => (await (await fetch(`/api/conversations/${id}/messages`)).json()).messages.at(-1).id, groupConvId);
+  // Forward the hello message into some other conversation, if alice has one.
+  const hello = alice.page.locator(`#messages .msg:has-text("mls hello ${suffix}")`).first();
+  await hello.hover();
+  await hello.locator('.msg-actions [data-act=forward]').click();
+  await alice.page.waitForSelector('#modal', { timeout: 10000 });
+  const targets = await alice.page.locator('#forward-targets .member').count();
+  if (targets) {
+    const targetName = await alice.page.textContent('#forward-targets .member strong');
+    await alice.page.click('#forward-targets .member');
+    await alice.page.click(`#conversation-list .row:has(.row-name:text-is("${targetName}"))`);
+    await alice.page.waitForSelector(`#messages .msg.me:has-text("mls hello ${suffix}") .fwd-label`, { timeout: 30000 });
+    await alice.page.click(`#conversation-list .row:has(.row-name:text-is("${groupName}"))`);
+    await alice.page.waitForSelector(`#peer-name:text-is("${groupName}")`, { timeout: 15000 });
+  } else {
+    console.log('NOTE forwarding: alice has no other conversation; picker shown, nothing forwarded');
+    await alice.page.keyboard.press('Escape');
+  }
+  // Within a minute the message is gone from alice's thread and from the plaintext she kept.
+  await alice.page.waitForFunction((t) => !document.querySelector('#messages').textContent.includes(t), text, { timeout: 60000 });
+  const kept = await alice.page.evaluate((id) => Object.keys(localStorage).some((k) => k.endsWith(`.m.${id}`)), rowId);
+  if (kept) throw new Error('alice still keeps the plaintext of the vanished message');
+  const stillStored = await alice.page.evaluate(async ([cid, mid]) => (await (await fetch(`/api/conversations/${cid}/messages`)).json()).messages.some((m) => m.id === mid), [groupConvId, rowId]).catch(() => null);
+  if (stillStored === false) throw new Error('the server row vanished too, which the protocol does not promise');
+  await bob.page.click('#timer-btn');
+  await bob.page.waitForSelector('#modal #timer-0', { timeout: 10000 });
+  await bob.page.click('#modal #timer-0');
+  await alice.page.waitForSelector('#messages .sys:has-text("turned disappearing messages off")', { timeout: 45000 });
+  await alice.page.screenshot({ path: `${OUT}/mls-vanish.png` });
+});
+
 // Federation: a name@host address asks our server to fetch that person from theirs and
 // prove the keys against the other transparency log before the browser sees them.
 // AMS_PEER names a host that reaches an AMS server from where ours runs.

@@ -55,7 +55,7 @@ const els = Object.fromEntries(Object.entries({
   peerAvatar: '#peer-avatar', peerName: '#peer-name', peerStatus: '#peer-status', keyChip: '#key-chip', cipherToggle: '#cipher-toggle',
   cipherBanner: '#cipher-banner', back: '#back-btn', drawer: '#drawer', drawerTitle: '#drawer-title', drawerBody: '#drawer-body',
   drawerClose: '#drawer-close', scrim: '#scrim', pill: '#entropy-pill', conn: '#conn-status', meAvatar: '#me-avatar', meButton: '#me-button',
-  newGroup: '#new-group', trustBar: '#trust-bar', attachBtn: '#attach-btn', fileInput: '#file-input', tray: '#attach-tray',
+  newGroup: '#new-group', trustBar: '#trust-bar', attachBtn: '#attach-btn', fileInput: '#file-input', tray: '#attach-tray', timerBtn: '#timer-btn',
   modal: '#modal', modalTitle: '#modal-title', modalBody: '#modal-body', modalClose: '#modal-close',
   unlock: '#unlock', unlockForm: '#unlock-form', unlockError: '#unlock-error', unlockPasskey: '#unlock-passkey', logout: '#logout-form',
 }).map(([k, sel]) => [k, $(sel)]));
@@ -134,6 +134,121 @@ function indexMessage(t, msg) {
   for (const ctl of t.orphans.get(pid) ?? []) absorb(t, ctl);
   t.orphans.delete(pid);
 }
+
+/* -------------------------------------------------------------------------- */
+/* Disappearing messages                                                      */
+/*                                                                            */
+/* A member sets a timer for the conversation with a `timer` payload; from then */
+/* on every message they send carries an absolute `expires`. Receivers honour   */
+/* the sender's `expires`, drop the message and its kept plaintext when it      */
+/* passes, and never show one that has already passed. The server keeps the     */
+/* ciphertext row; in an MLS group the key that opened it is already gone.      */
+/* -------------------------------------------------------------------------- */
+
+const TIMER_OPTIONS = [[0, 'Off'], [30, '30 seconds'], [300, '5 minutes'], [3600, '1 hour'], [86400, '1 day'], [604800, '1 week']];
+const timerLabel = (s) => TIMER_OPTIONS.find(([v]) => v === s)?.[1] ?? `${s} s`;
+function timerOf(c) {
+  if (c.timer === undefined) {
+    try { c.timer = Number(localStorage.getItem(`ams.timer.${c.id}`) || 0); } catch { c.timer = 0; }
+  }
+  return c.timer;
+}
+function applyTimer(c, msg) {
+  const seconds = Number(msg.payload.timer.seconds) || 0;
+  if (!TIMER_OPTIONS.some(([v]) => v === seconds)) return;
+  if ((msg.timerId ?? 0) < (c.timerSetBy ?? 0)) return; // an older setting that arrived late
+  c.timer = seconds;
+  c.timerSetBy = msg.id;
+  try { localStorage.setItem(`ams.timer.${c.id}`, String(seconds)); } catch { /* storage unavailable */ }
+  if (state.activeId === c.id) updatePeerStatus();
+}
+const expired = (p) => typeof p?.expires === 'number' && p.expires <= Date.now();
+const timeLeft = (ms) => { const s = Math.max(0, Math.round(ms / 1000)); return s < 60 ? `${s}s` : s < 3600 ? `${Math.round(s / 60)}m` : s < 86400 ? `${Math.round(s / 3600)}h` : `${Math.round(s / 86400)}d`; };
+
+/** Remove a message this device must no longer have: from the thread, the decode cache and the kept plaintext. */
+function dropMessage(t, m) {
+  t.messages = t.messages.filter((x) => x.id !== m.id);
+  state.decoded.delete(m.id);
+  Mls.forgetMessage(m.id);
+  if (m.payload?.id) t.byPid.delete(m.payload.id);
+  for (const att of m.payload?.att ?? []) {
+    const url = state.objectUrls.get(att.id);
+    if (url) { URL.revokeObjectURL(url); state.objectUrls.delete(att.id); }
+  }
+}
+
+function sweepExpired() {
+  let changed = false;
+  for (const [id, t] of state.threads) {
+    const gone = t.messages.filter((m) => expired(m.payload));
+    if (!gone.length) continue;
+    for (const m of gone) dropMessage(t, m);
+    const c = state.conversations.get(id);
+    if (c && gone.some((m) => m.id === c.last_message?.id)) renderList();
+    if (state.activeId === id) renderMessages();
+    changed = true;
+  }
+  if (!changed && state.activeId !== null && thread(state.activeId).messages.some((m) => m.payload?.expires)) renderMessages();
+}
+
+async function setTimer(c, seconds) {
+  try {
+    const { message } = await transmit(c, { v: 2, id: C.hex(C.random(8)), ts: Date.now(), timer: { seconds } });
+    addEnvelope(message);
+    if (c.protocol === 'mls') retryUndecoded(c.id);
+    renderMessages({ scroll: 'bottom' });
+    toast(seconds ? `Messages disappear after ${timerLabel(seconds)}.` : 'Messages no longer disappear.', 'ok');
+  } catch (e) { toast(e.message); }
+}
+
+function openTimerPicker(c) {
+  const now = timerOf(c);
+  openModal('Disappearing messages', [
+    h('p', { class: 'muted' }, 'Messages sent after this vanish from every device once the time is up, counted from when they were sent. Everyone in the conversation sees the change. The server keeps the encrypted row; in an MLS conversation the key that opened it is already deleted.'),
+    h('div', { class: 'members' }, ...TIMER_OPTIONS.map(([s, label]) => h('button', {
+      class: `member choice${s === now ? ' active' : ''}`, type: 'button', id: `timer-${s}`,
+      onclick: () => { closeModal(); if (s !== now) setTimer(c, s); },
+    }, h('span', { class: 'pillar-icon small' }, icon(s ? 'timer' : 'x')), h('div', { class: 'member-main' }, h('strong', {}, label)), s === now ? icon('check') : null))),
+  ]);
+}
+
+/* Forwarding and mentions */
+
+function openForwardPicker(m) {
+  const text = m.payload?.text ?? '';
+  const who = m.sender_id === me.id ? 'You' : senderName(m);
+  const targets = [...state.conversations.values()].filter((x) => x.id !== m.conversation_id).sort((a, b) => activity(b) - activity(a));
+  openModal('Forward to', [
+    m.payload?.att?.length ? h('p', { class: 'muted' }, 'Only the text is forwarded; attachments are encrypted for their own conversation.') : null,
+    targets.length ? h('div', { class: 'members', id: 'forward-targets' }, ...targets.map((x) => h('button', {
+      class: 'member choice', type: 'button', 'data-id': x.id,
+      onclick: async () => {
+        closeModal();
+        try {
+          const { message } = await transmit(x, { v: 2, id: C.hex(C.random(8)), ts: Date.now(), text, fwd: { who }, ...(timerOf(x) ? { expires: Date.now() + timerOf(x) * 1000 } : {}) });
+          addEnvelope(message);
+          if (x.protocol === 'mls') retryUndecoded(x.id);
+          Cover.onActivity();
+          toast(`Forwarded to ${nameOf(x)}.`, 'ok');
+          if (state.activeId === x.id) renderMessages({ scroll: 'bottom' });
+        } catch (e) { toast(e.message); }
+      },
+    }, convAvatar(x, 'sm'), h('div', { class: 'member-main' }, h('strong', {}, nameOf(x)), h('span', {}, x.kind === 'group' ? `${x.members.length} members` : `@${peerOf(x).username}`)))))
+      : h('p', { class: 'fine' }, 'No other conversation to forward to yet.'),
+  ]);
+}
+
+/** Text with @mentions of members highlighted; the user's own handle stands out. */
+function renderText(node, text, c) {
+  const handles = new Set(c.members.map((m) => m.username));
+  const parts = text.split(/(@[a-z0-9_]{3,24})/i);
+  node.replaceChildren(...parts.map((part) => {
+    const handle = part.startsWith('@') ? part.slice(1).toLowerCase() : null;
+    if (handle && handles.has(handle)) return h('span', { class: `mention${handle === me.username ? ' me' : ''}` }, part);
+    return document.createTextNode(part);
+  }));
+}
+const mentionsMe = (p) => typeof p?.text === 'string' && new RegExp(`(^|[^a-z0-9_])@${me.username}(?![a-z0-9_])`, 'i').test(p.text);
 
 const reactionCounts = (m) => [...(m.reactions ?? [])].map(([emoji, per]) => {
   const who = [...per].filter(([, v]) => v.on).map(([w]) => w);
@@ -271,6 +386,8 @@ function addEnvelope(env) {
   if (Cover.isCover(msg.payload)) return null;
   // A reaction, edit or deletion changes another message and is not shown itself.
   if (absorb(t, msg)) { msg.control = true; return msg; }
+  if (expired(msg.payload)) { dropMessage(t, msg); msg.control = true; msg.expired = true; return msg; }
+  if (msg.payload?.timer) { const c = state.conversations.get(env.conversation_id); if (c) applyTimer(c, msg); }
   t.messages.push(msg);
   t.messages.sort((a, b) => a.id - b.id);
   indexMessage(t, msg);
@@ -302,6 +419,8 @@ function retryUndecoded(conversationId) {
       return [];
     }
     if (absorb(t, again)) { changed = true; return []; }
+    if (expired(again.payload)) { dropMessage(t, again); changed = true; return []; }
+    if (again.payload?.timer && c) applyTimer(c, again);
     if (again.payload) indexMessage(t, again);
     return [again];
   });
@@ -471,13 +590,16 @@ function previewText(c) {
   if (msg.status === 'handshake') return c.protocol === 'mls' ? '🔐 Group keys updated' : '';
   if (msg.status !== 'ok') return '⚠ Unverified message';
   if (Cover.isCover(msg.payload)) return '🕶 Cover traffic';
+  if (expired(msg.payload)) return '⏳ Message disappeared';
+  if (msg.payload.timer) return `${msg.sender_id === me.id ? 'You' : senderName(msg).split(' ')[0]} ${msg.payload.timer.seconds ? `set messages to disappear after ${timerLabel(msg.payload.timer.seconds)}` : 'turned disappearing messages off'}`;
   if (isControl(msg.payload)) {
     const actor = msg.sender_id === me.id ? 'You' : senderName(msg).split(' ')[0];
     const did = msg.payload.react ? (msg.payload.react.on === false ? 'removed a reaction' : `reacted ${msg.payload.react.emoji}`) : msg.payload.edit ? 'edited a message' : 'deleted a message';
     return `${actor} ${did}`;
   }
   const att = msg.payload.att?.[0];
-  return who + (msg.payload.text?.replace(/\s+/g, ' ') || (att ? `📎 ${att.name}` : ''));
+  const at = msg.sender_id !== me.id && mentionsMe(msg.payload) ? '@ ' : '';
+  return at + who + (msg.payload.text?.replace(/\s+/g, ' ') || (att ? `📎 ${att.name}` : ''));
 }
 
 function renderList() {
@@ -622,6 +744,8 @@ function updatePeerStatus() {
     s.textContent = `@${peerOf(c).username}`;
     s.className = '';
   }
+  if (timerOf(c)) s.textContent = `⏳ ${timerLabel(timerOf(c))} · ${s.textContent}`;
+  els.timerBtn.classList.toggle('active', timerOf(c) > 0);
 }
 
 function seenLabel(c, t) {
@@ -686,6 +810,10 @@ const STATUS_TEXT = {
 };
 
 function messageNode(c, m, { cont, gap, seen }) {
+  if (m.payload?.timer) {
+    const who = m.sender_id === me.id ? 'You' : senderName(m);
+    return h('div', { class: 'sys', dataset: { id: String(m.id) } }, icon('timer'), `${who} ${m.payload.timer.seconds ? `set messages to disappear after ${timerLabel(m.payload.timer.seconds)}` : 'turned disappearing messages off'}`);
+  }
   const mine = m.sender_id === me.id;
   const classes = ['msg', mine ? 'me' : 'peer'];
   if (cont) classes.push('cont');
@@ -742,6 +870,7 @@ function actionsNode(c, m) {
   return h('div', { class: 'msg-actions', role: 'toolbar', 'aria-label': 'Message actions' },
     ...REACTIONS.map((e) => h('button', { class: 'act', type: 'button', 'data-act': 'react', 'data-emoji': e, title: `React ${e}`, onclick: () => react(c, m, e, !reactionCounts(m).some((r) => r.emoji === e && r.mine)) }, e)),
     h('button', { class: 'act', type: 'button', 'data-act': 'reply', title: 'Reply', onclick: () => startReply(m) }, icon('reply')),
+    m.payload?.text ? h('button', { class: 'act', type: 'button', 'data-act': 'forward', title: 'Forward', onclick: () => openForwardPicker(m) }, icon('forward')) : null,
     mine && !m.payload?.att?.length ? h('button', { class: 'act', type: 'button', 'data-act': 'edit', title: 'Edit', onclick: () => startEdit(m) }, icon('edit')) : null,
     mine ? h('button', { class: 'act danger', type: 'button', 'data-act': 'delete', title: 'Delete for everyone', onclick: () => deleteMessage(c, m) }, icon('trash')) : null);
 }
@@ -845,10 +974,12 @@ function fillBubble(c, m, text, meta, media, cipher) {
   } else if (m.deleted) {
     text.textContent = '🗑 Message deleted';
   } else {
-    text.textContent = m.payload?.text ?? '';
+    renderText(text, m.payload?.text ?? '', c);
+    if (m.payload?.fwd) text.prepend(h('span', { class: 'fwd-label' }, icon('forward'), `Forwarded${m.payload.fwd.who ? ` from ${m.payload.fwd.who}` : ''}`));
     for (const att of m.payload?.att ?? []) media.append(attachmentNode(c, att));
   }
   meta.append(timeFmt.format(new Date(m.created_at)));
+  if (typeof m.payload?.expires === 'number') meta.append(h('span', { class: 'expiring', title: `Disappears ${dateTimeFmt.format(new Date(m.payload.expires))}` }, ` · ⏳ ${timeLeft(m.payload.expires - Date.now())}`));
   if (m.editedId && !m.deleted) meta.append(h('span', { class: 'edited', title: 'Edited by the sender' }, ' · edited'));
   if (m.pending) meta.append(' · encrypting…');
   else if (m.status === 'ok') meta.append(h('span', { class: 'verified', title: 'Signature verified · decrypted locally' }, icon('shield')));
@@ -994,6 +1125,7 @@ async function send(retried = false) {
   // An edit changes the text only; attachments stay as they were sent.
   const payload = { v: 2, id: C.hex(C.random(8)), ts: Date.now(), text, ...(att && !editing ? { att: [att] } : {}) };
   if (editing) payload.edit = { of: editing.payload.id };
+  else if (timerOf(c)) payload.expires = Date.now() + timerOf(c) * 1000;
   if (replyTo) {
     // The excerpt lets the reply render even where the original is not loaded.
     const who = replyTo.sender_id === me.id ? 'You' : senderName(replyTo);
@@ -2106,6 +2238,8 @@ function wire() {
   });
   els.input.addEventListener('input', () => { autosize(); updateComposer(); sendTyping(); });
   els.attachBtn.addEventListener('click', () => els.fileInput.click());
+  els.timerBtn.addEventListener('click', () => { const c = current(); if (c) openTimerPicker(c); });
+  setInterval(sweepExpired, 15000);
   els.fileInput.addEventListener('change', () => attachFile(els.fileInput.files[0]));
   els.thread.addEventListener('dragover', (e) => { e.preventDefault(); els.thread.classList.add('dropping'); });
   els.thread.addEventListener('dragleave', () => els.thread.classList.remove('dropping'));

@@ -98,6 +98,9 @@
                     <svg viewBox="0 0 24 24"><path d="m21.4 11.1-9.2 9.2a6 6 0 0 1-8.5-8.5l9.2-9.2a4 4 0 0 1 5.7 5.7l-9.2 9.2a2 2 0 0 1-2.8-2.8l8.5-8.5"/></svg>
                 </button>
                 <input type="file" id="file-input" hidden>
+                <button class="icon-btn timer-btn" id="timer-btn" type="button" title="Disappearing messages" aria-label="Disappearing messages">
+                    <svg viewBox="0 0 24 24"><circle cx="12" cy="13" r="8"/><path d="M12 9v4l2.5 2.5"/><path d="M9 2h6"/></svg>
+                </button>
                 <div class="composer-box">
                     <textarea id="composer-input" rows="1" maxlength="4000" placeholder="Write an end-to-end encrypted message…" aria-label="Message"></textarea>
                     <span class="counter" id="counter" hidden></span>

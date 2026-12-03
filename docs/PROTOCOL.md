@@ -157,7 +157,19 @@ react: {to, emoji, on}      adds (on: true) or removes (on: false) one of six em
                             payload `to`; the newest row per (emoji, sender) wins
 edit:  {of}                 with `text`: replaces the text of payload `of`
 del:   {of}                 removes the text and attachments of payload `of`
+timer: {seconds}            from now, this sender's messages disappear after `seconds`
+                            (0 turns it off); shown as a notice, applied by everyone
+expires: <unix ms>          this message is dropped by every device at that time
+fwd:   {who}                this text was forwarded; `who` names its original sender
 ```
+
+A device drops an expired message from its thread, its decode cache and the plaintext
+it kept for MLS history, and never shows one whose time already passed when it
+arrived. The ciphertext row stays on the server. In an MLS conversation the message
+key that opened it was deleted on first use, so the row cannot be opened again by any
+device; in a v3 conversation a member who still holds the epoch key could. `@name`
+tokens that match a member are rendered as mentions; nothing about them leaves the
+payload.
 
 `react`, `edit` and `del` payloads are control payloads: a client applies them to the
 message they name and never shows them as messages. An edit or deletion is honoured only

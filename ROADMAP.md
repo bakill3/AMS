@@ -28,8 +28,9 @@ been independently audited.
   ANU QRNG as an unsigned second provider.
 - Private contact discovery by hash bucket.
 - Tor hidden service profile with `Onion-Location`.
-- Replies with quotes, six-emoji reactions, edits and deletions, all inside
-  the encrypted payload so the server stores indistinguishable rows.
+- Replies with quotes, six-emoji reactions, edits, deletions, forwarding,
+  mentions and disappearing messages, all inside the encrypted payload so the
+  server stores indistinguishable rows.
 - Account recovery with an offline code that wraps the identity in the browser;
   the server stores a hash and a ciphertext it cannot open.
 - Federated identity: `/.well-known/ams` server document signed by the log key,
@@ -62,8 +63,7 @@ been independently audited.
 - Anonymous delivery queues; relaying of fetches as well as posts.
 - Cross-server conversations (store-and-forward of MLS messages and Welcomes
   between servers) and identity portability.
-- Messaging features: forwarding, mentions, pins, search over local history,
-  disappearing messages, voice messages, calls.
+- Messaging features: pins, search over local history, voice messages, calls.
 - On-device AI (summaries, search, translation) through WebGPU, never sending
   content to an external service by default.
 - Production engineering: horizontal scaling, object storage for attachments,
