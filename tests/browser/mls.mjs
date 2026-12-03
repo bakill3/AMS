@@ -247,6 +247,45 @@ await step('transparency audit still passes with the revocation logged', async (
   for (const s of [alice, bob]) await s.page.waitForSelector('.trust-bar.ok', { timeout: 15000 });
 });
 
+// Cover traffic: with the setting on, this browser posts rows the server cannot tell
+// from real messages, and the other members' threads do not grow.
+await step('cover traffic adds stored rows that nobody sees as messages', async () => {
+  // Cover rows are spread over every conversation this browser can send in, so count
+  // the newest row id across all of Alice's conversations (row ids are global).
+  const c = await alice.page.evaluate(() => Number(location.hash.match(/#c(\d+)/)[1]));
+  const newest = (page) => page.evaluate(async () => {
+    const { conversations } = await (await fetch('/api/conversations')).json();
+    let max = 0;
+    for (const x of conversations) {
+      const { messages } = await (await fetch(`/api/conversations/${x.id}/messages`)).json();
+      for (const r of messages) max = Math.max(max, r.id);
+    }
+    return max;
+  });
+  const shown = (page) => page.evaluate(() => document.querySelectorAll('#messages .msg').length);
+  const before = await newest(alice.page);
+  const bobShown = await shown(bob.page);
+  // Unread badges must not move: seeded messages Bob never opened stay unread, cover rows add nothing.
+  const badges = (page) => page.$$eval('.conversation-list .row', (els) => els.map((e) => e.querySelector('.badge')?.textContent ?? '').join(','));
+  const bobBadges = await badges(bob.page);
+  await alice.page.evaluate(() => localStorage.setItem('ams.cover.mean', '1'));
+  await alice.page.click('#me-button');
+  await alice.page.check('#cover-toggle');
+  await alice.page.keyboard.press('Escape');
+  const deadline = Date.now() + 30000;
+  let after = before;
+  while (after < before + 3 && Date.now() < deadline) { await alice.page.waitForTimeout(1000); after = await newest(alice.page); }
+  if (after < before + 3) throw new Error(`only ${after - before} cover rows stored in 30s`);
+  if (await shown(bob.page) !== bobShown) throw new Error('bob sees cover traffic as messages');
+  if (await badges(bob.page) !== bobBadges) throw new Error('cover traffic changed the unread badges');
+  // Cover rows in the MLS group look exactly like real ones: sealed, no sender, no device.
+  const rows = await alice.page.evaluate(async ([id, since]) => (await (await fetch(`/api/conversations/${id}/messages`)).json()).messages.filter((r) => r.kind === 'message' && r.id > since), [c, before]);
+  if (rows.some((r) => r.sender_id !== null || !r.sealed_tag)) throw new Error('a cover row names its sender or has no tag');
+  await alice.page.click('#me-button');
+  await alice.page.uncheck('#cover-toggle');
+  await alice.page.keyboard.press('Escape');
+});
+
 await alice.page.screenshot({ path: `${OUT}/alice.png` });
 await bob.page.screenshot({ path: `${OUT}/bob.png` });
 await browser.close();

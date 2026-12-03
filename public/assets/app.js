@@ -5,6 +5,7 @@ import * as Vault from './vault.js';
 import * as Passkeys from './passkeys.js';
 import { audit } from './transparency.js';
 import * as Mls from './mls.js';
+import * as Cover from './cover.js';
 import { api, apiBytes, setCsrf } from './api.js';
 import {
   $, h, icon, avatar, toast, debounce, timeFmt, dateTimeFmt, shortTime, dayLabel, number, bytes, fpFormat, scramble,
@@ -201,25 +202,40 @@ function addEnvelope(env) {
   if (t.ids.has(env.id)) return null;
   const msg = decode(env);
   t.ids.add(env.id);
+  t.seenUpTo = Math.max(t.seenUpTo || 0, env.id);
+  // Cover traffic decrypts like anything else and is dropped here, so the server's
+  // row count and the thread the user sees differ by design.
+  if (Cover.isCover(msg.payload)) return null;
   t.messages.push(msg);
   t.messages.sort((a, b) => a.id - b.id);
   return msg;
 }
 
-// MLS messages that arrived before the Welcome were left as no-key. Once the group
-// exists, run them through the ratchet in the order the server assigned.
+// Messages that arrived before the key did (an MLS Welcome, or a v3 epoch key after a
+// rotation) were left as no-key. Once the key is here, decode them in the order the
+// server assigned. One that turns out to be cover traffic was counted as a real unread
+// message meanwhile; take that back.
 function retryUndecoded(conversationId) {
   const t = state.threads.get(conversationId);
   if (!t) return;
+  const c = state.conversations.get(conversationId);
   let changed = false;
-  t.messages = t.messages.map((m) => {
-    if (m.version !== 4 || m.payload) return m;
-    if (m.status === 'undecryptable' && !Mls.recall(m.id)) return m;
-    if (m.status !== 'no-key' && m.status !== 'undecryptable') return m;
+  t.messages = t.messages.flatMap((m) => {
+    if (m.payload) return [m];
+    if (m.version === 4 && m.status === 'undecryptable' && !Mls.recall(m.id)) return [m];
+    if (m.status !== 'no-key' && !(m.version === 4 && m.status === 'undecryptable')) return [m];
     state.decoded.delete(m.id);
     const again = decode(m);
     if (again.status !== m.status) changed = true;
-    return again;
+    if (Cover.isCover(again.payload)) {
+      if (c && again.sender_id !== me.id && state.activeId !== conversationId) {
+        c.unread = Math.max(0, (c.unread || 0) - 1);
+        c.coverUnread = (c.coverUnread || 0) + 1;
+      }
+      changed = true;
+      return [];
+    }
+    return [again];
   });
   if (changed) {
     if (state.activeId === conversationId) renderMessages();
@@ -234,6 +250,9 @@ function rememberMembers(c) {
 function upsert(c) {
   rememberMembers(c);
   const existing = state.conversations.get(c.id);
+  // The server counts every row as unread, cover rows included; this client knows
+  // which of those it has already decrypted and dropped.
+  if (existing?.coverUnread && typeof c.unread === 'number') c = { ...c, unread: Math.max(0, c.unread - existing.coverUnread) };
   state.conversations.set(c.id, existing ? { ...existing, ...c } : c);
   if (existing && existing.protocol !== c.protocol) {
     // A v3 conversation moved onto MLS. Anything refused as a downgrade while this
@@ -381,6 +400,7 @@ function previewText(c) {
   const who = msg.sender_id === me.id ? 'You: ' : c.kind === 'group' ? `${senderName(msg).split(' ')[0]}: ` : '';
   if (msg.status === 'handshake') return c.protocol === 'mls' ? '🔐 Group keys updated' : '';
   if (msg.status !== 'ok') return '⚠ Unverified message';
+  if (Cover.isCover(msg.payload)) return '🕶 Cover traffic';
   const att = msg.payload.att?.[0];
   return who + (msg.payload.text?.replace(/\s+/g, ' ') || (att ? `📎 ${att.name}` : ''));
 }
@@ -423,6 +443,7 @@ async function refreshConversation(id) {
   try {
     const { conversation } = await api(`/api/conversations/${id}`);
     upsert(conversation);
+    retryUndecoded(id);
     if (state.activeId === id) { renderHeader(); renderMessages(); }
     renderList();
     runAudit();
@@ -785,45 +806,17 @@ async function send(retried = false) {
   renderMessages({ scroll: 'bottom' });
 
   try {
+    const { message } = await transmit(c, payload);
+    t.pending = t.pending.filter((p) => p !== temp);
+    const msg = addEnvelope(message) ?? decode(message);
+    const conv = state.conversations.get(c.id);
+    if (conv && msg) conv.last_message = message;
     if (c.protocol === 'mls') {
-      if (!state.mls || !Mls.haveGroup(c)) throw new Error('This device has not joined the group yet. Reload to pick up the welcome.');
-      c = await ensureFreshEpoch(c);
-      c = await ensureSealed(c);
-      const { message: blob, tag } = Mls.seal(c, payload);
-      const kept = { p: payload, s: me.username };
-      state.sentMls.set(tag, kept);
-      const { message } = await Mls.postSealed(c, blob, tag);
-      state.sentMls.set(message.id, kept);
-      Mls.remember(message.id, payload, c.id, me.username);
-      rendered.add(message.id);
-      t.pending = t.pending.filter((p) => p !== temp);
-      const msg = addEnvelope(message) ?? decode(message);
       retryUndecoded(c.id);
-      const conv = state.conversations.get(c.id);
-      if (conv && msg) conv.last_message = message;
       // The server could not mark this read for us: it does not know we sent it.
       if (state.activeId === c.id && !document.hidden) markRead(c.id);
-      if (state.activeId === c.id) renderMessages({ scroll: 'bottom' });
-      renderList();
-      return;
     }
-    c = await ensureFreshEpoch(c);
-    const key = epochKey(c, c.current_epoch);
-    if (!key) throw new Error('You do not hold the current key for this conversation.');
-    const counter = c.next_counter || 1;
-    const sealed = C.encryptMessage(payload, key, c.id, c.current_epoch, me.id, counter, state.identity.signSecret);
-    const { message } = await api(`/api/conversations/${c.id}/messages`, {
-      method: 'POST',
-      body: { epoch: c.current_epoch, counter, nonce: C.b64(sealed.nonce), ciphertext: C.b64(sealed.ciphertext), signature: C.b64(sealed.signature) },
-    });
-    rendered.add(message.id);
-    t.pending = t.pending.filter((p) => p !== temp);
-    const msg = addEnvelope(message);
-    const conv = state.conversations.get(c.id);
-    if (conv) {
-      conv.next_counter = counter + 1;
-      if (msg) conv.last_message = message;
-    }
+    Cover.onActivity();
   } catch (e) {
     t.pending = t.pending.filter((p) => p !== temp);
     if (e.status === 409 && !retried) {
@@ -840,6 +833,53 @@ async function send(retried = false) {
   }
   if (state.activeId === c.id) renderMessages({ scroll: 'bottom' });
   renderList();
+}
+
+/**
+ * Encrypt and post one payload on whichever protocol the conversation runs. This is
+ * the whole network side of sending; cover traffic uses it too, so a cover message
+ * is built, padded, sealed and stored exactly like a real one.
+ */
+async function transmit(c, payload) {
+  if (c.protocol === 'mls') {
+    if (!state.mls || !Mls.haveGroup(c)) throw new Error('This device has not joined the group yet. Reload to pick up the welcome.');
+    c = await ensureFreshEpoch(c);
+    c = await ensureSealed(c);
+    const { message: blob, tag } = Mls.seal(c, payload);
+    const kept = { p: payload, s: me.username };
+    state.sentMls.set(tag, kept);
+    const { message } = await Mls.postSealed(c, blob, tag);
+    state.sentMls.set(message.id, kept);
+    Mls.remember(message.id, payload, c.id, me.username);
+    rendered.add(message.id);
+    return { message, c };
+  }
+  c = await ensureFreshEpoch(c);
+  const key = epochKey(c, c.current_epoch);
+  if (!key) throw new Error('You do not hold the current key for this conversation.');
+  const counter = c.next_counter || 1;
+  const sealed = C.encryptMessage(payload, key, c.id, c.current_epoch, me.id, counter, state.identity.signSecret);
+  const { message } = await api(`/api/conversations/${c.id}/messages`, {
+    method: 'POST',
+    body: { epoch: c.current_epoch, counter, nonce: C.b64(sealed.nonce), ciphertext: C.b64(sealed.ciphertext), signature: C.b64(sealed.signature) },
+  });
+  rendered.add(message.id);
+  const conv = state.conversations.get(c.id);
+  if (conv) conv.next_counter = counter + 1;
+  return { message, c };
+}
+
+// Conversations this device can send cover traffic in right now.
+function coverCandidates() {
+  return [...state.conversations.values()].filter((c) => (c.protocol === 'mls'
+    ? state.mls && Mls.haveGroup(c)
+    : !!epochKey(c, c.current_epoch)));
+}
+
+async function coverTransmit(c, payload) {
+  const { message } = await transmit(c, payload);
+  // Keep our own row out of the thread but count it as seen, like any cover row.
+  addEnvelope(message);
 }
 
 async function attachFile(file) {
@@ -884,9 +924,12 @@ async function markRead(id) {
   const c = state.conversations.get(id);
   const t = thread(id);
   if (!c || document.hidden || state.activeId !== id || !t.messages.length) return;
-  const lastId = t.messages[t.messages.length - 1].id;
+  // Up to the newest row seen, cover rows included, so the server's unread count
+  // does not pile up on messages the user was never meant to see.
+  const lastId = Math.max(t.messages[t.messages.length - 1].id, t.seenUpTo || 0);
   if (c.readUpTo >= lastId) return;
   c.readUpTo = lastId;
+  c.coverUnread = 0;
   if (c.unread) { c.unread = 0; renderList(); }
   try { await api(`/api/conversations/${id}/read`, { method: 'POST', body: { message_id: lastId } }); } catch { /* non-critical */ }
 }
@@ -915,10 +958,19 @@ function onMessage(env) {
     if (i !== -1) { t.pending.splice(i, 1); rendered.add(env.id); }
   }
   const msg = addEnvelope(env);
-  if (!msg) return;
+  if (!msg) {
+    // A cover row from someone else: the server counted it unread. Mark it seen if the
+    // conversation is open. Otherwise discount it and re-derive the count from the
+    // server, since a refresh may have run between the row being stored and this event.
+    const c = state.conversations.get(env.conversation_id);
+    if (!mine && state.activeId === env.conversation_id && !document.hidden) markRead(env.conversation_id);
+    else if (!mine && c) { c.coverUnread = (c.coverUnread || 0) + 1; refreshConversation(c.id).catch(() => {}); }
+    return;
+  }
   const c = state.conversations.get(env.conversation_id);
   if (!c) { loadConversations().catch(() => {}); return; }
   c.last_message = env;
+  if (!mine) Cover.onActivity();
 
   if (!mine) {
     clearTyping(env.conversation_id);
@@ -1516,6 +1568,12 @@ async function openSettings() {
     h('div', { class: 'actions' },
       h('a', { class: 'btn btn-ghost', href: '/transparency', target: '_blank' }, icon('tree'), 'Transparency log'),
       h('a', { class: 'btn btn-ghost', href: '/ledger', target: '_blank' }, icon('ledger'), 'Entropy ledger')),
+    h('div', { class: 'section-title' }, 'Traffic'),
+    h('label', { class: 'toggle-row' },
+      h('input', { type: 'checkbox', id: 'cover-toggle', checked: Cover.enabled(), onchange: (e) => { Cover.setEnabled(e.target.checked); toast(e.target.checked ? 'Cover traffic on for this browser.' : 'Cover traffic off.', 'ok'); } }),
+      h('div', { class: 'member-main' },
+        h('strong', {}, 'Send cover traffic'),
+        h('span', {}, 'This browser sends empty messages on a random schedule, and a few more after real ones. The server cannot tell them apart, so it learns less about when you talk. It still sees which conversations they land in, and every one is a stored row.'))),
     h('div', { class: 'section-title' }, 'Your public keys'),
     kv([['X25519', C.b64(state.identity.boxPublic)], ['Ed25519', C.b64(state.identity.signPublic)]]),
   ]);
@@ -1758,6 +1816,7 @@ function wire() {
 
   wire();
   try { if (localStorage.getItem('ams.cipher') === '1') setCipher(true, false); } catch { /* ignore */ }
+  Cover.start({ candidates: coverCandidates, transmit: coverTransmit });
   state.mls = await Mls.init(me, state.identity).catch((e) => { console.warn('MLS init failed', e); return false; });
   if (state.mls) await Mls.drainWelcomes().catch(() => []);
   if (state.mls) await applySync().catch(() => {});

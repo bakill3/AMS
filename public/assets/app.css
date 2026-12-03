@@ -607,3 +607,8 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width:
   .entry .when, .entry .leaf { display: none; }
   .key-chip .epoch-tag { display: none; }
 }
+
+/* Settings: a labelled switch row */
+.toggle-row { display: flex; align-items: flex-start; gap: 12px; padding: 10px; border-radius: 12px; border: 1px solid var(--line); background: rgba(148, 163, 184, 0.03); cursor: pointer; }
+.toggle-row input { margin-top: 3px; accent-color: var(--teal); width: 16px; height: 16px; flex: none; }
+.toggle-row .member-main span { white-space: normal; }

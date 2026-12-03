@@ -364,6 +364,20 @@ The old history keeps the v3 properties (no per-message forward secrecy, no
 sealed sender, no post-quantum protection) and the sender names stored on those
 rows stay stored.
 
+**Cover traffic.** A browser with the setting on (`Settings → Traffic`, stored
+per browser) sends messages whose payload is `{v: 2, id, ts, cover: true}`,
+occasionally with a `fill` field so one in ten lands in the next padding
+bucket. They go through the same padding, encryption and posting as a real
+message (sealed sender in MLS conversations, a signed v3 envelope otherwise)
+into a conversation chosen at random among those the device can send in, on
+two schedules: a Poisson process with a mean interval of five minutes, and one
+or two extra messages within twenty seconds of real activity, half the time.
+Recipients decrypt them, drop them before display, and still mark them read,
+so the server's unread count settles. A tab in the background runs timers at
+most once a minute, which flattens the distribution; the server still sees
+which conversation a row belongs to; and every cover message is a stored row.
+This hides when you talk, not with whom.
+
 ## 9. Known limitations
 
 - **Per-message forward secrecy only in MLS conversations.** v3 conversations rotate
