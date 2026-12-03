@@ -11,8 +11,11 @@ the browser-test npm packages (that lock file is generated in the job, since
 it is not committed). The job fails if the document lists fewer than fifty
 components, which would mean a lock file was not picked up.
 
-**Not done.** Nothing signs the SBOM or a release, and the committed wasm
-module is not checked against the Rust source it claims to come from.
+**Not done.** Nothing signs the SBOM or a release. The committed wasm module
+is not checked against the Rust source: rebuilding it locally gave identical
+JavaScript glue but a wasm binary that differs from the committed one by a few
+hundred bytes, so a byte comparison in CI would fail until the toolchain is
+pinned and the build made reproducible.
 
 ## 2026-12-03: Crypto inspector upgrade
 
