@@ -1315,7 +1315,7 @@ function memberRow(m) {
       icon(inLog ? 'tree' : 'alert'), inLog ? `#${logged.index}` : '!'));
 }
 
-function openMlsDrawer(c) {
+function openMlsDrawer(c, reaudited = false) {
   const inTree = state.mls && Mls.haveGroup(c);
   const leaves = inTree ? Mls.membersOf(c) : [];
   const stale = c.stale_devices ?? [];
@@ -1361,6 +1361,13 @@ function openMlsDrawer(c) {
       },
     }, icon('door'), 'Leave group') : null);
 
+  // A leaf the last audit did not know about is usually a device logged since that audit
+  // ran. Audit once more before calling it unlogged; if it is still missing, it stays red.
+  const leafRows = leaves.map(leafRow);
+  if (!reaudited && leafRows.some((r) => r.classList.contains('unlogged'))) {
+    runAudit().then(() => { if (els.drawer.classList.contains('open') && current()?.id === c.id) openMlsDrawer(c, true); });
+  }
+
   openDrawer(c.kind === 'group' ? c.title : 'MLS group', [
     h('div', { class: 'fp' },
       h('div', { class: 'fp-label' }, `MLS group · epoch ${c.current_epoch}`),
@@ -1375,7 +1382,7 @@ function openMlsDrawer(c) {
         h('strong', {}, mine?.suite ?? 'MLS'),
         h('span', {}, 'RFC 9420 via OpenMLS. Key establishment is hybrid ML-KEM-768 + X25519 (X-Wing), AEAD AES-128-GCM, signatures Ed25519. Every message is encrypted under a key used once.'))),
     h('div', { class: 'section-title' }, `Devices in the tree · ${leaves.length}`),
-    h('div', { class: 'members' }, ...(leaves.length ? leaves.map(leafRow) : [h('span', { class: 'fine' }, 'This device has not joined the group.')])),
+    h('div', { class: 'members' }, ...(leaves.length ? leafRows : [h('span', { class: 'fine' }, 'This device has not joined the group.')])),
     stale.length ? h('p', { class: 'fine warn' }, `${stale.length} stale device${stale.length === 1 ? '' : 's'} must be removed before anyone can send.`) : null,
     h('div', { class: 'section-title' }, `Members · ${c.members.length}`),
     h('div', { class: 'members' }, ...c.members.map(memberRow)),

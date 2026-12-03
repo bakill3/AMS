@@ -188,6 +188,8 @@ await step('MLS inspector shows suite, epoch and every leaf', async () => {
   const leaves = await bob.page.locator('.drawer .members .member').count();
   // Every leaf's signature key is checked against the device binding in the transparency log.
   await bob.page.waitForSelector('.drawer .member .fine:has-text("Transparency log #")', { timeout: 15000 });
+  // The drawer re-audits once if a leaf was logged after the last audit; give it that chance.
+  await bob.page.waitForFunction(() => document.querySelectorAll('.drawer .member.unlogged').length === 0, null, { timeout: 15000 }).catch(() => {});
   const unlogged = await bob.page.locator('.drawer .member.unlogged').count();
   await bob.page.screenshot({ path: `${OUT}/mls-inspector.png` });
   await bob.page.keyboard.press('Escape');
