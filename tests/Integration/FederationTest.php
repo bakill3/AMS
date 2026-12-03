@@ -1,0 +1,231 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Deost\Ams\Tests\Integration;
+
+use Deost\Ams\Federation\Federation;
+use Deost\Ams\Federation\FederationException;
+use Deost\Ams\Federation\Peers;
+use Deost\Ams\Federation\Transport;
+use Deost\Ams\Http\HttpError;
+use Deost\Ams\Http\Request;
+use Deost\Ams\Mls\DeliveryService;
+
+/**
+ * Two servers, a.test and b.test, built on the same database so one transparency log
+ * stands in for both. The transport hands each request straight to the other server's
+ * code, the way a peer would receive it over HTTPS, and can tamper with answers.
+ */
+final class FederationTest extends IntegrationTestCase
+{
+    /** @var array<string, Federation> */
+    private array $servers = [];
+
+    /** @var callable(string, array<string, mixed>): array<string, mixed>|null */
+    private $tamper = null;
+
+    private function server(string $host): Federation
+    {
+        if (!isset($this->servers[$host])) {
+            $app = $this->appWithDatabase();
+            $app->redis()->del("ams:fed:doc:a.test", "ams:fed:doc:b.test");
+            $app->pdo()->exec("DELETE FROM federation_peers WHERE host IN ('a.test', 'b.test')");
+            $this->servers[$host] = new Federation($host, $app->transparency(), $app->suitePolicy(), $app->users(), $app->devices(), new Peers($app->pdo()), $this->transport(), $app->redis(), true);
+        }
+
+        return $this->servers[$host];
+    }
+
+    private function transport(): Transport
+    {
+        return new class($this) implements Transport {
+            public function __construct(private readonly FederationTest $test)
+            {
+            }
+
+            public function request(string $method, string $url, array $headers = [], string $body = ''): array
+            {
+                return $this->test->deliver($method, $url, $headers, $body);
+            }
+        };
+    }
+
+    /**
+     * @param array<string, string> $headers
+     * @return array{status: int, body: string}
+     */
+    public function deliver(string $method, string $url, array $headers, string $body): array
+    {
+        $parts = parse_url($url);
+        $host = (string) ($parts['host'] ?? '');
+        $path = (string) ($parts['path'] ?? '/');
+        $query = [];
+        parse_str((string) ($parts['query'] ?? ''), $query);
+        $server = ['REQUEST_URI' => $path . (isset($parts['query']) ? '?' . $parts['query'] : ''), 'HTTP_HOST' => $host];
+        foreach ($headers as $name => $value) {
+            $server['HTTP_' . strtoupper(str_replace('-', '_', $name))] = $value;
+        }
+        $target = $this->server($host);
+        try {
+            if ($path === '/.well-known/ams') {
+                $out = $target->document();
+            } elseif (preg_match('#^/api/federation/users/([^/]+)$#', $path, $m) === 1) {
+                $target->authenticate(new Request($method, $path, $query, [], $server, $body));
+                $out = $target->describeUser(rawurldecode($m[1]), (int) ($query['since'] ?? 0));
+            } else {
+                return ['status' => 404, 'body' => '{}'];
+            }
+        } catch (HttpError $e) {
+            return ['status' => $e->status, 'body' => json_encode(['error' => $e->getMessage()], JSON_THROW_ON_ERROR)];
+        }
+        if ($this->tamper !== null) {
+            $out = ($this->tamper)($path, $out);
+        }
+
+        return ['status' => 200, 'body' => json_encode($out, JSON_THROW_ON_ERROR)];
+    }
+
+    /** @return array{id: int, device_id: string} */
+    private function addDevice(array $user): array
+    {
+        $deviceId = bin2hex(random_bytes(16));
+        $mlsKey = sodium_crypto_sign_keypair();
+        $mlsPublic = sodium_crypto_sign_publickey($mlsKey);
+        $sig = sodium_crypto_sign_detached(DeliveryService::bindingMessage($user['id'], $deviceId, base64_encode($mlsPublic)), $user['sign_secret']);
+        $this->appWithDatabase()->mls()->registerDevice($user['id'], $deviceId, 'phone', base64_encode($mlsPublic), base64_encode($sig));
+
+        return ['id' => $user['id'], 'device_id' => $deviceId];
+    }
+
+    public function testTheServerDocumentIsSignedByTheLogKey(): void
+    {
+        $doc = $this->server('a.test')->document();
+        self::assertSame('a.test', $doc['host']);
+        self::assertContains('MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519', $doc['ciphersuites']);
+        $body = $doc;
+        unset($body['signature']);
+        ksort($body);
+        self::assertTrue(sodium_crypto_sign_verify_detached(
+            base64_decode($doc['signature'], true) ?: '',
+            Federation::DOC_CONTEXT . json_encode($body, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES),
+            base64_decode($doc['log_public_key'], true) ?: '',
+        ));
+    }
+
+    public function testARemoteUserIsLookedUpAndProvenAgainstTheirLog(): void
+    {
+        $bob = $this->makeUser('bob');
+        $device = $this->addDevice($bob);
+        $a = $this->server('a.test');
+
+        $found = $a->lookup("{$bob['username']}@b.test");
+        self::assertSame("{$bob['username']}@b.test", $found['address']);
+        self::assertSame(base64_encode($bob['box_public']), $found['user']['box_public']);
+        self::assertSame(base64_encode($bob['sign_public']), $found['user']['sign_public']);
+        self::assertSame([$device['device_id']], array_column($found['devices'], 'device_id'));
+        self::assertGreaterThan(0, $found['log']['tree_size']);
+
+        // The peer is pinned with the head seen; the next lookup carries a consistency proof.
+        $peers = new Peers($this->appWithDatabase()->pdo());
+        $pinned = $peers->find('b.test');
+        self::assertNotNull($pinned);
+        self::assertSame($found['log']['tree_size'], $pinned['tree_size']);
+        $carol = $this->makeUser('carol');
+        $again = $a->lookup("{$carol['username']}@b.test");
+        self::assertGreaterThan($found['log']['tree_size'], $again['log']['tree_size']);
+
+        // Looking the user up on the wrong server is a plain miss, and an unknown name a 404.
+        $this->expectException(FederationException::class);
+        $this->expectExceptionMessage('No one called nobody_here on b.test');
+        $a->lookup('nobody_here@b.test');
+    }
+
+    public function testKeysTheLogDoesNotVouchForAreRefused(): void
+    {
+        $bob = $this->makeUser('bob');
+        $a = $this->server('a.test');
+        $a->lookup("{$bob['username']}@b.test"); // pin first, honestly
+
+        $this->tamper = static function (string $path, array $out): array {
+            if (str_contains($path, '/api/federation/users/')) {
+                $out['user']['box_public'] = base64_encode(random_bytes(32)); // a swapped key, log unchanged
+            }
+
+            return $out;
+        };
+        try {
+            $a->lookup("{$bob['username']}@b.test");
+            self::fail('A key the log does not vouch for was accepted.');
+        } catch (FederationException $e) {
+            self::assertStringContainsString('does not vouch', $e->getMessage());
+        }
+
+        $this->tamper = static function (string $path, array $out): array {
+            if (str_contains($path, '/api/federation/users/')) {
+                $out['devices'][] = ['device_id' => bin2hex(random_bytes(16)), 'mls_signature_public' => base64_encode(random_bytes(32)), 'label' => 'ghost'];
+            }
+
+            return $out;
+        };
+        try {
+            $a->lookup("{$bob['username']}@b.test");
+            self::fail('A device the log does not vouch for was accepted.');
+        } catch (FederationException $e) {
+            self::assertStringContainsString('device', $e->getMessage());
+        }
+
+        $this->tamper = static function (string $path, array $out): array {
+            if (str_contains($path, '/api/federation/users/')) {
+                $out['head']['tree_size'] = 1; // a shrunken log
+            }
+
+            return $out;
+        };
+        try {
+            $a->lookup("{$bob['username']}@b.test");
+            self::fail('A shrunken log was accepted.');
+        } catch (FederationException $e) {
+            self::assertStringContainsString('not signed by its pinned log key', $e->getMessage());
+        }
+    }
+
+    public function testIncomingRequestsMustBeSignedByAPinnedServerAndAreGoodOnce(): void
+    {
+        $a = $this->server('a.test');
+        $b = $this->server('b.test');
+        $bob = $this->makeUser('bob');
+        $path = '/api/federation/users/' . $bob['username'];
+
+        $this->assertHttpError(401, fn () => $b->authenticate(new Request('GET', $path, [], [], ['REQUEST_URI' => $path])), 'no signature');
+
+        $headers = $a->sign('GET', $path . '?since=0');
+        $server = ['REQUEST_URI' => $path . '?since=0'];
+        foreach ($headers as $k => $v) {
+            $server['HTTP_' . strtoupper(str_replace('-', '_', $k))] = $v;
+        }
+        self::assertSame('a.test', $b->authenticate(new Request('GET', $path, ['since' => '0'], [], $server)));
+        $this->assertHttpError(401, fn () => $b->authenticate(new Request('GET', $path, ['since' => '0'], [], $server)), 'replayed');
+
+        $server['HTTP_AMS_SIGNATURE'] = base64_encode(random_bytes(64));
+        $this->assertHttpError(401, fn () => $b->authenticate(new Request('GET', $path, ['since' => '0'], [], $server)), 'forged');
+
+        $stale = $a->sign('GET', $path . '?since=0');
+        $server2 = ['REQUEST_URI' => $path . '?since=0', 'HTTP_AMS_SERVER' => 'a.test', 'HTTP_AMS_TIMESTAMP' => (string) (time() - 3600), 'HTTP_AMS_NONCE' => $stale['AMS-Nonce'], 'HTTP_AMS_SIGNATURE' => $stale['AMS-Signature']];
+        $this->assertHttpError(401, fn () => $b->authenticate(new Request('GET', $path, ['since' => '0'], [], $server2)), 'old timestamp');
+    }
+
+    public function testAddressesAreParsedStrictly(): void
+    {
+        self::assertSame(['alice', 'chat.example.org'], Federation::splitAddress(' Alice@Chat.Example.org '));
+        self::assertSame(['alice', 'localhost:8080'], Federation::splitAddress('alice@localhost:8080'));
+        foreach (['alice', '@x.org', 'al@', 'alice@-bad.org', 'alice@a..b', 'al ice@x.org', 'alice@x.org/path'] as $bad) {
+            try {
+                Federation::splitAddress($bad);
+                self::fail("Accepted {$bad}");
+            } catch (FederationException) {
+                // expected
+            }
+        }
+    }
+}

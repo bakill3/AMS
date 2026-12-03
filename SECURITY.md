@@ -27,6 +27,7 @@ safety depends on it; use [Signal](https://signal.org) for that.
 | Someone with your identity key adding a device | ✅ (detectable) | Every device binding and revocation is logged in the transparency log; your own client checks that each live binding is a device it created, and a revoked id cannot be re-registered with its old signature. |
 | Someone recording traffic today to decrypt with a quantum computer later | ✅ MLS / ❌ v3 | New MLS groups establish keys with ML-KEM-768 + X25519 (X-Wing). v3 conversations use X25519 only. Signatures remain Ed25519, so a quantum adversary could still forge, just not read. |
 | The server learning who wrote a message | ✅ MLS / ❌ v3 | Sealed sender: MLS messages are posted without a session and stored with no sender. The poster's IP is still visible on the clear web; over the Tor profile it is not. |
+| Another server lying about one of its users' keys | ✅ | A remote lookup is accepted only when the remote transparency log, under a key pinned on first contact, proves the keys and devices; the log must also extend what this server saw before. |
 | The server learning who you look up | ✅ (partial) | Contact discovery sends one of 256 hash buckets, not the name. Thin on a small deployment. |
 | Metadata (who talks to whom, when) | ❌ | Membership is visible to the server. Timing is blurred only when a user turns on cover traffic. |
 

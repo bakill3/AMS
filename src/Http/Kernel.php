@@ -27,6 +27,9 @@ final class Kernel
 
         return (new Router())
             ->get('/health', [HealthController::class, 'show'], $public)
+            ->get('/.well-known/ams', [PublicController::class, 'serverDocument'], $public)
+            ->get('/api/federation/users/{username}', [PublicController::class, 'federatedUser'], $public)
+            ->get('/api/federation/lookup', [ApiController::class, 'remoteUser'], $auth)
 
             // Pages
             ->get('/', [ChatController::class, 'home'])

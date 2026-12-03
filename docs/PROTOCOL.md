@@ -446,7 +446,44 @@ most once a minute, which flattens the distribution; the server still sees
 which conversation a row belongs to; and every cover message is a stored row.
 This hides when you talk, not with whom.
 
-## 9. Known limitations
+## 9. Federation: verified identities across servers
+
+A server takes part in federation once `AMS_HOST` names its public host. Its identity
+is its transparency log key, the same Ed25519 key that signs tree heads (§6).
+
+**Server document.** `GET /.well-known/ams` returns
+`{v, host, log_public_key, ciphersuites, endpoints, signature}` where `signature` is
+by the log key over `"ams:server-doc:v1:" ‖ JSON(body without signature, keys sorted)`.
+A server fetching another's document for the first time checks the signature, checks
+that `host` is the host it asked, and pins the key in `federation_peers`. A later
+document with a different key is refused until an operator clears the pin, the same
+rule a witness applies to a log.
+
+**Server-to-server requests** carry `AMS-Server`, `AMS-Timestamp` (Unix seconds),
+`AMS-Nonce` (16 random bytes, hex) and `AMS-Signature`: the caller's log key over
+`"ams:s2s:v1:" ‖ host ‖ "\n" ‖ METHOD ‖ "\n" ‖ path-and-query ‖ "\n" ‖ timestamp ‖
+"\n" ‖ nonce ‖ "\n" ‖ SHA-256(body)`. The receiver fetches and pins the caller's
+document if it has not already, allows 300 s of clock skew, and accepts each nonce
+once per caller.
+
+**Looking a user up.** A signed-in user may ask their own server about `name@host`
+(`GET /api/federation/lookup?address=`). The server asks the peer
+`GET /api/federation/users/{name}?since={n}`, where `n` is the size of the peer's log
+the last time this server verified it. The peer answers with the user's keys and
+active devices, its signed head, every log entry for that user with an inclusion proof,
+and a consistency proof from `n`. The asking server verifies the head under the pinned
+key, refuses a head smaller than `n`, verifies the consistency proof, verifies every
+inclusion proof, replays the entries (identity, device, device-revoked) and requires
+that the keys and the device set the peer claims are exactly what its log vouches for.
+Only then does the client get an answer, together with the peer's tree size and root so
+that a browser can later compare notes with that log's own witnesses. The asking server
+remembers the head, so the peer's log can only ever extend what it showed before.
+
+What a peer learns from a lookup: which server asked, about whom, and when. What is
+not yet federated: conversations. Two users on different servers can verify each other's
+keys and devices today; messages between servers are the next step.
+
+## 10. Known limitations
 
 - **Per-message forward secrecy only in MLS conversations.** v3 conversations rotate
   keys per epoch, and an identity key compromise exposes the epoch keys sealed to it.

@@ -14,6 +14,9 @@ use Deost\Ams\Entropy\EntropyLedger;
 use Deost\Ams\Entropy\EntropyPool;
 use Deost\Ams\Entropy\FailoverSource;
 use Deost\Ams\Entropy\RandomOrgSource;
+use Deost\Ams\Federation\CurlTransport as FederationTransport;
+use Deost\Ams\Federation\Federation;
+use Deost\Ams\Federation\Peers;
 use Deost\Ams\Http\Kernel;
 use Deost\Ams\Mls\DeliveryService;
 use Deost\Ams\Mls\RelayGate;
@@ -170,6 +173,25 @@ final class App
             (string) Env::get('MLS_CIPHERSUITES', SuitePolicy::DEFAULT_SUITE),
             (string) Env::get('MLS_CIPHERSUITES_DEPRECATED', ''),
             Env::int('MLS_POLICY_VERSION', 1),
+        ));
+    }
+
+    /**
+     * AMS_HOST is this server's public host name (with port if not the default). Unset,
+     * the server neither serves nor makes federation requests.
+     */
+    public function federation(): Federation
+    {
+        return $this->once(Federation::class, fn () => new Federation(
+            Env::get('AMS_HOST'),
+            $this->transparency(),
+            $this->suitePolicy(),
+            $this->users(),
+            $this->devices(),
+            new Peers($this->pdo()),
+            new FederationTransport(),
+            $this->redis(),
+            Env::bool('FEDERATION_ALLOW_HTTP'),
         ));
     }
 

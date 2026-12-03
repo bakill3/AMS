@@ -17,6 +17,29 @@ use Deost\Ams\Http\View;
  */
 final class PublicController extends Controller
 {
+    /** The signed server document other AMS servers use to pin this one. */
+    public function serverDocument(): Response
+    {
+        return Response::json($this->app->federation()->document())->withHeader('Access-Control-Allow-Origin', '*');
+    }
+
+    /**
+     * Server-to-server: who is this user, as the transparency log vouches.
+     *
+     * @param array<string, string> $params
+     */
+    public function federatedUser(Request $request, array $params): Response
+    {
+        $federation = $this->app->federation();
+        $federation->authenticate($request);
+        $username = strtolower((string) ($params['username'] ?? ''));
+        if (preg_match('/^[a-z0-9_]{3,24}$/', $username) !== 1) {
+            throw new HttpError(404, 'No such user here.');
+        }
+
+        return Response::json($federation->describeUser($username, $request->queryInt('since') ?? 0));
+    }
+
     public function ledgerPage(Request $request): Response
     {
         return View::page('ledger', [

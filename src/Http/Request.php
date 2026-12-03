@@ -95,6 +95,18 @@ final class Request
         return $this->isJson() ? $this->json() : $this->post;
     }
 
+    /** The query string as sent, without the leading question mark. */
+    public function rawQuery(): string
+    {
+        $uri = (string) ($this->server['REQUEST_URI'] ?? '');
+        $q = parse_url($uri, PHP_URL_QUERY);
+        if (is_string($q) && $q !== '') {
+            return $q;
+        }
+
+        return $this->query === [] ? '' : http_build_query($this->query);
+    }
+
     public function host(): string
     {
         $host = (string) ($this->server['HTTP_HOST'] ?? 'localhost');

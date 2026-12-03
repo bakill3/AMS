@@ -263,3 +263,14 @@ CREATE TABLE IF NOT EXISTS transparency_cosignatures (
     created_at     DATETIME(3)     NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
     PRIMARY KEY (witness_public, tree_size)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- Other AMS servers this one has talked to. The log key is pinned on first contact and
+-- the latest verified head kept, so a remote log can only ever extend what it showed.
+CREATE TABLE IF NOT EXISTS federation_peers (
+    host            VARCHAR(253) NOT NULL PRIMARY KEY,
+    log_public_key  VARBINARY(32) NOT NULL,
+    tree_size       BIGINT UNSIGNED NOT NULL DEFAULT 0,
+    root_hash       CHAR(64) NULL,
+    first_seen_at   DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    last_seen_at    DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

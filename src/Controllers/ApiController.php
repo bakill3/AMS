@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Deost\Ams\Controllers;
 
+use Deost\Ams\Federation\FederationException;
 use Deost\Ams\Http\HttpError;
 use Deost\Ams\Http\Request;
 use Deost\Ams\Http\Response;
@@ -22,6 +23,20 @@ final class ApiController extends Controller
      * first byte; it gets the whole bucket and matches locally. No presence here: that
      * would tell the caller who in the bucket is online, and the server which one mattered.
      */
+    /** Look a `name@server` address up on the other server, verifying its log along the way. */
+    public function remoteUser(Request $request): Response
+    {
+        $this->userId();
+        if (!$this->app->rateLimiter()->attempt('fed-lookup:' . $this->userId(), 30, 60)) {
+            throw new HttpError(429, 'Too many remote lookups. Try again in a minute.');
+        }
+        try {
+            return Response::json($this->app->federation()->lookup($request->query('address') ?? ''));
+        } catch (FederationException $e) {
+            throw new HttpError(502, $e->getMessage());
+        }
+    }
+
     public function discover(Request $request): Response
     {
         $me = $this->userId();
