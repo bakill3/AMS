@@ -6,6 +6,7 @@ namespace Deost\Ams\Tests\Integration;
 
 use Deost\Ams\Crypto\Protocol;
 use Deost\Ams\Http\HttpError;
+use Deost\Ams\Repository\UserRepository;
 
 /**
  * The server as an end-to-end relay: it must never be able to read, and must refuse
@@ -160,4 +161,27 @@ final class ChatFlowTest extends IntegrationTestCase
         self::assertSame(base64_encode($s['ciphertext']), $events[1]['data']['message']['ciphertext']);
     }
 
+    public function testContactDiscoveryAnswersByHashBucketNotByName(): void
+    {
+        $app = $this->appWithDatabase();
+        $me = $this->makeUser('disc_me');
+        $target = $this->makeUser('disc_target');
+        $bucket = UserRepository::discoveryBucket($target['username']);
+
+        // The database computes the same bucket the client and PHP do.
+        $stored = $app->pdo()->query("SELECT discovery_bucket FROM users WHERE id = {$target['id']}")->fetchColumn();
+        self::assertSame($bucket, (int) $stored);
+
+        $found = $app->users()->discover($bucket, $me['id']);
+        self::assertContains($target['username'], array_column($found, 'username'));
+        self::assertNotContains($me['username'], array_column($found, 'username'), 'the caller is never in their own answer');
+        foreach ($found as $u) {
+            self::assertSame($bucket, UserRepository::discoveryBucket($u['username']), 'everyone returned is in the bucket asked for');
+            self::assertArrayNotHasKey('online', $u, 'no presence for bystanders in the bucket');
+        }
+
+        // A bucket the target is not in does not contain them, whatever the name.
+        $other = ($bucket + 1) % 256;
+        self::assertNotContains($target['username'], array_column($app->users()->discover($other, $me['id']), 'username'));
+    }
 }

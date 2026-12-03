@@ -163,6 +163,7 @@ openssl dgst -sha512 -verify randomorg.pub -signature sig.bin random.json
 | Someone with your identity key quietly adding a device | ✅ Device bindings are in the transparency log; your client checks they are all yours |
 
 | The server learning who wrote a message | ✅ in MLS conversations (sealed sender: the stored row has no sender) · ❌ in older v3 conversations, and the poster's IP address is still visible |
+| The server learning who you look up | ✅ partly: the browser sends one of 256 hash buckets, not the name. Thin protection on a small deployment |
 
 AMS is not as secure as Signal, which has native apps and years of independent audits. AMS hasn't been audited at all. Where it does something Signal doesn't is that you can check where the randomness behind your keys came from. More in [SECURITY.md](SECURITY.md).
 

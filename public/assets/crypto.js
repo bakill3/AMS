@@ -145,6 +145,7 @@ export function decryptFile(blob, key, cid, epoch, fileId) {
 /* Small general-purpose helpers used by the MLS layer to wrap its own state. */
 export const signDetached = (message, signSecret) => sodium.crypto_sign_detached(message, signSecret);
 export const blake2b = (input, length = 32, key = null) => sodium.crypto_generichash(length, input, key);
+export const sha256 = (input) => sodium.crypto_hash_sha256(input);
 /** HMAC-SHA512-256 (crypto_auth): 32-byte key, 32-byte tag. Mirrors sodium_crypto_auth on the server. */
 export const auth = (message, key) => sodium.crypto_auth(message, key);
 export const NONCE_BYTES = 24; // crypto_aead_xchacha20poly1305_ietf_NPUBBYTES

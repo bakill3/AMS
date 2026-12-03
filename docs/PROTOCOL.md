@@ -29,6 +29,27 @@ receives the encrypted identity and opens it locally with `unlock_key`.
 
 The unlocked identity lives only in the tab's `sessionStorage`.
 
+### Finding people
+
+There is no server-side name search. People you already share a conversation with are
+matched in the browser. To find someone new you type their full username; the browser
+computes
+
+```
+bucket = SHA-256("ams:discover:v1:" ‖ username)[0]          (one of 256)
+```
+
+and asks `GET /api/users/discover?bucket=N`. The server answers with every account in
+that bucket (public keys and names, up to 200) and the browser picks the match. The
+server learns that someone in the bucket was looked up, not which one, and nothing at
+all about typos or names that do not exist. The bucket is a stored generated column,
+so the lookup is an index read.
+
+This is k-anonymity, and k depends on how many accounts the deployment has: with a
+few hundred users most buckets hold one or two names, and the protection is thin. It
+removes the free-text query, which is what leaked most. A private set intersection
+protocol would do better and is not built.
+
 ### Passkeys
 
 WebAuthn credentials are discoverable and require user verification. When the

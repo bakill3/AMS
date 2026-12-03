@@ -1141,10 +1141,33 @@ function renderTrust() {
 /* Search, groups & modals                                                     */
 /* -------------------------------------------------------------------------- */
 
+/**
+ * Find people without telling the server who you are looking for. Anyone you already
+ * share a conversation with is matched locally by name. For a username you type in
+ * full, the browser hashes it and asks for everyone in the first byte's bucket (one
+ * of 256), then picks the match here. The server sees the bucket, never the name.
+ */
+const discoveryCache = new Map();
+async function discoverByUsername(username) {
+  const bucket = C.sha256(C.utf8(`ams:discover:v1:${username}`))[0];
+  if (!discoveryCache.has(bucket)) {
+    discoveryCache.set(bucket, api(`/api/users/discover?bucket=${bucket}`).then((r) => r.users));
+    setTimeout(() => discoveryCache.delete(bucket), 30000);
+  }
+  const users = await discoveryCache.get(bucket).catch((e) => { discoveryCache.delete(bucket); throw e; });
+  return users.find((u) => u.username === username) ?? null;
+}
+
 async function searchUsers(q) {
-  const { users } = await api(`/api/users?q=${encodeURIComponent(q)}`);
-  for (const u of users) if (!state.users.has(u.id)) state.users.set(u.id, u);
-  return users;
+  const needle = q.trim().toLowerCase();
+  const known = [...state.users.values()].filter((u) => u.id !== me.id
+    && (!needle || u.username.includes(needle) || u.display_name.toLowerCase().includes(needle)));
+  const handle = needle.replace(/^@/, '');
+  if (/^[a-z0-9_]{3,24}$/.test(handle) && !known.some((u) => u.username === handle)) {
+    const found = await discoverByUsername(handle);
+    if (found) { state.users.set(found.id, found); known.unshift(found); }
+  }
+  return known.sort((a, b) => a.display_name.localeCompare(b.display_name));
 }
 
 const userRow = (u, onclick, extra = null) => h('button', { class: 'row', type: 'button', onclick },
@@ -1160,8 +1183,10 @@ async function runSearch() {
   if (seq !== state.searchSeq || document.activeElement !== els.search) return;
   const rows = users.map((u) => userRow(u, () => { hideResults(); els.search.value = ''; startDirect(u).catch((e) => toast(e.message)); }));
   els.results.replaceChildren(
-    h('div', { class: 'section-label' }, q ? 'People' : 'Everyone on AMS'),
-    ...(rows.length ? rows : [h('div', { class: 'empty-note' }, q ? `No one matches “${q}”.` : 'Nobody else is here yet.')]),
+    h('div', { class: 'section-label' }, q ? 'People' : 'People you know'),
+    ...(rows.length ? rows : [h('div', { class: 'empty-note' }, q
+      ? `No one matches “${q}”. Type a full @username to find someone new; the server only sees a hash bucket.`
+      : 'Nobody yet. Type a full @username to find someone.')]),
   );
   els.results.hidden = false;
 }

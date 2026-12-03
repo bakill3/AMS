@@ -3,6 +3,40 @@
 Newest first. Each entry says what was built, how it was verified, and what it
 did not do. ROADMAP.md has the status of every roadmap item.
 
+## 2026-12-03: One Welcome per commit, not one per device
+
+**Built.** The client used to post the same MLS Welcome once for every device it
+added. A post-quantum Welcome is large, and the demo accounts on the local
+database had collected dozens of devices from past browser runs, so creating a
+group became a request of several megabytes and the web server refused it. The
+create and commit endpoints now take the Welcome once plus the list of device
+rows it is for; the server fans it out. CI never saw the failure because it
+starts from an empty database.
+
+**Verified.** Both browser scenarios pass locally again against the accumulated
+development database. PHPUnit and PHPStan unchanged.
+
+## 2026-12-03: Private contact discovery
+
+**Built.** The server-side name search is gone. The search box matches people
+you already share a conversation with in the browser, and for a full username
+it hashes `ams:discover:v1:<name>` and asks for everyone in the first byte's
+bucket (one of 256), then picks the match locally. The bucket is a stored
+generated column on `users`, so the lookup is an index read, and the answer
+carries no presence so the caller cannot see which bystanders are online.
+Buckets are cached in the tab for thirty seconds.
+
+**Verified.** PHPUnit 68 tests, with a new one checking that the database, PHP
+and the hash agree on the bucket, that the caller is excluded, that everyone
+returned is in the requested bucket and that another bucket does not contain
+the target. PHPStan level 8 clean. The MLS browser scenario gained a step that
+records every request to the users API while Alice looks up Carol and fails if
+any URL is not a bucket query or contains the name. Both browser scenarios pass.
+
+**Not done.** k-anonymity is only as good as k. With the demo's handful of
+users, a bucket usually holds one name and the server can guess. Private set
+intersection would fix that and is not built.
+
 ## 2026-12-03: Sealed sender for MLS groups
 
 **Built.** An application message in an MLS group is now posted with no session

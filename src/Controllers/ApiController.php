@@ -17,17 +17,22 @@ final class ApiController extends Controller
         return Response::json(['user' => $this->app->users()->findById($id), 'vault' => $this->app->accounts()->vaultFor($id)]);
     }
 
-    public function users(Request $request): Response
+    /**
+     * Private contact discovery. The client hashes the username it wants and sends the
+     * first byte; it gets the whole bucket and matches locally. No presence here: that
+     * would tell the caller who in the bucket is online, and the server which one mattered.
+     */
+    public function discover(Request $request): Response
     {
         $me = $this->userId();
-        $users = $this->app->users()->search(mb_substr((string) $request->query('q', ''), 0, 48), $me, 20);
-        $online = array_flip($this->app->presence()->online(array_column($users, 'id')));
+        $this->throttle("discover:{$me}", 90, 600, 'You are looking people up a little too quickly.');
 
-        foreach ($users as &$user) {
-            $user['online'] = isset($online[$user['id']]);
+        $bucket = $request->queryInt('bucket');
+        if ($bucket === null || $bucket > 255) {
+            throw new HttpError(422, 'bucket must be a number from 0 to 255.');
         }
 
-        return Response::json(['users' => $users]);
+        return Response::json(['users' => $this->app->users()->discover($bucket, $me)]);
     }
 
     public function presence(Request $request): Response

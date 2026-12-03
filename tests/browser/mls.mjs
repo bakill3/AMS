@@ -39,6 +39,25 @@ await step('each tab registered an MLS device', async () => {
   const devices = await alice.page.evaluate(async () => (await (await fetch('/api/devices')).json()).devices);
   if (!devices.some((d) => d.packages >= 10)) throw new Error('no key packages published: ' + JSON.stringify(devices));
 });
+await step('contact discovery sends a hash bucket, never the name', async () => {
+  const urls = [];
+  const seen = (r) => { if (r.url().includes('/api/users')) urls.push(r.url()); };
+  alice.page.on('request', seen);
+  // Someone alice has never talked to: the browser has to ask the server, by bucket.
+  const handle = `stranger_${suffix}`;
+  await alice.page.fill('#search', handle);
+  await alice.page.waitForSelector('#search-results .empty-note', { timeout: 15000 });
+  // Someone she knows resolves too, with or without a round trip.
+  await alice.page.fill('#search', 'carol');
+  await alice.page.waitForSelector('#search-results .row-name:text-is("Carol Okafor")', { timeout: 15000 });
+  await alice.page.keyboard.press('Escape');
+  alice.page.off('request', seen);
+  if (!urls.length) throw new Error('no discovery request was made');
+  for (const u of urls) {
+    if (!/\/api\/users\/discover\?bucket=\d+$/.test(u)) throw new Error('unexpected lookup URL: ' + u);
+    if (u.includes(handle) || u.includes('carol')) throw new Error('the username reached the server: ' + u);
+  }
+});
 const groupName = `MLS squad ${suffix}`;
 await step('alice creates an MLS group with bob and carol', async () => {
   await alice.page.click('#new-group');

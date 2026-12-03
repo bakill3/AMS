@@ -138,18 +138,27 @@ final class UserRepository
      *
      * @return list<array<string, mixed>>
      */
-    public function search(string $query, int $excludeId, int $limit = 12): array
+    /** The bucket a username falls in for private discovery: the first byte of a domain-separated SHA-256. */
+    public static function discoveryBucket(string $username): int
     {
-        $escaped = addcslashes(trim($query), '\\%_');
+        return ord(hash('sha256', 'ams:discover:v1:' . $username, true)[0]);
+    }
+
+    /**
+     * Everyone in one discovery bucket. The caller sent a bucket number, not a name, so
+     * the server cannot tell which of these the client was after. Capped so a huge
+     * deployment cannot be dumped one bucket at a time without many requests.
+     *
+     * @return list<array<string, mixed>>
+     */
+    public function discover(int $bucket, int $excludeId, int $limit = 200): array
+    {
         $stmt = $this->pdo->prepare(
-            'SELECT ' . self::PUBLIC_COLUMNS . ' FROM users
-             WHERE id <> ? AND (username LIKE ? OR display_name LIKE ?)
-             ORDER BY username LIMIT ?'
+            'SELECT ' . self::PUBLIC_COLUMNS . ' FROM users WHERE discovery_bucket = ? AND id <> ? ORDER BY id LIMIT ?'
         );
-        $stmt->bindValue(1, $excludeId, PDO::PARAM_INT);
-        $stmt->bindValue(2, $escaped . '%');
-        $stmt->bindValue(3, '%' . $escaped . '%');
-        $stmt->bindValue(4, $limit, PDO::PARAM_INT);
+        $stmt->bindValue(1, $bucket, PDO::PARAM_INT);
+        $stmt->bindValue(2, $excludeId, PDO::PARAM_INT);
+        $stmt->bindValue(3, $limit, PDO::PARAM_INT);
         $stmt->execute();
 
         return array_values(array_filter(array_map(self::normalise(...), $stmt->fetchAll())));

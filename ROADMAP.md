@@ -61,7 +61,7 @@ and **blocked** mean what they say. PROGRESS.md has the running log.
 |---|---|---|
 | Sealed sender | done for MLS groups | Application messages are posted with no session; the stored row has no sender or device. Membership is proved with an HMAC under a per-epoch key exported from the group, so an outsider cannot post and a departed member loses the key at the next commit. Recipients attribute from the MLS credential. Commits still carry a session, because the server has to keep its device ledger. |
 | Hide the poster's network address | planned | A sealed post still comes from the sender's IP. Needs a relay or Tor (below). |
-| Private contact discovery | planned | |
+| Private contact discovery | done (k-anonymity) | No name search on the server. The browser hashes the full username and asks for one of 256 buckets, then matches locally; people you already talk to are matched in the browser. Weak at small scale, since buckets hold few names; honest about that in PROTOCOL.md §1. |
 | Tor / relay transport | planned | |
 | Traffic shaping against timing analysis | planned | |
 

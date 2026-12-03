@@ -18,6 +18,13 @@ CREATE TABLE IF NOT EXISTS users (
     UNIQUE KEY uq_users_username (username)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+-- Private contact discovery: a client looking someone up sends the first byte of
+-- SHA-256("ams:discover:v1:" || username) and gets everyone in that bucket back, then
+-- matches locally. The server learns one of 256 buckets, not the name.
+ALTER TABLE users ADD COLUMN IF NOT EXISTS discovery_bucket TINYINT UNSIGNED
+    GENERATED ALWAYS AS (CONV(LEFT(SHA2(CONCAT('ams:discover:v1:', username), 256), 2), 16, 10)) STORED;
+ALTER TABLE users ADD KEY IF NOT EXISTS idx_users_discovery (discovery_bucket);
+
 -- Signed random.org batches. Public: this table is the entropy ledger.
 CREATE TABLE IF NOT EXISTS entropy_batches (
     serial          BIGINT UNSIGNED NOT NULL,

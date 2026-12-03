@@ -53,7 +53,7 @@ final class Kernel
 
             // App
             ->get('/api/me', [ApiController::class, 'me'], $auth)
-            ->get('/api/users', [ApiController::class, 'users'], $auth)
+            ->get('/api/users/discover', [ApiController::class, 'discover'], $auth)
             ->get('/api/presence', [ApiController::class, 'presence'], $auth)
             ->get('/api/entropy', [ApiController::class, 'entropy'], $auth)
             ->post('/api/entropy/draw', [ApiController::class, 'draw'], $auth)
