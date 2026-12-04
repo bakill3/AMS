@@ -45,6 +45,8 @@ been independently audited.
 - Privacy relay for sealed-sender posts: a one-file relay anyone can run,
   requests and answers sealed with libsodium boxes, the server's gate key signed
   by the transparency log, relays allow-listed in the page's CSP.
+- Chat folders: built-in views plus custom folders, encrypted in the browser and
+  synced across the account's devices with compare-and-set versions.
 - Communities and channels: a community groups people and conversations, and
   in a channel only the owner and admins post. Posts are sealed, so every
   member's browser checks the MLS sender against the admin list itself.
@@ -71,8 +73,7 @@ been independently audited.
 - Anonymous delivery queues; relaying of fetches as well as posts.
 - Moving a conversation's hosting server, membership changes from any server,
   and identity portability.
-- Messaging: folders;
-  resumable large file transfers and encrypted backups.
+- Messaging: resumable large file transfers and encrypted backups.
 - On-device AI (summaries, search, translation) through WebGPU, never sending
   content to an external service by default.
 - Production engineering: horizontal scaling, object storage for attachments,

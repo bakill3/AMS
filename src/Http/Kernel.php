@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Deost\Ams\Http;
 
 use Deost\Ams\App;
+use Deost\Ams\Controllers\AccountController;
 use Deost\Ams\Controllers\ApiController;
 use Deost\Ams\Controllers\CommunityController;
 use Deost\Ams\Controllers\AuthController;
@@ -83,6 +84,8 @@ final class Kernel
             ->post('/api/conversations/{id}/read', [ApiController::class, 'read'], $auth)
             ->post('/api/conversations/{id}/typing', [ApiController::class, 'typing'], $auth)
             ->get('/api/calls/ice-servers', [ApiController::class, 'iceServers'], $auth)
+            ->get('/api/account/blobs/{name}', [AccountController::class, 'showBlob'], $auth)
+            ->post('/api/account/blobs/{name}', [AccountController::class, 'putBlob'], $auth)
             ->get('/api/communities', [CommunityController::class, 'index'], $auth)
             ->post('/api/communities', [CommunityController::class, 'create'], $auth)
             ->get('/api/communities/{id}', [CommunityController::class, 'show'], $auth)

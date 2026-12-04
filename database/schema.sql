@@ -377,3 +377,15 @@ CREATE TABLE IF NOT EXISTS community_members (
 ALTER TABLE conversations ADD COLUMN IF NOT EXISTS community_id INT UNSIGNED NULL AFTER origin_id;
 ALTER TABLE conversations ADD COLUMN IF NOT EXISTS broadcast TINYINT(1) NOT NULL DEFAULT 0 AFTER community_id;
 ALTER TABLE conversations ADD KEY IF NOT EXISTS idx_conversations_community (community_id);
+
+-- Per-account settings sealed in the browser (folders so far). The server keeps an
+-- opaque, padded blob and a version for compare-and-set; it never sees the contents.
+CREATE TABLE IF NOT EXISTS account_blobs (
+    user_id    INT UNSIGNED NOT NULL,
+    name       VARCHAR(32)  NOT NULL,
+    version    INT UNSIGNED NOT NULL,
+    sealed     MEDIUMBLOB   NOT NULL,
+    updated_at DATETIME(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+    PRIMARY KEY (user_id, name),
+    CONSTRAINT fk_account_blobs_user FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

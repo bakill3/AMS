@@ -465,6 +465,42 @@ await step('leaving a community leaves its channels', async () => {
     await s.page.click(`#conversation-list .row-name:text-is("${groupName}")`);
   }
 });
+await step('folders are sealed in the browser, filter the list and follow the account to other tabs', async () => {
+  const folderName = `Crew ${suffix}`;
+  await alice.page.click('#folders-edit');
+  await alice.page.click('#folder-new');
+  await alice.page.fill('#folder-name', folderName);
+  await alice.page.check(`#modal .check-row:has-text("${groupName}") input`);
+  await alice.page.click('#folder-save');
+  await alice.page.waitForSelector(`#folder-tabs .folder-tab.active:has-text("${folderName}")`, { timeout: 15000 });
+  const names = await alice.page.$$eval('#conversation-list .row-name', (els) => els.map((e) => e.textContent.trim()));
+  if (names.length !== 1 || names[0] !== groupName) throw new Error(`the folder shows ${JSON.stringify(names)}`);
+  // The server holds a padded blob that does not contain the name or the conversation.
+  const stored = await alice.page.evaluate(async () => (await (await fetch('/api/account/blobs/folders')).json()));
+  const bytes = Buffer.from(stored.blob, 'base64');
+  if (bytes.length % 256 !== 0) throw new Error(`folder blob is ${bytes.length} bytes, not padded`);
+  if (bytes.includes(Buffer.from(folderName)) || bytes.includes(Buffer.from(groupName))) throw new Error('the folder blob is readable');
+  // Another tab of the account unlocks and sees the same folder, then picks up a rename live.
+  const tab = await alice.ctx.newPage();
+  tab.on('pageerror', (e) => errors.push(`alice-folders: ${e.message}`));
+  try {
+    await tab.goto(`${BASE}/chat`);
+    await tab.waitForSelector('#unlock:not([hidden])');
+    await tab.fill('#unlock-form input[name=password]', 'atmospheric');
+    await tab.click('#unlock-form button[type=submit]');
+    await tab.waitForSelector(`#folder-tabs .folder-tab:has-text("${folderName}")`, { timeout: 20000 });
+    await alice.page.click('#folders-edit');
+    await alice.page.click(`#modal .member:has-text("${folderName}") button:has-text("Edit")`);
+    await alice.page.fill('#folder-name', `${folderName} renamed`);
+    await alice.page.click('#folder-save');
+    await tab.waitForSelector(`#folder-tabs .folder-tab:has-text("${folderName} renamed")`, { timeout: 20000 });
+  } finally {
+    await tab.close();
+  }
+  // Back to everything for the steps that follow.
+  await alice.page.click('#folder-tabs .folder-tab[data-folder="all"]');
+  await alice.page.waitForSelector(`#conversation-list .row-name:text-is("${channelName}")`, { timeout: 10000 }).catch(() => {});
+});
 await step('settings lists this device', async () => {
   await bob.page.click('#me-button');
   await bob.page.waitForSelector('.drawer .member strong:has-text("(this one)")', { timeout: 15000 });

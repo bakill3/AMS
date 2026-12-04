@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Deost\Ams;
 
+use Deost\Ams\Account\SealedBlobs;
 use Deost\Ams\Auth\AccountService;
 use Deost\Ams\Calls\IceServers;
 use Deost\Ams\Community\CommunityService;
@@ -241,6 +242,11 @@ final class App
             Env::get('AMS_HOST') !== null ? $this->federatedConversations() : null,
             $this->communities(),
         ));
+    }
+
+    public function sealedBlobs(): SealedBlobs
+    {
+        return $this->once(SealedBlobs::class, fn () => new SealedBlobs($this->pdo(), $this->events()));
     }
 
     public function communityRepository(): CommunityRepository

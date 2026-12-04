@@ -9,6 +9,7 @@ import * as Cover from './cover.js';
 import * as Relay from './relay.js';
 import * as Calls from './calls.js';
 import * as Scheduled from './scheduled.js';
+import * as Folders from './folders.js';
 import { api, apiBytes, setCsrf } from './api.js';
 import {
   $, h, icon, avatar, toast, debounce, timeFmt, dateTimeFmt, shortTime, dayLabel, number, bytes, fpFormat, scramble,
@@ -31,6 +32,7 @@ const state = {
   identity: null,
   conversations: new Map(),
   communities: new Map(),
+  folder: 'all',
   openCommunity: null,
   threads: new Map(),
   activeId: null,
@@ -60,7 +62,7 @@ const els = Object.fromEntries(Object.entries({
   thread: '#thread', messages: '#messages', composer: '#composer', input: '#composer-input', counter: '#counter', send: '#send-btn',
   peerAvatar: '#peer-avatar', peerName: '#peer-name', peerStatus: '#peer-status', keyChip: '#key-chip', cipherToggle: '#cipher-toggle',
   cipherBanner: '#cipher-banner', back: '#back-btn', drawer: '#drawer', drawerTitle: '#drawer-title', drawerBody: '#drawer-body',
-  drawerClose: '#drawer-close', communitiesBtn: '#communities-btn', scrim: '#scrim', pill: '#entropy-pill', conn: '#conn-status', meAvatar: '#me-avatar', meButton: '#me-button',
+  drawerClose: '#drawer-close', folderTabs: '#folder-tabs', communitiesBtn: '#communities-btn', scrim: '#scrim', pill: '#entropy-pill', conn: '#conn-status', meAvatar: '#me-avatar', meButton: '#me-button',
   newGroup: '#new-group', trustBar: '#trust-bar', attachBtn: '#attach-btn', pollBtn: '#poll-btn', pinBar: '#pin-bar', scheduledBar: '#scheduled-bar', micBtn: '#mic-btn', callVoice: '#call-voice', callVideo: '#call-video', fileInput: '#file-input', tray: '#attach-tray', timerBtn: '#timer-btn',
   modal: '#modal', modalTitle: '#modal-title', modalBody: '#modal-body', modalClose: '#modal-close',
   unlock: '#unlock', unlockForm: '#unlock-form', unlockError: '#unlock-error', unlockPasskey: '#unlock-passkey', logout: '#logout-form',
@@ -703,9 +705,16 @@ function previewText(c) {
 }
 
 function renderList() {
-  const conversations = [...state.conversations.values()].sort((a, b) => activity(b) - activity(a));
-  if (!conversations.length) {
+  const everything = [...state.conversations.values()].sort((a, b) => activity(b) - activity(a));
+  renderFolderTabs(everything);
+  const conversations = everything.filter(folderTest(currentFolder()));
+  if (!everything.length) {
     els.list.replaceChildren(h('div', { class: 'list-empty' }, h('strong', {}, 'No conversations yet'), 'Search for someone above, or start a group.'));
+    updateTitle();
+    return;
+  }
+  if (!conversations.length) {
+    els.list.replaceChildren(h('div', { class: 'list-empty' }, h('strong', {}, currentFolder() === 'unread' ? 'All caught up' : 'Nothing in this folder'), currentFolder().startsWith('f:') ? 'Edit the folder to add conversations.' : ''));
     updateTitle();
     return;
   }
@@ -1904,6 +1913,7 @@ function connect() {
   on('device.sync', ({ device }) => { if (device === Mls.deviceInfo()?.row) applySync().catch(() => {}); });
   on('conversation.left', ({ conversation_id: id }) => removeConversation(id));
   on('community.updated', () => loadCommunities().catch(() => {}));
+  on('account.blob', ({ name }) => { if (name === 'folders') Folders.reload().catch(() => {}); });
   on('community.left', ({ community_id: id }) => {
     state.communities.delete(id);
     if (state.openCommunity === id) closeDrawer();
@@ -2325,6 +2335,95 @@ function openAddPeople(c) {
       onDone: async (users) => { await rotate(c, users); toast(`Added ${users.length} ${users.length === 1 ? 'person' : 'people'} with a fresh key`, 'ok'); },
     }),
   ]);
+}
+
+
+/* -------------------------------------------------------------------------- */
+/* Folders                                                                     */
+/* -------------------------------------------------------------------------- */
+
+// Built-in views, always there. Custom folders (sealed, synced) follow them.
+const BUILTIN_FOLDERS = [
+  ['all', 'All', () => true],
+  ['unread', 'Unread', (c) => c.unread > 0],
+  ['direct', 'Direct', (c) => c.kind === 'direct'],
+  ['groups', 'Groups', (c) => c.kind === 'group' && !c.broadcast],
+  ['channels', 'Channels', (c) => !!c.broadcast],
+];
+
+function folderTest(id) {
+  const builtin = BUILTIN_FOLDERS.find(([b]) => b === id);
+  if (builtin) return builtin[2];
+  const custom = Folders.list().find((f) => `f:${f.id}` === id);
+  return custom ? (c) => custom.cids.includes(c.id) : null;
+}
+
+// A saved folder that is not loaded yet, or was deleted, shows as All without being
+// forgotten, so it comes back once the folders arrive.
+const currentFolder = () => (folderTest(state.folder) ? state.folder : 'all');
+
+function setFolder(id) {
+  state.folder = id;
+  try { localStorage.setItem(`ams.folder.${me.id}`, id); } catch { /* storage unavailable */ }
+  renderList();
+}
+
+function renderFolderTabs(conversations) {
+  const all = conversations.length > 0;
+  els.folderTabs.hidden = !all;
+  if (!all) return;
+  const active = currentFolder();
+  const tab = (id, label) => {
+    const test = folderTest(id);
+    const unread = conversations.filter(test).reduce((n, c) => n + (c.unread || 0), 0);
+    return h('button', { class: `folder-tab${id === active ? ' active' : ''}`, type: 'button', role: 'tab', 'aria-selected': id === active ? 'true' : 'false', dataset: { folder: id }, onclick: () => setFolder(id) },
+      label, unread && id !== 'unread' ? h('span', { class: 'folder-count' }, unread > 99 ? '99+' : String(unread)) : null);
+  };
+  els.folderTabs.replaceChildren(
+    ...BUILTIN_FOLDERS.filter(([id]) => id !== 'channels' || conversations.some((c) => c.broadcast)).map(([id, label]) => tab(id, label)),
+    ...Folders.list().map((f) => tab(`f:${f.id}`, f.name)),
+    h('button', { class: 'folder-tab folder-edit', type: 'button', id: 'folders-edit', title: 'Edit folders', 'aria-label': 'Edit folders', onclick: openFolders }, icon('edit')));
+}
+
+/** The custom folders, each editable. Built-in views are not listed: they cannot change. */
+function openFolders() {
+  const rows = Folders.list().map((f) => h('div', { class: 'member', dataset: { folder: f.id } },
+    h('div', { class: 'member-main' }, h('strong', {}, f.name), h('span', {}, `${f.cids.filter((id) => state.conversations.has(id)).length} conversations`)),
+    h('button', { class: 'btn btn-ghost btn-small', type: 'button', onclick: () => openFolderEditor(f) }, 'Edit'),
+    h('button', { class: 'btn btn-ghost btn-small', type: 'button', onclick: async () => {
+      if (!confirm(`Delete the folder "${f.name}"? Its conversations stay where they are.`)) return;
+      try { await Folders.update((list) => list.filter((x) => x.id !== f.id)); openFolders(); } catch (e) { toast(e.message); }
+    } }, 'Delete')));
+  openModal('Folders', [
+    h('p', { class: 'fine' }, 'Folders are encrypted in this browser before they are saved, and follow you to your other devices. The server stores them without being able to read them.'),
+    ...(rows.length ? rows : [h('p', { class: 'fine' }, 'No folders of your own yet.')]),
+    Folders.list().length < Folders.MAX_FOLDERS
+      ? h('button', { class: 'btn btn-primary btn-block', type: 'button', id: 'folder-new', onclick: () => openFolderEditor(null) }, icon('plus'), 'New folder')
+      : null,
+  ]);
+}
+
+function openFolderEditor(folder) {
+  const name = h('input', { class: 'input', id: 'folder-name', placeholder: 'Folder name, e.g. Work', maxlength: String(Folders.MAX_NAME), value: folder?.name ?? '' });
+  const chats = [...state.conversations.values()].sort((a, b) => nameOf(a).localeCompare(nameOf(b)));
+  const boxes = chats.map((c) => h('label', { class: 'check-row' },
+    h('input', { type: 'checkbox', value: String(c.id), checked: !!folder?.cids.includes(c.id) }), ` ${nameOf(c)}`));
+  const save = h('button', { class: 'btn btn-primary btn-block', type: 'button', id: 'folder-save' }, folder ? 'Save folder' : 'Create folder');
+  save.addEventListener('click', async () => {
+    const title = name.value.trim().slice(0, Folders.MAX_NAME);
+    if (!title) { name.focus(); return; }
+    const cids = boxes.map((b) => b.querySelector('input')).filter((i) => i.checked).map((i) => Number(i.value));
+    const id = folder?.id ?? Folders.newId();
+    save.disabled = true;
+    try {
+      await Folders.update((list) => (list.some((f) => f.id === id)
+        ? list.map((f) => (f.id === id ? { ...f, name: title, cids } : f))
+        : [...list, { id, name: title, cids }]));
+      closeModal();
+      setFolder(`f:${id}`);
+    } catch (e) { toast(e.message); save.disabled = false; }
+  });
+  openModal(folder ? `Edit ${folder.name}` : 'New folder', [name, h('div', { class: 'check-list' }, ...boxes), save]);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -3152,6 +3251,8 @@ function wire() {
   Cover.start({ candidates: coverCandidates, transmit: coverTransmit });
   state.mls = await Mls.init(me, state.identity).catch((e) => { console.warn('MLS init failed', e); return false; });
   Scheduled.init(me, state.identity, sendScheduled);
+  try { state.folder = localStorage.getItem(`ams.folder.${me.id}`) || 'all'; } catch { /* storage unavailable */ }
+  Folders.init(state.identity, renderList).catch((e) => console.warn('folders unavailable', e));
   if (state.mls) await Mls.drainWelcomes().catch(() => []);
   if (state.mls) await applySync().catch(() => {});
   await Promise.all([loadConversations().catch((e) => toast(e.message)), loadCommunities().catch(() => {}), refreshEntropy(), refreshPresence()]);

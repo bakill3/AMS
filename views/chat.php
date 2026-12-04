@@ -32,6 +32,8 @@
 
         <div class="search-results" id="search-results" hidden></div>
 
+        <div class="folder-tabs" id="folder-tabs" role="tablist" aria-label="Folders" hidden></div>
+
         <nav class="conversation-list" id="conversation-list" aria-label="Conversation list"></nav>
 
         <button class="trust-bar" id="trust-bar" type="button" title="Key transparency status">

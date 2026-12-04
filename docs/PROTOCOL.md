@@ -680,7 +680,7 @@ connection, not derived from the MLS epoch; a removed device is cut off by closi
 connections, which relies on the remaining devices running the check above. A mesh
 sends each stream once per peer, which limits group calls to a handful of devices.
 
-## 11. Communities and channels
+## 11. Communities, channels and folders
 
 A community groups people and the conversations they share. The server stores who
 belongs and with which role (`owner`, `admin`, `member`), and which conversations are
@@ -719,6 +719,23 @@ members drop it.
 What the server learns: community names, member lists and roles, and which
 conversations belong to which community. It does not learn conversation content, and
 in a channel it does not learn which admin posted.
+
+### Folders
+
+Built-in views (All, Unread, Direct, Groups, Channels) are computed in the browser.
+Custom folders are a JSON list `[{id, name, cids}]` that the browser encrypts with
+XChaCha20-Poly1305 under `BLAKE2b("ams:folders:v1:" ‖ identity signing secret)`,
+with associated data `ams:folders:v1`. The plaintext is padded with spaces so that
+nonce, ciphertext and tag fill whole 256-byte blocks. The server stores the result as
+an account blob (`GET`/`POST /api/account/blobs/folders`) with a version number. A
+write names the version it replaces. If another device saved first, the server
+answers 409, and the browser reloads, applies its change again and retries. After
+each write the server tells the account's other sessions (`account.blob`) to reload.
+
+What the server learns: that the account has folders, roughly how large the list is
+(to 256 bytes), and when it changes. It does not learn folder names or which
+conversations are in them. Any device holding the identity key can read the list,
+including one that has since been revoked, as with every key derived from the identity.
 
 ## 12. Known limitations
 

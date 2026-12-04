@@ -744,3 +744,12 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width:
 .check-row { display: flex; align-items: center; gap: 6px; font-size: 14px; cursor: pointer; }
 .composer.locked .icon-btn { display: none; }
 .composer.locked .composer-box { opacity: 0.7; }
+
+/* Folders */
+.folder-tabs { display: flex; gap: 6px; padding: 2px 14px 10px; overflow-x: auto; scrollbar-width: none; }
+.folder-tabs::-webkit-scrollbar { display: none; }
+.folder-tab { flex: none; display: inline-flex; align-items: center; gap: 6px; padding: 5px 11px; border-radius: 999px; border: 1px solid var(--line); background: transparent; color: var(--muted); font: inherit; font-size: 13px; cursor: pointer; white-space: nowrap; }
+.folder-tab:hover { color: var(--text); border-color: var(--line-strong); }
+.folder-tab.active { color: var(--text); border-color: var(--teal); background: rgba(94, 234, 212, 0.1); }
+.folder-tab svg { width: 14px; height: 14px; }
+.folder-count { min-width: 18px; padding: 0 5px; border-radius: 9px; background: var(--teal); color: #04111a; font-size: 11px; font-weight: 700; text-align: center; }
