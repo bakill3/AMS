@@ -753,3 +753,7 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width:
 .folder-tab.active { color: var(--text); border-color: var(--teal); background: rgba(94, 234, 212, 0.1); }
 .folder-tab svg { width: 14px; height: 14px; }
 .folder-count { min-width: 18px; padding: 0 5px; border-radius: 9px; background: var(--teal); color: #04111a; font-size: 11px; font-weight: 700; text-align: center; }
+
+/* Large file transfers */
+.tray-progress { display: inline-block; width: 90px; height: 6px; border-radius: 3px; background: rgba(148, 163, 184, 0.2); overflow: hidden; }
+.tray-progress-fill { display: block; width: 0; height: 100%; background: var(--grad); transition: width 0.2s; }

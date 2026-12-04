@@ -9,6 +9,7 @@ import * as Cover from './cover.js';
 import * as Relay from './relay.js';
 import * as Calls from './calls.js';
 import * as Scheduled from './scheduled.js';
+import * as Transfers from './transfers.js';
 import * as Folders from './folders.js';
 import { api, apiBytes, setCsrf } from './api.js';
 import {
@@ -31,6 +32,8 @@ const MAX_VOICE_SECONDS = 300;
 const state = {
   identity: null,
   conversations: new Map(),
+  // Uploads that finished after the user moved to another conversation, by conversation.
+  readyAttachments: new Map(),
   communities: new Map(),
   folder: 'all',
   openCommunity: null,
@@ -1331,14 +1334,18 @@ function attachmentNode(c, att) {
     class: 'att-file',
     type: 'button',
     title: 'Decrypt and download',
-    onclick: async () => {
+    onclick: async (e) => {
+      const btn = e.currentTarget;
+      const small = btn.querySelector('small');
+      btn.disabled = true;
       try {
-        const url = await decryptAttachment(c, att);
+        const url = await decryptAttachment(c, att, (p) => { small.textContent = `${bytes(att.size)} · decrypting ${Math.round(p * 100)}%`; });
+        small.textContent = bytes(att.size);
         const a = h('a', { href: url, download: att.name });
         document.body.append(a);
         a.click();
         a.remove();
-      } catch (e) { toast(e.message); }
+      } catch (err) { small.textContent = bytes(att.size); toast(err.message); } finally { btn.disabled = false; }
     },
   }, h('span', { class: 'att-icon' }, icon('file')), h('span', { class: 'att-name' }, att.name, h('small', {}, bytes(att.size))), icon('download'));
 }
@@ -1379,7 +1386,7 @@ function voiceNode(c, att) {
   return wrap;
 }
 
-async function decryptAttachment(c, att) {
+async function decryptAttachment(c, att, onProgress = () => {}) {
   if (state.objectUrls.has(att.id)) return state.objectUrls.get(att.id);
   // A per-file key comes inside an MLS message, which the group authenticated. Files
   // sent before a conversation moved to MLS carry none and use their v3 epoch key.
@@ -1391,6 +1398,12 @@ async function decryptAttachment(c, att) {
     key = epochKey(c, att.epoch);
   }
   if (!key) throw new Error('No key for this attachment.');
+  if (Number.isInteger(att.chunks) && att.chunks > 0 && att.chunks <= Transfers.MAX_BYTES / Transfers.CHUNK) {
+    const file = await Transfers.download(c.id, att, key, { onProgress });
+    const url = URL.createObjectURL(file.type === mediaType(att.type) ? file : new Blob([file], { type: mediaType(att.type) }));
+    state.objectUrls.set(att.id, url);
+    return url;
+  }
   const blob = await apiBytes(`/api/attachments/${att.id}`);
   const plain = C.decryptFile(blob, key, c.id, att.epoch, att.id);
   const url = URL.createObjectURL(new Blob([plain], { type: mediaType(att.type) }));
@@ -1621,6 +1634,7 @@ const mediaType = (type) => {
 async function uploadFile(file, extra = {}) {
   let c = current();
   c = await ensureFreshEpoch(c);
+  if (c.protocol === 'mls' && file.size > Transfers.CHUNK) return { ...(await uploadLarge(c, file)), epoch: c.current_epoch, ...extra };
   const fileId = C.hex(C.random(16));
   const fileKey = c.protocol === 'mls' ? C.random(32) : epochKey(c, c.current_epoch);
   if (!fileKey) throw new Error('No key for this conversation yet.');
@@ -1635,15 +1649,81 @@ async function uploadFile(file, extra = {}) {
 async function attachFile(file) {
   const c = current();
   if (!c || !file) return;
-  if (file.size > MAX_FILE) return toast('Files are limited to 10 MB.');
+  if (c.protocol === 'mls' ? file.size > Transfers.MAX_BYTES : file.size > MAX_FILE) return toast(c.protocol === 'mls' ? 'Files are limited to 2 GB.' : 'Files are limited to 10 MB in this conversation.');
   els.tray.hidden = false;
   els.tray.replaceChildren(h('span', { class: 'tray-chip busy' }, icon('lock'), `Encrypting ${file.name}…`));
   try {
-    setAttachment(await uploadFile(file));
+    attachTo(c, await uploadFile(file));
   } catch (e) {
-    clearAttachment();
+    if (current()?.id === c.id) clearAttachment();
     toast(e.message);
   }
+}
+
+/**
+ * An attachment belongs to the conversation it was encrypted for. If the user moved on
+ * while it uploaded, keep it for that conversation instead of the one now open.
+ */
+function attachTo(c, att) {
+  if (current()?.id === c.id) { setAttachment(att); return; }
+  state.readyAttachments.set(c.id, att);
+  toast(`${att.name} is uploaded. Open ${nameOf(c)} to send it.`, 'ok');
+}
+
+/**
+ * A large file: sealed chunk by chunk, with progress and Cancel in the tray. If the
+ * page closes or the connection drops for good, the upload is offered again later.
+ */
+async function uploadLarge(c, file, record = null) {
+  const abort = new AbortController();
+  const bar = h('span', { class: 'tray-progress' }, h('span', { class: 'tray-progress-fill' }));
+  if (current()?.id !== c.id) throw new Error('Open the conversation to upload to it.');
+  const label = h('span', {}, `Encrypting and uploading ${file.name || 'file'}…`);
+  els.tray.hidden = false;
+  els.tray.replaceChildren(h('span', { class: 'tray-chip busy', id: 'upload-progress' }, icon('lock'), label, bar,
+    h('button', { class: 'tray-x', type: 'button', 'aria-label': 'Cancel upload', onclick: () => abort.abort() }, icon('x'))));
+  try {
+    return await Transfers.upload(c.id, file, {
+      record,
+      signal: abort.signal,
+      onProgress: (p) => { bar.firstChild.style.width = `${Math.round(p * 100)}%`; label.textContent = `Uploading ${file.name || 'file'} · ${Math.round(p * 100)}%`; },
+    });
+  } catch (e) {
+    if (abort.signal.aborted) throw new Error('Upload cancelled. You can resume it from this conversation.');
+    throw new Error(`${e.message} The upload can be resumed from this conversation.`);
+  }
+}
+
+/** Uploads this browser started in the conversation and did not finish. */
+function renderPendingUploads(c) {
+  if (!c || state.attachment || recorder.rec) return;
+  const ready = state.readyAttachments.get(c.id);
+  if (ready) { state.readyAttachments.delete(c.id); setAttachment(ready); return; }
+  const items = Transfers.pending().filter((p) => p.cid === c.id);
+  if (!items.length) return;
+  els.tray.hidden = false;
+  els.tray.replaceChildren(...items.map((p) => h('span', { class: 'tray-chip', dataset: { upload: p.id } }, icon('paperclip'),
+    `Unfinished upload: ${p.name} · ${bytes(p.size)}`,
+    h('button', { class: 'btn btn-ghost btn-small', type: 'button', onclick: () => resumeUpload(c, p) }, 'Resume'),
+    h('button', { class: 'tray-x', type: 'button', 'aria-label': 'Discard upload', onclick: () => { Transfers.forget(p.id); clearAttachment(); renderPendingUploads(c); } }, icon('x')))));
+}
+
+/** The file is not kept between visits, so the user picks it again. */
+function resumeUpload(c, record) {
+  const input = h('input', { type: 'file', hidden: true });
+  input.addEventListener('change', async () => {
+    const file = input.files[0];
+    input.remove();
+    if (!file) return;
+    try {
+      attachTo(c, { ...(await uploadLarge(c, file, record)), epoch: c.current_epoch });
+    } catch (e) {
+      if (current()?.id === c.id) { clearAttachment(); renderPendingUploads(c); }
+      toast(e.message);
+    }
+  });
+  document.body.append(input);
+  input.click();
 }
 
 function setAttachment(att) {
@@ -1730,6 +1810,7 @@ function clearAttachment() {
   els.fileInput.value = '';
   renderComposerContext();
   updateComposer();
+  renderPendingUploads(current());
 }
 
 async function markRead(id) {
@@ -3251,6 +3332,7 @@ function wire() {
   Cover.start({ candidates: coverCandidates, transmit: coverTransmit });
   state.mls = await Mls.init(me, state.identity).catch((e) => { console.warn('MLS init failed', e); return false; });
   Scheduled.init(me, state.identity, sendScheduled);
+  Transfers.init(me, state.identity);
   try { state.folder = localStorage.getItem(`ams.folder.${me.id}`) || 'all'; } catch { /* storage unavailable */ }
   Folders.init(state.identity, renderList).catch((e) => console.warn('folders unavailable', e));
   if (state.mls) await Mls.drainWelcomes().catch(() => []);

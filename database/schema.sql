@@ -389,3 +389,15 @@ CREATE TABLE IF NOT EXISTS account_blobs (
     PRIMARY KEY (user_id, name),
     CONSTRAINT fk_account_blobs_user FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- Large files are uploaded in sealed chunks, so a transfer can resume. `chunks` is NULL
+-- for single-blob attachments; a chunked one is readable only once `complete` is set.
+ALTER TABLE attachments ADD COLUMN IF NOT EXISTS chunks INT UNSIGNED NULL AFTER bytes;
+ALTER TABLE attachments ADD COLUMN IF NOT EXISTS complete TINYINT(1) NOT NULL DEFAULT 1 AFTER chunks;
+CREATE TABLE IF NOT EXISTS attachment_chunks (
+    attachment_id CHAR(32)     NOT NULL,
+    idx           INT UNSIGNED NOT NULL,
+    bytes         INT UNSIGNED NOT NULL,
+    PRIMARY KEY (attachment_id, idx),
+    CONSTRAINT fk_attachment_chunks_attachment FOREIGN KEY (attachment_id) REFERENCES attachments (id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

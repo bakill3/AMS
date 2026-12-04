@@ -161,6 +161,20 @@ export function decryptFile(blob, key, cid, epoch, fileId) {
   return sodium.crypto_aead_xchacha20poly1305_ietf_decrypt(null, blob.slice(24), fileAad(cid, epoch, fileId), blob.slice(0, 24), key);
 }
 
+// Large files: each chunk is sealed on its own (STREAM-style), with its index and the
+// chunk count in the associated data, so chunks cannot be swapped, reordered, dropped
+// or cut short without the decryption failing.
+const chunkAad = (cid, fileId, index, count) => utf8(`ams:file-chunk:v1:${cid}:${fileId}:${index}/${count}`);
+
+export function sealChunk(bytes, key, cid, fileId, index, count) {
+  const nonce = random(24);
+  return concat(nonce, sodium.crypto_aead_xchacha20poly1305_ietf_encrypt(bytes, chunkAad(cid, fileId, index, count), null, nonce, key));
+}
+
+export function openChunk(blob, key, cid, fileId, index, count) {
+  return sodium.crypto_aead_xchacha20poly1305_ietf_decrypt(null, blob.slice(24), chunkAad(cid, fileId, index, count), blob.slice(0, 24), key);
+}
+
 /* ---------------------------------------------------------- fingerprints */
 
 /* Small general-purpose helpers used by the MLS layer to wrap its own state. */

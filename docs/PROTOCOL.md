@@ -247,6 +247,32 @@ Voice messages are attachments of type `audio/webm`, `audio/ogg` or `audio/mp4`,
 recorded in the browser with `MediaRecorder`, with `dur` (seconds, at most 300) for
 display. They are encrypted and stored exactly like any other file.
 
+**Large files** (MLS conversations, over 1 MiB, up to 2 GiB) are split into 1 MiB
+chunks, and each chunk is sealed on its own under the file's key `k`:
+
+```
+chunk_i = nonce₂₄ ‖ XChaCha20-Poly1305(part_i, ad = "ams:file-chunk:v1:{conversation_id}:{file_id}:{i}/{n}", k)
+```
+
+Because the index and the chunk count are in the associated data, the server cannot
+swap, reorder, drop or truncate chunks: any change makes a chunk fail to open. The
+upload is resumable. The client registers the file and its chunk count
+(`POST /api/conversations/{id}/uploads`), sends the chunks in any order
+(`POST /api/uploads/{file_id}/chunks/{i}`), and asks the server to mark it complete. A
+chunk is accepted only if it is full size, or, for the last chunk, no larger than full
+size. Nothing is served to members until every chunk has arrived. To resume, the client
+registers the same file again; the server answers with the chunks it already holds, and
+only the missing ones are sent. The browser keeps `k`, the file id and the chunk count
+in localStorage, encrypted under a key derived from the identity, but not the file. To
+resume, the user picks the file again; it must match the recorded size and modification
+time, and the same key re-seals the missing chunks. An
+account may have three unfinished uploads at once. One left unfinished for a day is
+deleted. The attachment entry carries `chunks: n`, and recipients fetch
+`/api/attachments/{file_id}/chunks/{i}` and open each chunk as it arrives.
+
+The server learns the file's size to within 1 MiB, as it learns any attachment's size,
+and it learns when each chunk arrived.
+
 ## 6. Key transparency
 
 Every key binding is appended to a Merkle log (RFC 9162):

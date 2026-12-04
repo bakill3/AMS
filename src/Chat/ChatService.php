@@ -25,6 +25,12 @@ final class ChatService
     public const MAX_GROUP_MEMBERS = 50;
     public const MAX_CIPHERTEXT = 65536 + 16;
     public const MAX_ATTACHMENT = 10 * 1024 * 1024;
+    /** Large files travel as sealed 1 MiB chunks (each nonce ‖ ciphertext ‖ tag). */
+    public const CHUNK_PLAIN = 1024 * 1024;
+    public const CHUNK_SEALED = self::CHUNK_PLAIN + Protocol::NONCE_BYTES + 16;
+    public const MAX_CHUNKS = 2048; // 2 GiB
+    public const MAX_PENDING_UPLOADS = 3;
+    public const PENDING_UPLOAD_TTL = 86400;
 
     public function __construct(
         private readonly UserRepository $users,
@@ -277,12 +283,126 @@ final class ChatService
     /** @return string path to the encrypted blob */
     public function attachmentPath(int $userId, string $attachmentId): string
     {
+        $attachment = $this->readableAttachment($userId, $attachmentId);
+        if ($attachment['chunks'] !== null) {
+            throw new HttpError(404, 'Attachment not found.');
+        }
+
+        return $this->attachments->path($attachmentId);
+    }
+
+    /**
+     * Start (or look up, to resume) a chunked upload. Only MLS conversations take them:
+     * the per-file key travels inside an MLS message.
+     *
+     * @return array{id: string, chunks: int, received: list<int>, complete: bool}
+     */
+    public function startUpload(int $userId, int $conversationId, string $attachmentId, int $chunks): array
+    {
+        $conversation = $this->requireMembership($userId, $conversationId);
+        if (($conversation['protocol'] ?? 'v3') !== 'mls') {
+            throw new HttpError(422, 'Large files need an MLS conversation.');
+        }
+        if (preg_match('/^[0-9a-f]{32}$/', $attachmentId) !== 1) {
+            throw new HttpError(422, 'Invalid attachment id.');
+        }
+        if ($chunks < 1 || $chunks > self::MAX_CHUNKS) {
+            throw new HttpError(422, 'Files are limited to ' . (self::MAX_CHUNKS * self::CHUNK_PLAIN >> 30) . ' GB.');
+        }
+        $this->attachments->pruneIncomplete(self::PENDING_UPLOAD_TTL);
+        $existing = $this->attachments->find($attachmentId);
+        if ($existing !== null) {
+            if ($existing['uploader_id'] !== $userId || $existing['conversation_id'] !== $conversationId || $existing['chunks'] !== $chunks) {
+                throw new HttpError(409, 'That attachment id is already in use.');
+            }
+
+            return $this->uploadStatus($userId, $attachmentId);
+        }
+        if ($this->attachments->countIncomplete($userId) >= self::MAX_PENDING_UPLOADS) {
+            throw new HttpError(429, 'Finish or discard your other uploads first.');
+        }
+        $this->attachments->createChunked($attachmentId, $conversationId, $userId, $chunks);
+
+        return ['id' => $attachmentId, 'chunks' => $chunks, 'received' => [], 'complete' => false];
+    }
+
+    /** @return array{id: string, chunks: int, received: list<int>, complete: bool} */
+    public function uploadStatus(int $userId, string $attachmentId): array
+    {
+        $upload = $this->ownUpload($userId, $attachmentId);
+
+        return ['id' => $attachmentId, 'chunks' => (int) $upload['chunks'], 'received' => $this->attachments->receivedChunks($attachmentId), 'complete' => $upload['complete']];
+    }
+
+    /**
+     * Store one chunk. Every chunk but the last is exactly CHUNK_SEALED bytes, so the
+     * server can check sizes without reading anything inside them.
+     */
+    public function uploadChunk(int $userId, string $attachmentId, int $index, string $blob): void
+    {
+        $upload = $this->ownUpload($userId, $attachmentId);
+        if ($upload['complete']) {
+            throw new HttpError(409, 'This upload is already complete.');
+        }
+        $chunks = (int) $upload['chunks'];
+        if ($index < 0 || $index >= $chunks) {
+            throw new HttpError(422, 'No such chunk.');
+        }
+        $size = strlen($blob);
+        $last = $index === $chunks - 1;
+        if ($last ? ($size <= Protocol::NONCE_BYTES + 16 || $size > self::CHUNK_SEALED) : $size !== self::CHUNK_SEALED) {
+            throw new HttpError(422, 'That chunk has the wrong size.');
+        }
+        $this->attachments->storeChunk($attachmentId, $index, $blob);
+    }
+
+    public function completeUpload(int $userId, string $attachmentId): void
+    {
+        $upload = $this->ownUpload($userId, $attachmentId);
+        if ($upload['complete']) {
+            return;
+        }
+        if (count($this->attachments->receivedChunks($attachmentId)) !== $upload['chunks']) {
+            throw new HttpError(409, 'Some chunks are still missing.');
+        }
+        $this->attachments->markComplete($attachmentId);
+    }
+
+    /** @return string path to one sealed chunk of a finished upload */
+    public function chunkPath(int $userId, string $attachmentId, int $index): string
+    {
+        $attachment = $this->readableAttachment($userId, $attachmentId);
+        if ($attachment['chunks'] === null || !$attachment['complete'] || $index < 0 || $index >= $attachment['chunks']) {
+            throw new HttpError(404, 'Attachment not found.');
+        }
+
+        return $this->attachments->chunkPath($attachmentId, $index);
+    }
+
+    /** @return array{id: string, conversation_id: int, uploader_id: int, bytes: int, chunks: int|null, complete: bool} */
+    private function readableAttachment(int $userId, string $attachmentId): array
+    {
         $attachment = preg_match('/^[0-9a-f]{32}$/', $attachmentId) === 1 ? $this->attachments->find($attachmentId) : null;
         if ($attachment === null || !$this->conversations->isMember($attachment['conversation_id'], $userId)) {
             throw new HttpError(404, 'Attachment not found.');
         }
 
-        return $this->attachments->path($attachmentId);
+        return $attachment;
+    }
+
+    /**
+     * A chunked upload of mine, in a conversation I am still in.
+     *
+     * @return array{id: string, conversation_id: int, uploader_id: int, bytes: int, chunks: int|null, complete: bool}
+     */
+    private function ownUpload(int $userId, string $attachmentId): array
+    {
+        $upload = $this->readableAttachment($userId, $attachmentId);
+        if ($upload['uploader_id'] !== $userId || $upload['chunks'] === null) {
+            throw new HttpError(404, 'Upload not found.');
+        }
+
+        return $upload;
     }
 
     /** @return array<string, mixed> */

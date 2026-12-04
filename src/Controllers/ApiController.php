@@ -255,6 +255,55 @@ final class ApiController extends Controller
         ]);
     }
 
+    /** @param array<string, string> $params */
+    public function startUpload(Request $request, array $params): Response
+    {
+        $me = $this->userId();
+        $this->throttle("upload:{$me}", 30, 600, 'You are uploading files a little too quickly.');
+        $chunks = $request->input('chunks');
+
+        return Response::json($this->app->chat()->startUpload($me, $this->intParam($params, 'id'), $request->string('id'), is_int($chunks) ? $chunks : 0), 201);
+    }
+
+    /** @param array<string, string> $params */
+    public function uploadStatus(Request $request, array $params): Response
+    {
+        return Response::json($this->app->chat()->uploadStatus($this->userId(), $params['attachment'] ?? ''));
+    }
+
+    /** @param array<string, string> $params */
+    public function uploadChunk(Request $request, array $params): Response
+    {
+        $me = $this->userId();
+        // Generous: a 2 GB file is 2048 chunks, and a retried chunk counts again.
+        $this->throttle("chunk:{$me}", 6000, 600, 'You are uploading a little too quickly.');
+        $this->app->chat()->uploadChunk($me, $params['attachment'] ?? '', $this->intParam($params, 'index'), $request->body());
+
+        return Response::json(['ok' => true]);
+    }
+
+    /** @param array<string, string> $params */
+    public function completeUpload(Request $request, array $params): Response
+    {
+        $this->app->chat()->completeUpload($this->userId(), $params['attachment'] ?? '');
+
+        return Response::json(['ok' => true]);
+    }
+
+    /** @param array<string, string> $params */
+    public function downloadChunk(Request $request, array $params): Response
+    {
+        $blob = file_get_contents($this->app->chat()->chunkPath($this->userId(), $params['attachment'] ?? '', $this->intParam($params, 'index')));
+        if ($blob === false) {
+            throw new HttpError(404, 'Attachment not found.');
+        }
+
+        return new Response($blob, 200, [
+            'Content-Type' => 'application/octet-stream',
+            'Cache-Control' => 'private, max-age=31536000, immutable',
+        ]);
+    }
+
     public function passkeys(Request $request): Response
     {
         return Response::json(['passkeys' => $this->app->passkeyRepository()->forUser($this->userId())]);

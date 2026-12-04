@@ -1,7 +1,8 @@
 import { chromium } from 'playwright';
-import { mkdirSync, readFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { tmpdir } from 'node:os';
 
 // Drives the real app in a real browser. Needs a running AMS with the demo users seeded
 // (SEED_DEMO=true). AMS_URL picks the server, AMS_CHROME a Chrome binary instead of the
@@ -152,6 +153,53 @@ await step('a file sent in an MLS group decrypts for others; the server holds ci
   const [download] = await Promise.all([bob.page.waitForEvent('download', { timeout: 15000 }), button.click()]);
   const body = readFileSync(await download.path(), 'utf8');
   if (body !== marker) throw new Error(`bob decrypted ${JSON.stringify(body.slice(0, 40))}`);
+});
+await step('a large file uploads in sealed chunks, resumes after a reload, and decrypts for others', async () => {
+  // 2.5 MiB of random bytes: three chunks, the last one short.
+  const size = Math.floor(2.5 * 1024 * 1024);
+  const body = Buffer.alloc(size);
+  for (let i = 0; i < size; i += 65536) crypto.getRandomValues(body.subarray(i, Math.min(i + 65536, size)));
+  const name = `big-${suffix}.bin`;
+  const file = join(tmpdir(), name);
+  writeFileSync(file, body);
+  const sent = [];
+  const seen = (r) => { if (r.method() === 'POST' && /\/api\/uploads\/[0-9a-f]{32}\/chunks\/\d+$/.test(r.url())) sent.push(r.postDataBuffer() ?? Buffer.alloc(0)); };
+  alice.page.on('request', seen);
+  // Cut the connection after two chunks, the way a dropped network would.
+  let chunks = 0;
+  const cut = (route) => (++chunks > 2 ? route.abort('internetdisconnected') : route.continue());
+  await alice.page.route(/\/api\/uploads\/[0-9a-f]{32}\/chunks\/\d+$/, cut);
+  try {
+    await alice.page.setInputFiles('#file-input', file);
+    await alice.page.waitForSelector('#upload-progress', { timeout: 15000 });
+    await alice.page.waitForFunction(() => /resumed/.test([...document.querySelectorAll('.toast')].map((t) => t.textContent).join(' ')), null, { timeout: 60000 });
+  } finally {
+    await alice.page.unroute(/\/api\/uploads\/[0-9a-f]{32}\/chunks\/\d+$/, cut);
+  }
+
+  // A reload forgets the file but not the upload: the tray offers to resume it.
+  await alice.page.goto(`${BASE}/chat`);
+  await alice.page.waitForSelector('.conversation-list .row', { timeout: 20000 });
+  await alice.page.click(`#conversation-list .row-name:text-is("${groupName}")`);
+  const chip = alice.page.locator(`#attach-tray .tray-chip:has-text("Unfinished upload: ${name}")`);
+  await chip.waitFor({ timeout: 15000 });
+  const before = sent.length;
+  const [chooser] = await Promise.all([alice.page.waitForEvent('filechooser', { timeout: 10000 }), chip.locator('button:has-text("Resume")').click()]);
+  await chooser.setFiles(file);
+  // The finished attachment, not the "Unfinished upload" chip it replaces.
+  await alice.page.waitForSelector(`#attach-tray .tray-chip:has-text("${name}"):not(.busy):not([data-upload])`, { timeout: 60000 });
+  alice.page.off('request', seen);
+  const resumed = sent.length - before;
+  if (resumed !== 1) throw new Error(`resuming sent ${resumed} chunks; only the missing one should go`);
+  const marker = body.subarray(1000, 1064);
+  if (sent.some((b) => b.includes(marker))) throw new Error('a chunk went up in the clear');
+
+  await alice.page.click('#send-btn');
+  const button = bob.page.locator(`#messages .msg.peer .att-file:has-text("${name}")`);
+  await button.waitFor({ timeout: 30000 });
+  const [download] = await Promise.all([bob.page.waitForEvent('download', { timeout: 60000 }), button.click()]);
+  const got = readFileSync(await download.path());
+  if (!got.equals(body)) throw new Error(`bob got ${got.length} bytes that do not match the ${body.length} sent`);
 });
 await step('a voice message records, encrypts and plays back on another device', async () => {
   await alice.page.click('#mic-btn');
@@ -596,16 +644,10 @@ await step('revoking the second device blocks sending until a member removes its
   // before counting rows.
   await alice.page.waitForSelector(`.drawer .member:has(.member-main span:has-text("${secondId.slice(0, 8)}")) button`, { timeout: 15000 });
   alice.page.once('dialog', (d) => d.accept());
+  // A locator, not an index into a row count: the list may re-render while we look.
   const rows = alice.page.locator('.drawer .member');
-  const n = await rows.count();
-  let clicked = false;
-  for (let i = 0; i < n && !clicked; i++) {
-    const t = await rows.nth(i).textContent();
-    if (t.includes(secondId.slice(0, 8)) && !t.includes('(this one)')) {
-      await Promise.all([alice.page.waitForResponse((r) => r.url().includes('/revoke') && r.request().method() === 'POST', { timeout: 15000 }), rows.nth(i).locator('button').click()]);
-      clicked = true;
-    }
-  }
+  const row = rows.filter({ hasText: secondId.slice(0, 8) }).filter({ hasNotText: '(this one)' });
+  const clicked = await Promise.all([alice.page.waitForResponse((r) => r.url().includes('/revoke') && r.request().method() === 'POST', { timeout: 15000 }), row.locator('button').click({ timeout: 15000 })]).then(() => true, () => false);
   if (!clicked) {
     const listed = await alice.page.evaluate(async () => (await (await fetch('/api/devices')).json()).devices.map((d) => `${d.device_id.slice(0, 8)}${d.revoked_at ? ' revoked' : ''}`));
     const shown = await rows.allTextContents();
