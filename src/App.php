@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Deost\Ams;
 
 use Deost\Ams\Auth\AccountService;
+use Deost\Ams\Auth\LoginThrottle;
 use Deost\Ams\Auth\PasskeyService;
 use Deost\Ams\Chat\ChatService;
 use Deost\Ams\Crypto\Vault;
@@ -264,6 +265,11 @@ final class App
     public function presence(): Presence
     {
         return $this->once(Presence::class, fn () => new Presence($this->redis()));
+    }
+
+    public function loginThrottle(): LoginThrottle
+    {
+        return $this->once(LoginThrottle::class, fn () => new LoginThrottle($this->rateLimiter()));
     }
 
     public function rateLimiter(): RateLimiter

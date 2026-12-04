@@ -67,12 +67,16 @@ final class AuthController extends Controller
 
     public function login(Request $request): Response
     {
-        $this->throttle('login:' . $request->ip(), 10, 300, 'Too many attempts. Take a breath and try again in a few minutes.');
+        $username = $request->string('username');
+        $throttle = $this->app->loginThrottle();
+        $throttle->check($username, $request->ip());
 
-        $user = $this->app->accounts()->login($request->string('username'), $request->string('auth_key'));
+        $user = $this->app->accounts()->login($username, $request->string('auth_key'));
         if ($user === null) {
+            $throttle->failed($username, $request->ip());
             throw new HttpError(422, "That username and password don't match.");
         }
+        $throttle->succeeded($username, $request->ip());
 
         Auth::login($user['id']);
 

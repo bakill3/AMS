@@ -15,13 +15,29 @@ final class RateLimiter
 
     public function attempt(string $key, int $maxAttempts, int $windowSeconds): bool
     {
+        return $this->hit($key, $windowSeconds) <= $maxAttempts;
+    }
+
+    /** Hits recorded under a key in its current window, without adding one. */
+    public function count(string $key): int
+    {
+        return (int) $this->redis->get('ams:rl:' . $key);
+    }
+
+    /** Record a hit; the window starts with the first one. */
+    public function hit(string $key, int $windowSeconds): int
+    {
         $redisKey = 'ams:rl:' . $key;
         $hits = (int) $this->redis->incr($redisKey);
-
         if ($hits === 1) {
             $this->redis->expire($redisKey, $windowSeconds);
         }
 
-        return $hits <= $maxAttempts;
+        return $hits;
+    }
+
+    public function clear(string $key): void
+    {
+        $this->redis->del('ams:rl:' . $key);
     }
 }
