@@ -46,6 +46,7 @@ COPY docker/entrypoint.sh /usr/local/bin/ams-entrypoint
 WORKDIR /var/www/html
 COPY --from=vendor /app/vendor ./vendor
 COPY . .
+COPY --from=ai /app/public/ai ./public/ai
 RUN chmod +x /usr/local/bin/ams-entrypoint bin/ams \
     && mkdir -p storage \
     && chown -R www-data:www-data storage
