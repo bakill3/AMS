@@ -1,0 +1,73 @@
+name: Release
+
+# Pushing a tag like v0.2.0 or v0.2.0-experimental publishes a GitHub release whose
+# files carry SLSA build provenance and a Sigstore signature over their checksums.
+# docs/RELEASES.md explains how to verify them.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    name: Build, attest and publish
+    runs-on: ubuntu-latest
+    # The same digest-pinned image as core/build-wasm.sh and the CI reproducibility check.
+    container: rust:1.100.0-slim-bookworm@sha256:bb875b0f8ce726053e259034848c471840e96bfe591fd52556178ae9a05e6126
+    permissions:
+      contents: write       # create the release
+      id-token: write       # Sigstore keyless signing and attestations
+      attestations: write   # store the provenance with GitHub
+    steps:
+      - name: Tools
+        run: apt-get update -qq && apt-get install -y -qq git curl ca-certificates jq >/dev/null
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Rebuild the wasm and require it to match the tagged commit
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          sh core/build-wasm.sh /tmp/wasm
+          for f in ams_core_bg.wasm ams_core.js ams_core.d.ts ams_core_bg.wasm.d.ts; do
+            cmp "/tmp/wasm/$f" "public/assets/core/$f"
+          done
+      - name: Release files
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          mkdir dist
+          git archive --format=tar.gz --prefix="ams-${tag}/" -o "dist/ams-${tag}-source.tar.gz" HEAD
+          cp /tmp/wasm/ams_core_bg.wasm "dist/ams-${tag}-core.wasm"
+      - name: Software bill of materials
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          path: .
+          format: cyclonedx-json
+          output-file: dist/ams-${{ github.ref_name }}-sbom.cdx.json
+          upload-artifact: false
+      - name: Checksums
+        run: cd dist && sha256sum ams-* > SHA256SUMS && cat SHA256SUMS
+      - name: Build provenance (SLSA, stored by GitHub and in Sigstore's log)
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-checksums: dist/SHA256SUMS
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Sign the checksums (keyless, identity is this workflow at this tag)
+        run: cosign sign-blob --yes --bundle dist/SHA256SUMS.sigstore.json dist/SHA256SUMS
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          case "$tag" in *-*) pre=true ;; *) pre=false ;; esac
+          notes="Source, the wasm module, an SBOM and SHA256SUMS. Provenance and signature: see docs/RELEASES.md. AMS has not been independently audited."
+          body=$(jq -n --arg t "$tag" --arg n "$notes" --argjson p "$pre" '{tag_name:$t, name:("AMS " + $t), body:$n, prerelease:$p}')
+          api="https://api.github.com/repos/${GITHUB_REPOSITORY}"
+          id=$(curl -fsS -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "$api/releases/tags/$tag" | jq -r .id 2>/dev/null || true)
+          if [ -z "$id" ] || [ "$id" = "null" ]; then
+            id=$(curl -fsS -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "$api/releases" -d "$body" | jq -r .id)
+          fi
+          for f in dist/*; do
+            curl -fsS -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: application/octet-stream" \
+              "https://uploads.github.com/repos/${GITHUB_REPOSITORY}/releases/$id/assets?name=$(basename "$f")" --data-binary @"$f" >/dev/null
+            echo "uploaded $(basename "$f")"
+          done
