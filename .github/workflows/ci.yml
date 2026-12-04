@@ -162,7 +162,7 @@ jobs:
         # browsers and the relay share one host, so relaying between Docker addresses is
         # allowed here; production keeps private ranges denied.
         env:
-          COMPOSE_PROFILES: turn
+          COMPOSE_PROFILES: turn,peer
           ICE_TURN_SECRET: ci-only-turn-secret
           ICE_TURN_URLS: turn:localhost:3478
           TURN_EXTRA_ARGS: --allowed-peer-ip=172.16.0.0-172.31.255.255

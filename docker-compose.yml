@@ -54,25 +54,38 @@ services:
         condition: service_healthy
     restart: unless-stopped
 
-  # Async Server-Sent Events: one PHP process, thousands of connections.
-  # A second AMS identity on the same database, so the browser scenarios can look a
-  # user up across servers (name@peer), verify the answer against a transparency log
-  # reached over the network, and hold a conversation across the two. Published on
-  # loopback only, for the browser that signs in there. Not needed outside tests.
+  # A second, independent AMS server for the browser scenarios (profile "peer"): its own
+  # database, Redis, app key and transparency log, so looking a user up as name@peer and
+  # talking across the two exercises federation with nothing shared. Published on
+  # loopback only. The ams_peer database is created when the db volume is first
+  # initialised; on an older volume, create it by hand or start from a fresh volume.
   peer:
     image: ams:latest
+    profiles: ["peer"]
     environment:
       <<: *app-env
       AMS_HOST: peer
+      DB_NAME: ams_peer
+      REDIS_HOST: peer-redis
     ports:
       - "127.0.0.1:${PEER_PORT:-8083}:80"
     volumes:
-      - storage:/var/www/html/storage
+      - peer_storage:/var/www/html/storage
     depends_on:
       db:
         condition: service_healthy
-      redis:
+      peer-redis:
         condition: service_healthy
+    restart: unless-stopped
+
+  peer-redis:
+    image: redis:7.4-alpine
+    profiles: ["peer"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
     restart: unless-stopped
 
   # Server-to-server deliveries (conversations with members on other servers) leave
@@ -98,9 +111,10 @@ services:
         condition: service_healthy
     restart: unless-stopped
 
-  # The same worker for the peer's identity.
+  # The same worker for the peer.
   peer-federation:
     image: ams:latest
+    profiles: ["peer"]
     command: ["php", "bin/ams", "federation:deliver", "--every=2"]
     healthcheck:
       # The image's check calls Apache, which a worker does not run. The worker
@@ -113,14 +127,17 @@ services:
     environment:
       <<: *app-env
       AMS_HOST: peer
+      DB_NAME: ams_peer
+      REDIS_HOST: peer-redis
     volumes:
-      # The app key lives here; the worker signs with the log key derived from it.
-      - storage:/var/www/html/storage
+      # The peer's app key; the worker signs with the log key derived from it.
+      - peer_storage:/var/www/html/storage
     depends_on:
-      web:
+      peer:
         condition: service_healthy
     restart: unless-stopped
 
+  # Async Server-Sent Events: one PHP process, thousands of connections.
   realtime:
     build:
       context: .
@@ -185,6 +202,7 @@ services:
       MARIADB_RANDOM_ROOT_PASSWORD: "yes"
     volumes:
       - db_data:/var/lib/mysql
+      - ./docker/peer-db.sh:/docker-entrypoint-initdb.d/peer-db.sh:ro
     healthcheck:
       test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
       interval: 5s
@@ -268,4 +286,5 @@ volumes:
   db_data:
   redis_data:
   storage:
+  peer_storage:
   tor_data:

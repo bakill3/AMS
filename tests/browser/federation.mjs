@@ -128,6 +128,17 @@ await step('both servers hold ciphertext only', async () => {
   if (count(origin) < 2 || count(mirror) < 2) throw new Error(`message rows: origin ${count(origin)}, mirror ${count(mirror)}`);
 });
 
+await step('a contact on another server raises no transparency warning', async () => {
+  // Bob's keys are in his own server's log, not alice's; her server checked them on lookup.
+  // A reload audits again with bob among the known users.
+  await alice.page.reload();
+  await alice.page.waitForSelector('.conversation-list .row', { timeout: 30000 });
+  await alice.page.waitForSelector('#trust-bar.ok, #trust-bar.bad', { timeout: 30000 });
+  const bar = await alice.page.locator('#trust-bar').innerText();
+  if (!bar.startsWith('Keys verified')) throw new Error(`trust bar says: ${bar}`);
+  // The reload reopens the conversation from the URL; the next step uses it.
+  await alice.page.waitForSelector('#peer-name:has-text("Bob")', { timeout: 30000 });
+});
 await step('the member list shows bob as a member on another server', async () => {
   await alice.page.click('#key-chip');
   await alice.page.waitForSelector(`.drawer .member strong:has-text("${address}")`, { timeout: 15000 });

@@ -2237,7 +2237,8 @@ async function runAudit() {
     }
     state.trust.devices = myDevices.filter((d) => !d.revoked).length;
     for (const user of state.users.values()) {
-      if (user.id === me.id) continue;
+      // Remote users are in their own server's log, which this server checks on lookup.
+      if (user.id === me.id || user.remote) continue;
       const latest = state.trust.keys.get(user.id)?.at(-1);
       if (!latest || latest.box !== user.box_public || latest.sign !== user.sign_public) {
         problems.push(`${user.display_name}'s keys do not match the transparency log.`);
