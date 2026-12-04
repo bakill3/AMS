@@ -68,6 +68,15 @@ await step('alice finds bob on the other server and starts a conversation', asyn
     await alice.page.screenshot({ path: `${OUT}/federation-lookup-fail.png` });
     throw e;
   }
+  // What alice's server proved from the other log must be the key bob holds on his own.
+  const shown = await alice.page.textContent('#remote-fp');
+  const own = await bob.page.evaluate(async () => {
+    const C = await import('/assets/crypto.js');
+    const { fpFormat } = await import('/assets/dom.js');
+    const me = await (await fetch('/api/me')).json();
+    return fpFormat(C.fingerprint(C.unb64(me.user.sign_public)));
+  });
+  if (shown !== own) throw new Error(`remote fingerprint ${shown} differs from bob's own ${own}`);
   await alice.page.click('#remote-message');
   await alice.page.waitForFunction(() => /#c\d+/.test(location.hash), undefined, { timeout: 30000 });
   const c = await alice.page.evaluate(() => Number(location.hash.match(/#c(\d+)/)[1]));

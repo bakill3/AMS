@@ -677,6 +677,9 @@ await step('a shared document: members edit at once, every copy converges, the s
   for (const plain of [docTitle, 'Day two', 'Packing list', 'hike']) if (blob.includes(plain)) throw new Error(`"${plain}" stored in the clear`);
   // Closing the editor sends anything still waiting.
   for (const s of [alice, bob, carol]) { await s.page.keyboard.press('Escape'); await s.page.waitForSelector('#scrim', { state: 'hidden', timeout: 5000 }); }
+  // The conversation list names the last edit for what it is.
+  const preview = await carol.page.textContent(`#conversation-list .row:has(.row-name:text-is("${groupName}")) .row-preview`);
+  if (!/edited a document/.test(preview)) throw new Error(`group preview after document edits: ${preview}`);
 });
 
 await step('settings lists this device', async () => {
@@ -1075,15 +1078,10 @@ await step('a remote address resolves to keys proven by the other transparency l
   if (err) throw new Error('lookup failed: ' + await err.textContent());
   await alice.page.click(`#search-results .row:has(.row-sub:text-is("@bob@${peer}"))`);
   await alice.page.waitForSelector('.drawer #remote-fp', { timeout: 15000 });
+  // Bob on the peer is a different account from bob here; federation.mjs compares this
+  // number with the one bob's own browser computes on his server.
   const fp = await alice.page.textContent('#remote-fp');
-  // The same number bob's own key gives in this server's log view.
-  const expected = await bob.page.evaluate(async () => {
-    const C = await import('/assets/crypto.js');
-    const { fpFormat } = await import('/assets/dom.js');
-    const me = await (await fetch('/api/me')).json();
-    return fpFormat(C.fingerprint(C.unb64(me.user.sign_public)));
-  });
-  if (fp !== expected) throw new Error(`remote fingerprint ${fp} differs from bob's own ${expected}`);
+  if (!/^([0-9a-f]{4} ){3}[0-9a-f]{4}/.test(fp)) throw new Error(`no fingerprint shown: ${fp}`);
   const devices = await alice.page.locator('.drawer .members .member').count();
   if (devices < 1) throw new Error('no devices shown for the remote user');
   await alice.page.screenshot({ path: `${OUT}/federation.png` });

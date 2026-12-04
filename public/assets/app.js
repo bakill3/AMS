@@ -723,7 +723,13 @@ function previewText(c) {
   if (msg.payload.timer) return `${msg.sender_id === me.id ? 'You' : senderName(msg).split(' ')[0]} ${msg.payload.timer.seconds ? `set messages to disappear after ${timerLabel(msg.payload.timer.seconds)}` : 'turned disappearing messages off'}`;
   if (isControl(msg.payload)) {
     const actor = msg.sender_id === me.id ? 'You' : senderName(msg).split(' ')[0];
-    const did = msg.payload.react ? (msg.payload.react.on === false ? 'removed a reaction' : `reacted ${msg.payload.react.emoji}`) : msg.payload.edit ? 'edited a message' : 'deleted a message';
+    const p = msg.payload;
+    const did = p.react ? (p.react.on === false ? 'removed a reaction' : `reacted ${p.react.emoji}`)
+      : p.edit ? 'edited a message'
+      : p.pin ? (p.pin.on === false ? 'unpinned a message' : 'pinned a message')
+      : p.vote ? 'voted in a poll'
+      : p.docop ? 'edited a document'
+      : 'deleted a message';
     return `${actor} ${did}`;
   }
   const att = msg.payload.att?.[0];
