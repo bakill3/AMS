@@ -115,6 +115,9 @@
                 <button class="icon-btn poll-btn" id="poll-btn" type="button" title="Create an encrypted poll" aria-label="Create poll">
                     <svg viewBox="0 0 24 24"><path d="M3 3v18h18"/><path d="M7 16v-3"/><path d="M12 16V8"/><path d="M17 16v-6"/></svg>
                 </button>
+                <button class="icon-btn doc-btn" id="doc-btn" type="button" title="Start a shared encrypted document" aria-label="New shared document">
+                    <svg viewBox="0 0 24 24"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6"/><path d="M8 13h8M8 17h5"/></svg>
+                </button>
                 <button class="icon-btn mic-btn" id="mic-btn" type="button" title="Record an encrypted voice message" aria-label="Record voice message" aria-pressed="false">
                     <svg viewBox="0 0 24 24"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><path d="M12 17v5"/></svg>
                 </button>

@@ -50,6 +50,8 @@ been independently audited.
   downloads decrypted chunk by chunk.
 - Encrypted backup files of MLS history, sealed to the account key and signed by
   it, restorable after account recovery on a new device.
+- Shared documents: plain text edited by several members at once, merged with an
+  RGA CRDT in each browser, every edit an end-to-end encrypted message.
 - Chat folders: built-in views plus custom folders, encrypted in the browser and
   synced across the account's devices with compare-and-set versions.
 - Communities and channels: a community groups people and conversations, and

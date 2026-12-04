@@ -724,7 +724,7 @@ connection, not derived from the MLS epoch; a removed device is cut off by closi
 connections, which relies on the remaining devices running the check above. A mesh
 sends each stream once per peer, which limits group calls to a handful of devices.
 
-## 11. Communities, channels and folders
+## 11. Communities, channels, folders and documents
 
 A community groups people and the conversations they share. The server stores who
 belongs and with which role (`owner`, `admin`, `member`), and which conversations are
@@ -780,6 +780,36 @@ What the server learns: that the account has folders, roughly how large the list
 (to 256 bytes), and when it changes. It does not learn folder names or which
 conversations are in them. Any device holding the identity key can read the list,
 including one that has since been revoked, as with every key derived from the identity.
+
+### Shared documents
+
+A document is a message with `{doc: {title}}`. Edits are control messages
+`{docop: {of: <document id>, ops: [...]}}`, encrypted like any other message and
+applied by each member's browser. They are never shown as messages. The text is a
+replicated growable array (RGA, Roh et al. 2011; `public/assets/crdt.js`):
+
+- Every character has an id `[counter, site]`. The counter is a Lamport clock, and
+  `site` is a random 48-bit id for one editing session (one per tab).
+- `{t: "i", id, after, s}` inserts `s` after the character `after` (or at the start).
+  Character k gets id `[counter + k, site]`. Concurrent inserts at the same place are
+  ordered by id, higher counter first, then higher site, so every replica places them
+  the same way.
+- `{t: "d", ids: [[counter, site, n], ...]}` deletes runs of characters. Deleted
+  characters stay as tombstones, so later inserts can still anchor on them.
+- An operation whose anchor has not arrived yet is held until it does. Applying an
+  operation twice changes nothing.
+
+Replicas that have applied the same operations hold the same text, in whatever order
+the operations arrived. `tests/js/crdt.test.mjs` checks this with randomised
+three-replica sessions. The browser turns textarea changes into operations by their
+common prefix and suffix. It sends them in batches of at most 2000 characters, so
+each message stays well inside the largest padding bucket. Remote edits keep the
+cursor next to the same characters.
+
+Any member may edit; in a channel only those who may post. The server stores one
+message per batch of edits, so it learns when someone is editing and roughly how much.
+It never learns the title or the text. The full history of operations stays in the
+conversation, so a document costs more storage than its text. There is no compaction yet.
 
 ## 12. Known limitations
 

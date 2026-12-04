@@ -602,6 +602,58 @@ await step('a backup restores history this browser lost, and a forged backup is 
   await alice.page.waitForSelector(`#messages .msg.me .bubble:has-text("${text}")`, { timeout: 30000 });
   if (await alice.page.locator(`#messages .bubble:has-text("forged ${suffix}")`).count()) throw new Error('the forged history was imported');
 });
+await step('a shared document: members edit at once, every copy converges, the server sees ciphertext', async () => {
+  const docTitle = `Trip plan ${suffix}`;
+  for (const s of [alice, bob]) {
+    await s.page.click('#folder-tabs .folder-tab[data-folder="all"]').catch(() => {});
+    await s.page.click(`#conversation-list .row-name:text-is("${groupName}")`);
+    await s.page.waitForSelector(`#peer-name:text-is("${groupName}")`, { timeout: 15000 });
+  }
+  const gid = await alice.page.evaluate(() => Number(location.hash.match(/#c(\d+)/)[1]));
+  const since = await alice.page.evaluate(async (id) => Math.max(0, ...(await (await fetch(`/api/conversations/${id}/messages`)).json()).messages.map((r) => r.id)), gid);
+
+  await alice.page.click('#doc-btn');
+  await alice.page.fill('#doc-title', docTitle);
+  await alice.page.click('#doc-create');
+  const card = (s) => s.page.locator(`#messages .doc-card:has-text("${docTitle}")`);
+  await card(alice).waitFor({ timeout: 30000 });
+  await card(alice).click();
+  await alice.page.waitForSelector('#doc-editor', { timeout: 15000 });
+  const opening = `Day one: hike ${suffix}.`;
+  await alice.page.type('#doc-editor', opening);
+  await alice.page.waitForSelector('#doc-status:text-is("Saved")', { timeout: 30000 });
+
+  // Bob sees the text arrive, then both type at once at opposite ends.
+  await card(bob).waitFor({ timeout: 30000 });
+  await card(bob).click();
+  await bob.page.waitForFunction((t) => document.querySelector('#doc-editor')?.value === t, opening, { timeout: 30000 });
+  await alice.page.focus('#doc-editor');
+  await alice.page.keyboard.press('Control+End');
+  await bob.page.focus('#doc-editor');
+  await bob.page.keyboard.press('Control+Home');
+  await Promise.all([alice.page.keyboard.type(' Day two: lake.', { delay: 15 }), bob.page.keyboard.type('Packing list. ', { delay: 15 })]);
+  for (const s of [alice, bob]) await s.page.locator('#doc-editor').blur();
+  const want = `Packing list. ${opening} Day two: lake.`;
+  for (const s of [alice, bob]) {
+    await s.page.waitForFunction((t) => document.querySelector('#doc-editor')?.value === t, want, { timeout: 30000 })
+      .catch(async () => { throw new Error(`${s.name} has ${JSON.stringify(await s.page.inputValue('#doc-editor'))}, wanted ${JSON.stringify(want)}`); });
+  }
+
+  // Carol, who never opened it, rebuilds the same text from the messages.
+  await carol.page.click('#folder-tabs .folder-tab[data-folder="all"]').catch(() => {});
+  await carol.page.click(`#conversation-list .row-name:text-is("${groupName}")`);
+  await card(carol).waitFor({ timeout: 30000 });
+  await card(carol).click();
+  await carol.page.waitForFunction((t) => document.querySelector('#doc-editor')?.value === t, want, { timeout: 30000 });
+
+  const rows = await alice.page.evaluate(async ([id, after]) => (await (await fetch(`/api/conversations/${id}/messages`)).json()).messages.filter((r) => r.id > after), [gid, since]);
+  if (rows.length < 3) throw new Error(`only ${rows.length} rows stored for the document`);
+  const blob = JSON.stringify(rows);
+  for (const plain of [docTitle, 'Day two', 'Packing list', 'hike']) if (blob.includes(plain)) throw new Error(`"${plain}" stored in the clear`);
+  // Closing the editor sends anything still waiting.
+  for (const s of [alice, bob, carol]) { await s.page.keyboard.press('Escape'); await s.page.waitForSelector('#scrim', { state: 'hidden', timeout: 5000 }); }
+});
+
 await step('settings lists this device', async () => {
   await bob.page.click('#me-button');
   await bob.page.waitForSelector('.drawer .member strong:has-text("(this one)")', { timeout: 15000 });

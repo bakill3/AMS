@@ -11,6 +11,7 @@ import * as Calls from './calls.js';
 import * as Scheduled from './scheduled.js';
 import * as Transfers from './transfers.js';
 import * as Backup from './backup.js';
+import * as Crdt from './crdt.js';
 import * as Folders from './folders.js';
 import { api, apiBytes, setCsrf } from './api.js';
 import {
@@ -67,7 +68,7 @@ const els = Object.fromEntries(Object.entries({
   peerAvatar: '#peer-avatar', peerName: '#peer-name', peerStatus: '#peer-status', keyChip: '#key-chip', cipherToggle: '#cipher-toggle',
   cipherBanner: '#cipher-banner', back: '#back-btn', drawer: '#drawer', drawerTitle: '#drawer-title', drawerBody: '#drawer-body',
   drawerClose: '#drawer-close', folderTabs: '#folder-tabs', communitiesBtn: '#communities-btn', scrim: '#scrim', pill: '#entropy-pill', conn: '#conn-status', meAvatar: '#me-avatar', meButton: '#me-button',
-  newGroup: '#new-group', trustBar: '#trust-bar', attachBtn: '#attach-btn', pollBtn: '#poll-btn', pinBar: '#pin-bar', scheduledBar: '#scheduled-bar', micBtn: '#mic-btn', callVoice: '#call-voice', callVideo: '#call-video', fileInput: '#file-input', tray: '#attach-tray', timerBtn: '#timer-btn',
+  newGroup: '#new-group', trustBar: '#trust-bar', attachBtn: '#attach-btn', pollBtn: '#poll-btn', docBtn: '#doc-btn', pinBar: '#pin-bar', scheduledBar: '#scheduled-bar', micBtn: '#mic-btn', callVoice: '#call-voice', callVideo: '#call-video', fileInput: '#file-input', tray: '#attach-tray', timerBtn: '#timer-btn',
   modal: '#modal', modalTitle: '#modal-title', modalBody: '#modal-body', modalClose: '#modal-close',
   unlock: '#unlock', unlockForm: '#unlock-form', unlockError: '#unlock-error', unlockPasskey: '#unlock-passkey', logout: '#logout-form',
 }).map(([k, sel]) => [k, $(sel)]));
@@ -103,12 +104,20 @@ function thread(id) {
 /* -------------------------------------------------------------------------- */
 
 const REACTIONS = ['👍', '❤️', '😂', '😮', '😢', '🔥'];
-const isControl = (p) => !!(p && (p.react || p.edit || p.del || p.pin || p.vote));
+const isControl = (p) => !!(p && (p.react || p.edit || p.del || p.pin || p.vote || p.docop));
 // Call signalling (offers, answers, joins) is stored like any message but never shown;
 // only the ring that starts a call appears in the thread.
 const isSignal = (p) => !!(p?.call && p.call.op !== 'ring');
 const isHidden = (p) => Cover.isCover(p) || isSignal(p);
-const controlTarget = (p) => p.react?.to ?? p.edit?.of ?? p.del?.of ?? p.pin?.of ?? p.vote?.of ?? null;
+const controlTarget = (p) => p.react?.to ?? p.edit?.of ?? p.del?.of ?? p.pin?.of ?? p.vote?.of ?? p.docop?.of ?? null;
+// A shared document: a message with {doc: {title}}; edits are {docop: {of, ops}} control
+// messages carrying CRDT operations (see crdt.js), applied by every member's browser.
+function docOf(p) {
+  const title = typeof p?.doc?.title === 'string' ? p.doc.title.trim() : '';
+  return title ? { title: title.slice(0, 100) } : null;
+}
+// One editing session per tab: its own site id for the ids of characters it types.
+const DOC_SITE = Crdt.newSite();
 const MAX_POLL_OPTIONS = 10;
 // A poll is valid only with a question and 2 to 10 distinct, non-empty options.
 function pollOf(p) {
@@ -151,6 +160,18 @@ function absorb(t, msg) {
     // Any member may pin or unpin; the newest change wins.
     const prev = t.pins.get(pid);
     if (!prev || prev.id < msg.id) t.pins.set(pid, { on: p.pin.on !== false, id: msg.id, by: msg.sender_id ?? msg.sender_name ?? null });
+  } else if (p.docop && docOf(target.payload) && !target.deleted && Array.isArray(p.docop.ops)) {
+    // Any member may edit. Unsent local typing goes first, so a remote change is never
+    // read as the user deleting it.
+    const open = docEditorFor(target);
+    if (open) flushDoc();
+    target.docState ??= new Crdt.TextDoc(DOC_SITE);
+    const anchors = open ? docSelection(target, open) : null;
+    let changed = false;
+    for (const op of p.docop.ops.slice(0, 200)) changed = target.docState.apply(op) || changed;
+    target.docEditors ??= new Set();
+    target.docEditors.add(msg.sender_id ?? msg.sender_name ?? '?');
+    if (changed && open) refreshDocEditor(target, anchors);
   } else if (p.vote && pollOf(target.payload) && Array.isArray(p.vote.choices)) {
     // One ballot per sender, newest wins; out-of-range or duplicate choices void it.
     const poll = pollOf(target.payload);
@@ -696,6 +717,7 @@ function previewText(c) {
   if (Cover.isCover(msg.payload)) return '🕶 Cover traffic';
   if (msg.payload.call) return `${who}📞 ${msg.payload.call.video ? 'Video' : 'Voice'} call`;
   if (pollOf(msg.payload)) return `${who}📊 ${pollOf(msg.payload).q}`;
+  if (docOf(msg.payload)) return `${who}📝 ${docOf(msg.payload).title}`;
   if (expired(msg.payload)) return '⏳ Message disappeared';
   if (msg.payload.timer) return `${msg.sender_id === me.id ? 'You' : senderName(msg).split(' ')[0]} ${msg.payload.timer.seconds ? `set messages to disappear after ${timerLabel(msg.payload.timer.seconds)}` : 'turned disappearing messages off'}`;
   if (isControl(msg.payload)) {
@@ -968,10 +990,11 @@ function messageNode(c, m, { cont, gap, seen }) {
   if (m.deleted) classes.push('deleted');
 
   const poll = m.deleted ? null : pollOf(m.payload);
-  if (poll) text.replaceChildren();
+  const doc = m.deleted ? null : docOf(m.payload);
+  if (poll || doc) text.replaceChildren();
   const node = h('div', { class: classes.join(' '), dataset: { id: String(m.id), ...(m.payload?.id ? { pid: m.payload.id } : {}) } },
     !mine && c.kind === 'group' && !cont ? h('span', { class: 'sender' }, senderName(m)) : null,
-    h('div', { class: 'bubble' }, quoteNode(c, m), media, poll ? pollNode(c, m, poll) : null, text, meta),
+    h('div', { class: 'bubble' }, quoteNode(c, m), media, poll ? pollNode(c, m, poll) : null, doc ? docNode(c, m, doc) : null, text, meta),
     reactionsNode(c, m),
     threadChip(c, m),
     m.pending || m.deleted || (m.status && m.status !== 'ok') ? null : actionsNode(c, m));
@@ -998,6 +1021,17 @@ function quoteNode(c, m) {
 }
 
 /** A poll: the server stores it and every ballot as ordinary padded ciphertext, so only members see the question, options and tally. */
+/** A document in the thread: a card that opens the shared editor. */
+function docNode(c, m, doc) {
+  const chars = m.docState?.length ?? 0;
+  const editors = m.docEditors?.size ?? 0;
+  return h('button', { class: 'doc-card', type: 'button', onclick: () => openDoc(c, m) },
+    icon('file'),
+    h('span', { class: 'doc-card-main' }, h('strong', {}, doc.title),
+      h('small', {}, `Shared document · ${chars.toLocaleString()} character${chars === 1 ? '' : 's'}${editors ? ` · ${editors} editor${editors === 1 ? '' : 's'}` : ''}`)),
+    h('span', { class: 'doc-card-open' }, 'Open'));
+}
+
 function pollNode(c, m, poll) {
   const ballots = [...(m.votes?.values() ?? [])];
   const counts = poll.options.map((_, i) => ballots.filter((b) => b.choices.includes(i)).length);
@@ -1868,6 +1902,9 @@ function onMessage(env) {
       if (state.activeId === env.conversation_id && !document.hidden) markRead(env.conversation_id);
       else if (c) c.unread = (c.unread || 0) + 1;
     } else if (!mine && state.activeId === env.conversation_id && !document.hidden) markRead(env.conversation_id);
+    // Document edits arrive in bursts; the server counts each one unread, so take them
+    // back out of the badge the way cover rows are.
+    else if (!mine && msg.payload.docop && c) c.coverUnread = (c.coverUnread || 0) + 1;
     if (state.activeId === env.conversation_id) renderMessages();
     renderList();
     return;
@@ -2308,6 +2345,147 @@ async function startRemote({ user, address }) {
 }
 
 /** Compose a poll: a question and 2 to 10 options, sent as one encrypted message. */
+/* ----------------------------------------------------------------- Documents */
+
+function openDocComposer() {
+  const c = current();
+  if (!c || postingLocked(c)) return;
+  const title = h('input', { class: 'input', id: 'doc-title', placeholder: 'Document title, e.g. Trip plan', maxlength: '100' });
+  const create = h('button', { class: 'btn btn-primary btn-block', type: 'button', id: 'doc-create', disabled: true }, icon('file'), 'Create document');
+  title.addEventListener('input', () => { create.disabled = !title.value.trim(); });
+  create.addEventListener('click', async () => {
+    create.disabled = true;
+    const doc = { title: title.value.trim() };
+    try {
+      const { message } = await transmit(c, { v: 2, id: C.hex(C.random(8)), ts: Date.now(), text: doc.title, doc });
+      addEnvelope(message);
+      if (c.protocol === 'mls') retryUndecoded(c.id);
+      closeModal();
+      if (state.activeId === c.id) renderMessages({ scroll: 'bottom' });
+      renderList();
+    } catch (e) { create.disabled = false; toast(e.message); }
+  });
+  openModal('New shared document', [
+    h('p', { class: 'fine' }, 'Everyone in this conversation can edit it at the same time. Every keystroke batch travels as an encrypted message; the server sees that edits happen, never the text.'),
+    title, create]);
+}
+
+// The open editor: which document, the textarea, and edits waiting to be sent.
+const docEdit = { cid: null, pid: null, timer: null, queue: Promise.resolve() };
+
+const docTarget = () => (docEdit.pid ? state.threads.get(docEdit.cid)?.byPid.get(docEdit.pid) ?? null : null);
+const docTextarea = () => els.drawerBody.querySelector('#doc-editor');
+/** The editor's textarea if it is showing this document. */
+function docEditorFor(m) {
+  const ta = docTextarea();
+  return ta && els.drawer.classList.contains('open') && m?.payload?.id && ta.dataset.pid === m.payload.id ? ta : null;
+}
+
+function openDoc(c, m) {
+  m.docState ??= new Crdt.TextDoc(DOC_SITE);
+  docEdit.cid = c.id;
+  docEdit.pid = m.payload.id;
+  const locked = postingLocked(c);
+  const ta = h('textarea', { class: 'input doc-editor', id: 'doc-editor', rows: 18, spellcheck: 'true', dataset: { pid: m.payload.id }, ...(locked ? { readonly: true } : {}) });
+  ta.value = m.docState.text;
+  ta.addEventListener('input', () => { clearTimeout(docEdit.timer); docEdit.timer = setTimeout(flushDoc, 350); });
+  ta.addEventListener('blur', flushDoc);
+  openDrawer(docOf(m.payload).title, [
+    h('p', { class: 'fine' }, locked ? 'Only the owner and admins edit documents in this channel.' : 'Changes from everyone merge as they arrive. Edits are end-to-end encrypted.'),
+    ta,
+    h('div', { class: 'fine', id: 'doc-status' }, 'Saved'),
+  ]);
+  if (!locked) ta.focus();
+}
+
+/** Turn the textarea's unsent changes into operations, apply them, and queue them to send. */
+function flushDoc() {
+  clearTimeout(docEdit.timer);
+  const m = docTarget();
+  const ta = m && docEditorFor(m);
+  if (!ta || ta.readOnly) return;
+  const c = state.conversations.get(docEdit.cid);
+  if (!c) return;
+  m.docState ??= new Crdt.TextDoc(DOC_SITE);
+  let ops;
+  try {
+    ops = m.docState.edit(ta.value);
+  } catch (e) {
+    toast(e.message);
+    ta.value = m.docState.text;
+    return;
+  }
+  if (!ops.length) return;
+  const pid = m.payload.id;
+  const status = els.drawerBody.querySelector('#doc-status');
+  if (status) status.textContent = 'Saving…';
+  for (const batch of docBatches(ops)) {
+    docEdit.queue = docEdit.queue.then(async () => {
+      const { message } = await transmit(c, { v: 2, id: C.hex(C.random(8)), ts: Date.now(), docop: { of: pid, ops: batch } });
+      addEnvelope(message);
+    }).catch((e) => toast(`Edit not saved: ${e.message}`));
+  }
+  docEdit.queue.then(() => {
+    const s = els.drawerBody.querySelector('#doc-status');
+    if (s && docEdit.pid === pid) s.textContent = 'Saved';
+    if (state.activeId === c.id) renderMessages();
+  });
+}
+
+/**
+ * Split operations so each message stays well inside the largest padding bucket. A long
+ * insert becomes consecutive inserts, each anchored on the last character of the one
+ * before, which the CRDT applies exactly as it would the original.
+ */
+function docBatches(ops) {
+  const PIECE = 2000;
+  const out = [];
+  for (const op of ops) {
+    if (op.t === 'i') {
+      const chars = [...op.s];
+      for (let off = 0; off < chars.length; off += PIECE) {
+        out.push([{ t: 'i', id: [op.id[0] + off, op.id[1]], after: off ? [op.id[0] + off - 1, op.id[1]] : op.after, s: chars.slice(off, off + PIECE).join('') }]);
+      }
+    } else {
+      for (let off = 0; off < op.ids.length; off += PIECE) out.push([{ t: 'd', ids: op.ids.slice(off, off + PIECE) }]);
+    }
+  }
+  return out;
+}
+
+/**
+ * The selection as the characters just before its two ends, so it can follow those
+ * characters through remote edits. Textarea offsets count UTF-16 units; the document
+ * counts code points.
+ */
+function docSelection(m, ta) {
+  const vis = m.docState.visible();
+  const at = (offset) => { const i = [...ta.value.slice(0, offset)].length; return i > 0 ? vis[i - 1] ?? null : null; };
+  return [at(ta.selectionStart), at(ta.selectionEnd)];
+}
+
+/** Show remote changes in the editor, keeping the cursor next to the same characters. */
+function refreshDocEditor(m, anchors) {
+  const ta = docEditorFor(m);
+  if (!ta) return;
+  const text = m.docState.text;
+  if (ta.value === text) return;
+  // Code-point position just after a node (tombstones stay in the list, so a deleted
+  // anchor still has a place), then as a UTF-16 offset into the new text.
+  const offsetAfter = (node) => {
+    if (!node) return 0;
+    let i = 0;
+    for (let n = m.docState.head.next; n; n = n.next) {
+      if (n === node) { if (!n.deleted) i++; break; }
+      if (!n.deleted) i++;
+    }
+    return [...text].slice(0, i).join('').length;
+  };
+  const focused = document.activeElement === ta;
+  ta.value = text;
+  if (focused && anchors) ta.setSelectionRange(offsetAfter(anchors[0]), offsetAfter(anchors[1]));
+}
+
 function openPollComposer() {
   const c = current();
   if (!c) return;
@@ -2352,7 +2530,7 @@ function openPollComposer() {
  */
 function searchMessages(q, limit = 30) {
   const needle = q.toLocaleLowerCase();
-  const textOf = (p) => [p?.text, pollOf(p)?.options.join(' '), ...(p?.att ?? []).map((a) => a?.name)].filter((x) => typeof x === 'string').join(' ');
+  const textOf = (p) => [p?.text, pollOf(p)?.options.join(' '), docOf(p)?.title, ...(p?.att ?? []).map((a) => a?.name)].filter((x) => typeof x === 'string').join(' ');
   const found = new Map();
   const consider = (id, cid, p, sender) => {
     if (found.has(id) || !state.conversations.has(cid) || !p || isControl(p) || isHidden(p) || p.del) return;
@@ -2819,6 +2997,7 @@ function openDrawer(title, children) {
 }
 
 function closeDrawer() {
+  flushDoc();
   state.openCommunity = null;
   state.openThread = null;
   els.drawer.classList.remove('open');
@@ -3333,6 +3512,7 @@ function wire() {
   els.attachBtn.addEventListener('click', () => els.fileInput.click());
   els.micBtn.addEventListener('click', toggleRecording);
   els.pollBtn.addEventListener('click', openPollComposer);
+  els.docBtn.addEventListener('click', openDocComposer);
   els.callVoice.addEventListener('click', () => current() && Calls.start(current().id, false));
   els.callVideo.addEventListener('click', () => current() && Calls.start(current().id, true));
   els.timerBtn.addEventListener('click', () => { const c = current(); if (c) openTimerPicker(c); });

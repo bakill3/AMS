@@ -760,3 +760,13 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width:
 
 /* Backups */
 .row-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+
+/* Shared documents */
+.doc-card { display: flex; align-items: center; gap: 10px; width: 100%; min-width: 220px; padding: 10px 12px; border-radius: 12px; border: 1px solid var(--line); background: rgba(148, 163, 184, 0.06); color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.doc-card:hover { border-color: var(--teal); }
+.doc-card svg { width: 22px; height: 22px; flex: none; color: var(--teal); }
+.doc-card-main { flex: 1; min-width: 0; display: grid; }
+.doc-card-main strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.doc-card-main small { color: var(--muted); }
+.doc-card-open { font-size: 12px; color: var(--teal); }
+.doc-editor { width: 100%; min-height: 50vh; resize: vertical; font: 14px/1.55 ui-monospace, SFMono-Regular, Menlo, monospace; }
