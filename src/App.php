@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Deost\Ams;
 
 use Deost\Ams\Auth\AccountService;
+use Deost\Ams\Calls\IceServers;
 use Deost\Ams\Auth\LoginThrottle;
 use Deost\Ams\Auth\PasskeyService;
 use Deost\Ams\Chat\ChatService;
@@ -265,6 +266,16 @@ final class App
     public function presence(): Presence
     {
         return $this->once(Presence::class, fn () => new Presence($this->redis()));
+    }
+
+    public function iceServers(): IceServers
+    {
+        return $this->once(IceServers::class, fn () => new IceServers(
+            IceServers::fromList(Env::get('ICE_STUN_URLS')),
+            IceServers::fromList(Env::get('ICE_TURN_URLS')),
+            Env::get('ICE_TURN_SECRET'),
+            Env::int('ICE_TURN_TTL', 3600),
+        ));
     }
 
     public function loginThrottle(): LoginThrottle

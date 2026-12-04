@@ -213,6 +213,14 @@ final class ApiController extends Controller
         return Response::json(['ok' => true]);
     }
 
+    /** STUN and short-lived TURN credentials for calls; none means peers connect directly. */
+    public function iceServers(Request $request): Response
+    {
+        $ice = $this->app->iceServers();
+
+        return Response::json(['ice_servers' => $ice->forUser($this->userId()), 'relay' => $ice->relayAvailable()]);
+    }
+
     /** @param array<string, string> $params */
     public function typing(Request $request, array $params): Response
     {

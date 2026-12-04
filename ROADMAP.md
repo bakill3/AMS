@@ -68,7 +68,7 @@ been independently audited.
 - Anonymous delivery queues; relaying of fetches as well as posts.
 - Moving a conversation's hosting server, membership changes from any server,
   and identity portability.
-- Messaging features: pins, search over local history, voice messages, calls.
+- Messaging features: pins, search over local history.
 - On-device AI (summaries, search, translation) through WebGPU, never sending
   content to an external service by default.
 - Production engineering: horizontal scaling, object storage for attachments,

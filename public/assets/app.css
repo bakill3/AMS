@@ -554,7 +554,10 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width:
 .att-icon { display: grid; place-items: center; width: 34px; height: 34px; border-radius: 9px; background: rgba(255, 255, 255, 0.14); }
 .att-name { flex: 1; min-width: 0; display: grid; font-size: 13.5px; overflow-wrap: anywhere; }
 .att-name small { opacity: 0.7; font-size: 11.5px; }
-.attach-btn { width: 44px; height: 48px; border-radius: 14px; }
+.attach-btn, .mic-btn { width: 44px; height: 48px; border-radius: 14px; }
+.mic-btn.recording { color: var(--danger); animation: pulse 1.2s ease-in-out infinite; }
+.tray-chip.recording { border-color: rgba(251, 113, 133, 0.45); background: rgba(251, 113, 133, 0.1); color: #ffe4e6; }
+.att-voice audio { width: min(320px, 100%); height: 40px; }
 .attach-tray { padding: 0 clamp(14px, 4vw, 48px); }
 .tray-chip { display: inline-flex; align-items: center; gap: 8px; padding: 7px 8px 7px 12px; border-radius: 12px; border: 1px solid rgba(94, 234, 212, 0.35); background: rgba(94, 234, 212, 0.08); color: #ccfbf1; font-size: 13px; }
 .tray-chip.busy { padding-right: 12px; }
@@ -657,3 +660,32 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width:
 .toggle-row { display: flex; align-items: flex-start; gap: 12px; padding: 10px; border-radius: 12px; border: 1px solid var(--line); background: rgba(148, 163, 184, 0.03); cursor: pointer; }
 .toggle-row input { margin-top: 3px; accent-color: var(--teal); width: 16px; height: 16px; flex: none; }
 .toggle-row .member-main span { white-space: normal; }
+
+/* Calls ------------------------------------------------------------------- */
+.call-start { width: 38px; height: 38px; border-radius: 12px; }
+.call-row .btn-small, .btn-small { padding: 3px 10px; font-size: 12px; min-height: 0; }
+.call-incoming { position: fixed; left: 50%; top: 18px; transform: translateX(-50%); z-index: 60; display: flex; align-items: center; gap: 14px; padding: 12px 14px 12px 12px; border-radius: var(--radius); border: 1px solid var(--line-strong); background: var(--panel-solid); box-shadow: var(--shadow); max-width: calc(100vw - 24px); }
+.call-who { display: grid; min-width: 0; }
+.call-who small { color: var(--muted); font-size: 12px; }
+.call-pulse { display: grid; place-items: center; width: 40px; height: 40px; border-radius: 50%; background: rgba(52, 211, 153, 0.15); color: var(--ok); animation: pulse 1.2s ease-in-out infinite; }
+.call-pulse svg, .call-btn svg, .call-e2ee svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.call-panel { position: fixed; inset: auto 16px 16px auto; z-index: 55; width: min(560px, calc(100vw - 32px)); display: grid; gap: 10px; padding: 12px; border-radius: var(--radius); border: 1px solid var(--line-strong); background: var(--panel-solid); box-shadow: var(--shadow); }
+.call-panel header { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.call-status { color: var(--muted); font-size: 12px; }
+.call-e2ee { margin-left: auto; display: inline-flex; align-items: center; gap: 5px; color: var(--teal); font-size: 12px; }
+.call-e2ee svg { width: 14px; height: 14px; }
+.call-grid { display: grid; gap: 8px; grid-template-columns: 1fr; }
+.call-grid.n2 { grid-template-columns: 1fr 1fr; }
+.call-grid.n3, .call-grid.n4 { grid-template-columns: 1fr 1fr; }
+.call-tile { position: relative; margin: 0; aspect-ratio: 16 / 10; border-radius: var(--radius-sm); overflow: hidden; background: var(--bg-2); border: 1px solid var(--line); }
+.call-tile video { width: 100%; height: 100%; object-fit: cover; display: block; }
+.call-tile.audio-only { display: grid; place-items: center; }
+.call-initial { display: grid; place-items: center; width: 64px; height: 64px; border-radius: 50%; background: var(--grad); color: #0b1020; font-size: 26px; font-weight: 700; }
+.call-tile figcaption { position: absolute; left: 8px; bottom: 6px; display: flex; gap: 6px; align-items: baseline; font-size: 12px; text-shadow: 0 1px 2px #000; }
+.call-tile figcaption small { color: var(--muted); }
+.call-controls { display: flex; justify-content: center; gap: 10px; }
+.call-btn { display: grid; place-items: center; width: 44px; height: 44px; border-radius: 50%; border: 1px solid var(--line-strong); background: var(--panel-2); color: var(--text); cursor: pointer; }
+.call-btn.on { background: rgba(94, 234, 212, 0.16); border-color: rgba(94, 234, 212, 0.4); color: var(--teal); }
+.call-btn.hangup { background: var(--danger); border-color: var(--danger); color: #1b0710; }
+.call-btn:focus-visible { outline: 2px solid var(--teal); outline-offset: 2px; }
+@media (prefers-reduced-motion: reduce) { .call-pulse { animation: none; } }

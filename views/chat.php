@@ -77,6 +77,12 @@
                     <strong id="peer-name"></strong>
                     <span id="peer-status"></span>
                 </div>
+                <button class="icon-btn call-start" id="call-voice" type="button" title="Voice call (end-to-end encrypted)" aria-label="Start voice call" hidden>
+                    <svg viewBox="0 0 24 24"><path d="M22 16.9v3a2 2 0 0 1-2.2 2 19.8 19.8 0 0 1-8.6-3.1 19.5 19.5 0 0 1-6-6A19.8 19.8 0 0 1 2.1 4.2 2 2 0 0 1 4.1 2h3a2 2 0 0 1 2 1.7c.1.9.4 1.8.7 2.7a2 2 0 0 1-.5 2.1L8 9.8a16 16 0 0 0 6 6l1.3-1.3a2 2 0 0 1 2.1-.4c.9.3 1.8.6 2.7.7a2 2 0 0 1 1.7 2z"/></svg>
+                </button>
+                <button class="icon-btn call-start" id="call-video" type="button" title="Video call (end-to-end encrypted)" aria-label="Start video call" hidden>
+                    <svg viewBox="0 0 24 24"><path d="m16 13 5.2 3.5a.5.5 0 0 0 .8-.4V7.9a.5.5 0 0 0-.8-.4L16 11"/><rect x="2" y="6" width="14" height="12" rx="2"/></svg>
+                </button>
                 <button class="key-chip" id="key-chip" type="button" title="Conversation key details"></button>
                 <button class="cipher-toggle" id="cipher-toggle" type="button" aria-pressed="false" title="Cipher view: what the server stores (Alt+C)">
                     <svg viewBox="0 0 24 24"><path d="m16 18 6-6-6-6"/><path d="m8 6-6 6 6 6"/></svg>
@@ -98,6 +104,9 @@
                     <svg viewBox="0 0 24 24"><path d="m21.4 11.1-9.2 9.2a6 6 0 0 1-8.5-8.5l9.2-9.2a4 4 0 0 1 5.7 5.7l-9.2 9.2a2 2 0 0 1-2.8-2.8l8.5-8.5"/></svg>
                 </button>
                 <input type="file" id="file-input" hidden>
+                <button class="icon-btn mic-btn" id="mic-btn" type="button" title="Record an encrypted voice message" aria-label="Record voice message" aria-pressed="false">
+                    <svg viewBox="0 0 24 24"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><path d="M12 17v5"/></svg>
+                </button>
                 <button class="icon-btn timer-btn" id="timer-btn" type="button" title="Disappearing messages" aria-label="Disappearing messages">
                     <svg viewBox="0 0 24 24"><circle cx="12" cy="13" r="8"/><path d="M12 9v4l2.5 2.5"/><path d="M9 2h6"/></svg>
                 </button>

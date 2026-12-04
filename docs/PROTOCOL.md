@@ -207,6 +207,21 @@ blob = nonce₂₄ ‖ XChaCha20-Poly1305(file, ad = "ams:file:v2:{conversation_
 only serves it to conversation members. File names and types travel inside the
 encrypted message payload.
 
+In a v3 conversation `key` is the epoch key. An MLS conversation has no epoch key
+outside the group state, so the sender draws a fresh 32-byte key per file and puts it in
+the attachment entry of the payload as `k` (base64). The payload is an MLS application
+message, so only current members read the key and the group authenticates it. A
+recipient uses `k` only in an MLS conversation; files sent before a conversation moved to
+MLS carry none and still open with their v3 epoch key.
+
+```
+att: [{ id, name, type, size, epoch, k?, dur? }]
+```
+
+Voice messages are attachments of type `audio/webm`, `audio/ogg` or `audio/mp4`,
+recorded in the browser with `MediaRecorder`, with `dur` (seconds, at most 300) for
+display. They are encrypted and stored exactly like any other file.
+
 ## 6. Key transparency
 
 Every key binding is appended to a Merkle log (RFC 9162):
@@ -577,7 +592,45 @@ on the forwarding server sent it. The origin is a single point of ordering and f
 for the group: if it is down, members elsewhere can read what they already have but
 cannot send.
 
-## 10. Known limitations
+## 10. Calls
+
+Voice and video calls, screen sharing and group calls run on WebRTC, which every
+browser implements: media is DTLS-SRTP between browsers, and a TURN relay, when one is
+configured, forwards ciphertext only. WebRTC leaves the signalling channel to the
+application, and whoever controls it can swap the DTLS fingerprints in the offer and
+answer and sit in the middle. AMS carries every signal as an MLS application message in
+the conversation, so the fingerprint each browser checks was encrypted to the group and
+authenticated by it. Calls are only offered in MLS conversations.
+
+```
+call: { id, op: "ring" | "join" | "offer" | "answer" | "leave" | "decline", video?, to?, sdp? }
+```
+
+- `id` is 16 random bytes (hex) chosen by the caller. `to` names one device by its MLS
+  credential (`username/device`); offers, answers and declines are meant for that device
+  only, and the sender is the credential MLS reports for the message, not anything the
+  payload claims.
+- The caller posts `ring`. A device that answers posts `join`. Among devices in a call,
+  the one whose `ring` or `join` has the lower server message id sends the offer, so two
+  devices never offer to each other at once. Group calls are a mesh of pairwise
+  connections, at most eight devices.
+- ICE candidates are gathered before the offer or answer is sent, so each side sends one
+  signal. Both sides open an audio and a video transceiver from the start; muting,
+  turning the camera on or off and screen sharing replace tracks and never renegotiate.
+- Signals are stored like any message (padded, sealed sender) and hidden from the
+  thread; only the `ring` shows, as a call row. A signal older than two minutes that
+  arrives from history is not acted on. An unanswered ring stops after 45 seconds.
+- `GET /api/calls/ice-servers` returns STUN servers and, if a TURN secret is configured,
+  credentials in the TURN REST form coturn implements (`username = expiry:user_id`,
+  `credential = base64(HMAC-SHA1(secret, username))`, one hour). The browser can be told
+  to use the relay only, which hides each side's address from the other.
+
+Limits: the server sees that a call happened (message timing and count), and without a
+relay the peers learn each other's IP addresses. Media keys are DTLS keys negotiated per
+connection, not derived from the MLS epoch, so removing someone from the group does not
+cut a call already in progress; they drop out when they hang up or the call ends.
+
+## 11. Known limitations
 
 - **Per-message forward secrecy only in MLS conversations.** v3 conversations rotate
   keys per epoch, and an identity key compromise exposes the epoch keys sealed to it.

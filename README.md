@@ -41,7 +41,7 @@ Everything below is in the code, wired into the app and covered by tests that ru
   </tr>
 </table>
 
-Signatures stay Ed25519, so authentication is classical ([docs/PQ-AUTH.md](docs/PQ-AUTH.md) explains why). A new device is added to every group by one of the owner's open sessions and receives that session's opened history. Accounts are zero-knowledge: Argon2id in the browser derives a login key and a vault key, and passkeys with the WebAuthn PRF extension unlock the keys without the password. Contact discovery sends a hash bucket, not the name. Attachments are encrypted before upload, payloads are padded to fixed sizes, and an opt-in setting sends cover traffic the server cannot tell from real messages.
+Signatures stay Ed25519, so authentication is classical ([docs/PQ-AUTH.md](docs/PQ-AUTH.md) explains why). A new device is added to every group by one of the owner's open sessions and receives that session's opened history. Accounts are zero-knowledge: Argon2id in the browser derives a login key and a vault key, and passkeys with the WebAuthn PRF extension unlock the keys without the password. Contact discovery sends a hash bucket, not the name. Attachments and voice messages are encrypted before upload (in MLS groups each file gets its own key inside the MLS message), payloads are padded to fixed sizes, and an opt-in setting sends cover traffic the server cannot tell from real messages. Voice and video calls, screen sharing and group calls of up to eight devices run on WebRTC, with the offers and answers sent as MLS messages so the server cannot sit in the middle.
 
 **Which suite.** The server publishes a signed, versioned list of allowed, preferred and deprecated MLS ciphersuites. Browsers pin the version so the list can only tighten, publish key packages on the preferred suite, and re-key a group on a deprecated suite before the next message. Three suites are compiled in; the hybrid ML-KEM-768 + X25519 one with AES-128-GCM is the default.
 
@@ -55,7 +55,7 @@ Signatures stay Ed25519, so authentication is classical ([docs/PQ-AUTH.md](docs/
 
 **If the password is lost.** A recovery code, created in Settings and shown once, wraps the keys in the browser. Proving it sets a new password and changes nothing else: same keys, same devices, same passkeys, same safety number. The server holds a hash and a ciphertext it cannot open.
 
-**Not implemented.** Moving a conversation to another hosting server, pins, search, voice messages, calls, on-device AI, reproducible wasm builds and signed releases. AMS has not been independently audited.
+**Not implemented.** Moving a conversation to another hosting server, pins, search, on-device AI, reproducible wasm builds and signed releases. AMS has not been independently audited.
 
 <img src="docs/brand/divider.svg" width="100%" alt="">
 
@@ -117,6 +117,8 @@ Without a random.org key the server uses browser randomness only. To seed keys w
 | `WEBAUTHN_RP_ID` | request host | Passkey relying-party ID |
 | `SEED_DEMO` | `true` | Demo users alice / bob / carol / dave |
 | `ONION_ADDRESS` | (empty) | Onion address from the `tor` profile; adds an `Onion-Location` header |
+| `ICE_STUN_URLS` | (empty) | STUN servers for calls, comma-separated |
+| `ICE_TURN_URLS` / `ICE_TURN_SECRET` | (empty) | TURN relay for calls and its coturn `static-auth-secret`; the `turn` profile runs coturn |
 | `AMS_PORT` | `8080` | Published port |
 
 </details>
@@ -193,7 +195,7 @@ cd tests/browser && npm install && npx playwright install chromium
 AMS_URL=http://localhost:8080 npm test                         # v3 and MLS browser scenarios
 ```
 
-CI runs PHPUnit on PHP 8.2 to 8.4, PHPStan, the Rust tests and wasm build on a pinned toolchain, the Docker smoke test, both browser scenarios against the full stack, dependency advisories for Composer, Cargo and npm, and publishes a CycloneDX software bill of materials on every run. The browser scenarios cover registration, realtime delivery, attachments, group rotation, passkeys, device revocation, history transfer to a new device, sealed sender, contact discovery, the inspector's log check, a rejected downgrade, the v3 to MLS migration and cover traffic.
+CI runs PHPUnit on PHP 8.2 to 8.4, PHPStan, the Rust tests and wasm build on a pinned toolchain, the Docker smoke test, both browser scenarios against the full stack, dependency advisories for Composer, Cargo and npm, and publishes a CycloneDX software bill of materials on every run. The browser scenarios cover registration, realtime delivery, attachments and voice messages in MLS groups, a group call that checks no SDP leaves the browser unencrypted, group rotation, passkeys, device revocation, history transfer to a new device, sealed sender, contact discovery, the inspector's log check, a rejected downgrade, the v3 to MLS migration and cover traffic.
 
 The wasm module in `public/assets/core` is committed as a build output. A rebuild with the pinned toolchain reproduces the JavaScript glue byte for byte but not yet the wasm binary, so nothing verifies that the distributed module matches the source.
 

@@ -7,6 +7,7 @@ import { audit } from './transparency.js';
 import * as Mls from './mls.js';
 import * as Cover from './cover.js';
 import * as Relay from './relay.js';
+import * as Calls from './calls.js';
 import { api, apiBytes, setCsrf } from './api.js';
 import {
   $, h, icon, avatar, toast, debounce, timeFmt, dateTimeFmt, shortTime, dayLabel, number, bytes, fpFormat, scramble,
@@ -18,6 +19,8 @@ const NOISE = 'random.org';
 const MAX_CHARS = 4000;
 const MAX_FILE = 10 * 1024 * 1024;
 const IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/avif'];
+const AUDIO_TYPES = ['audio/webm', 'audio/ogg', 'audio/mp4'];
+const MAX_VOICE_SECONDS = 300;
 
 /* -------------------------------------------------------------------------- */
 /* State                                                                       */
@@ -55,7 +58,7 @@ const els = Object.fromEntries(Object.entries({
   peerAvatar: '#peer-avatar', peerName: '#peer-name', peerStatus: '#peer-status', keyChip: '#key-chip', cipherToggle: '#cipher-toggle',
   cipherBanner: '#cipher-banner', back: '#back-btn', drawer: '#drawer', drawerTitle: '#drawer-title', drawerBody: '#drawer-body',
   drawerClose: '#drawer-close', scrim: '#scrim', pill: '#entropy-pill', conn: '#conn-status', meAvatar: '#me-avatar', meButton: '#me-button',
-  newGroup: '#new-group', trustBar: '#trust-bar', attachBtn: '#attach-btn', fileInput: '#file-input', tray: '#attach-tray', timerBtn: '#timer-btn',
+  newGroup: '#new-group', trustBar: '#trust-bar', attachBtn: '#attach-btn', micBtn: '#mic-btn', callVoice: '#call-voice', callVideo: '#call-video', fileInput: '#file-input', tray: '#attach-tray', timerBtn: '#timer-btn',
   modal: '#modal', modalTitle: '#modal-title', modalBody: '#modal-body', modalClose: '#modal-close',
   unlock: '#unlock', unlockForm: '#unlock-form', unlockError: '#unlock-error', unlockPasskey: '#unlock-passkey', logout: '#logout-form',
 }).map(([k, sel]) => [k, $(sel)]));
@@ -92,6 +95,10 @@ function thread(id) {
 
 const REACTIONS = ['👍', '❤️', '😂', '😮', '😢', '🔥'];
 const isControl = (p) => !!(p && (p.react || p.edit || p.del));
+// Call signalling (offers, answers, joins) is stored like any message but never shown;
+// only the ring that starts a call appears in the thread.
+const isSignal = (p) => !!(p?.call && p.call.op !== 'ring');
+const isHidden = (p) => Cover.isCover(p) || isSignal(p);
 const controlTarget = (p) => p.react?.to ?? p.edit?.of ?? p.del?.of ?? null;
 
 /** Apply one control message to its target, or park it until the target arrives. Returns true if it was a control message. */
@@ -275,6 +282,16 @@ function epochKey(c, epoch) {
 
 // The MLS credential names the sender as `username/device`. Usernames repeat across
 // servers, so a device that belongs to a member elsewhere is named by their address.
+// This device's MLS credential, which is how call signals address it.
+const callSelf = () => `${me.username}/${Mls.deviceInfo()?.device_id}`;
+
+// Who sent a call signal: the MLS credential for anything the group decrypted, this
+// device for what it sent itself, and unknown for history restored from storage.
+function callSender(env, msg) {
+  if (msg.sender_leaf) return msg.sender_leaf;
+  return state.sentMls.has(env.id) || (env.sealed_tag && state.sentMls.has(env.sealed_tag)) ? callSelf() : null;
+}
+
 function senderHandle(c, credential) {
   if (!credential) return null;
   const [username, deviceId] = credential.split('/');
@@ -393,6 +410,10 @@ function addEnvelope(env) {
   // Cover traffic decrypts like anything else and is dropped here, so the server's
   // row count and the thread the user sees differ by design.
   if (Cover.isCover(msg.payload)) return null;
+  if (msg.payload?.call) {
+    Calls.receive(env.conversation_id, msg, callSender(env, msg), false);
+    if (isSignal(msg.payload)) return null;
+  }
   // A reaction, edit or deletion changes another message and is not shown itself.
   if (absorb(t, msg)) { msg.control = true; return msg; }
   if (expired(msg.payload)) { dropMessage(t, msg); msg.control = true; msg.expired = true; return msg; }
@@ -419,7 +440,7 @@ function retryUndecoded(conversationId) {
     state.decoded.delete(m.id);
     const again = decode(m);
     if (again.status !== m.status) changed = true;
-    if (Cover.isCover(again.payload)) {
+    if (isHidden(again.payload)) {
       if (c && again.sender_id !== me.id && state.activeId !== conversationId) {
         c.unread = Math.max(0, (c.unread || 0) - 1);
         c.coverUnread = (c.coverUnread || 0) + 1;
@@ -463,7 +484,7 @@ function upsert(c) {
   // which of those it has already decrypted and dropped.
   if (existing?.coverUnread && typeof c.unread === 'number') c = { ...c, unread: Math.max(0, c.unread - existing.coverUnread) };
   // A cover row must not move the conversation up the list or replace its preview.
-  if (existing?.last_message && c.last_message && Cover.isCover(decode(c.last_message).payload)) c = { ...c, last_message: existing.last_message };
+  if (existing?.last_message && c.last_message && isHidden(decode(c.last_message).payload)) c = { ...c, last_message: existing.last_message };
   state.conversations.set(c.id, existing ? { ...existing, ...c } : c);
   if (existing && existing.protocol !== c.protocol) {
     // A v3 conversation moved onto MLS. Anything refused as a downgrade while this
@@ -612,6 +633,7 @@ function previewText(c) {
   if (msg.status === 'handshake') return c.protocol === 'mls' ? '🔐 Group keys updated' : '';
   if (msg.status !== 'ok') return '⚠ Unverified message';
   if (Cover.isCover(msg.payload)) return '🕶 Cover traffic';
+  if (msg.payload.call) return `${who}📞 ${msg.payload.call.video ? 'Video' : 'Voice'} call`;
   if (expired(msg.payload)) return '⏳ Message disappeared';
   if (msg.payload.timer) return `${msg.sender_id === me.id ? 'You' : senderName(msg).split(' ')[0]} ${msg.payload.timer.seconds ? `set messages to disappear after ${timerLabel(msg.payload.timer.seconds)}` : 'turned disappearing messages off'}`;
   if (isControl(msg.payload)) {
@@ -621,7 +643,7 @@ function previewText(c) {
   }
   const att = msg.payload.att?.[0];
   const at = msg.sender_id !== me.id && mentionsMe(msg.payload) ? '@ ' : '';
-  return at + who + (msg.payload.text?.replace(/\s+/g, ' ') || (att ? `📎 ${att.name}` : ''));
+  return at + who + (msg.payload.text?.replace(/\s+/g, ' ') || (att ? (AUDIO_TYPES.includes(att.type) ? '🎤 Voice message' : `📎 ${att.name}`) : ''));
 }
 
 function renderList() {
@@ -745,6 +767,9 @@ function renderHeader() {
     h('span', { class: 'fp-short' }, mls ? (state.mls && Mls.haveGroup(c) ? `${Mls.membersOf(c).length} leaves` : 'no group') : key ? fpFormat(C.fingerprint(key)).slice(0, 9) : 'locked'),
     h('span', { class: 'proto-tag' }, mls ? 'MLS' : 'v3'),
     h('span', { class: 'epoch-tag' }, `e${c.current_epoch}`));
+  const callable = mls && state.mls && Mls.haveGroup(c) && Calls.supported();
+  els.callVoice.hidden = !callable;
+  els.callVideo.hidden = !callable;
   els.keyChip.title = mls ? 'MLS group: ciphersuite, epoch, devices in the tree, members and safety numbers' : 'Conversation key: fingerprint, entropy receipt, members and safety numbers';
   updatePeerStatus();
 }
@@ -832,6 +857,13 @@ const STATUS_TEXT = {
 };
 
 function messageNode(c, m, { cont, gap, seen }) {
+  if (m.payload?.call) {
+    const who = m.sender_id === me.id ? 'You' : senderName(m);
+    const { id, video } = m.payload.call;
+    return h('div', { class: 'sys call-row', dataset: { id: String(m.id) } }, icon(video ? 'video' : 'phone'),
+      `${who} started a ${video ? 'video' : 'voice'} call`,
+      Calls.isLive(id) ? h('button', { class: 'btn btn-ghost btn-small', type: 'button', onclick: () => Calls.join(c.id, id, video === true) }, 'Join') : null);
+  }
   if (m.payload?.timer) {
     const who = m.sender_id === me.id ? 'You' : senderName(m);
     return h('div', { class: 'sys', dataset: { id: String(m.id) } }, icon('timer'), `${who} ${m.payload.timer.seconds ? `set messages to disappear after ${timerLabel(m.payload.timer.seconds)}` : 'turned disappearing messages off'}`);
@@ -1022,6 +1054,7 @@ function attachmentNode(c, att) {
     }).catch(() => wrap.replaceChildren(h('span', { class: 'att-error' }, '⚠ Could not decrypt this image')));
     return wrap;
   }
+  if (AUDIO_TYPES.includes(att.type) && att.size <= MAX_FILE) return voiceNode(c, att);
   return h('button', {
     class: 'att-file',
     type: 'button',
@@ -1038,13 +1071,57 @@ function attachmentNode(c, att) {
   }, h('span', { class: 'att-icon' }, icon('file')), h('span', { class: 'att-name' }, att.name, h('small', {}, bytes(att.size))), icon('download'));
 }
 
+const clock = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
+
+// Voice messages decrypt on first play, so scrolling past them costs nothing.
+function voiceNode(c, att) {
+  const dur = Number.isFinite(att.dur) ? Math.min(MAX_VOICE_SECONDS, Math.max(0, att.dur)) : null;
+  const wrap = h('div', { class: 'att-voice', dataset: { att: String(att.id) } });
+  const player = (url) => h('audio', { controls: true, preload: 'metadata', src: url });
+  // Once decrypted, a redraw of the message list keeps the player instead of the button.
+  if (state.objectUrls.has(att.id)) {
+    wrap.append(player(state.objectUrls.get(att.id)));
+    return wrap;
+  }
+  const play = h('button', {
+    class: 'att-file voice-play',
+    type: 'button',
+    title: 'Decrypt and play',
+    onclick: async () => {
+      play.disabled = true;
+      try {
+        const url = await decryptAttachment(c, att);
+        // The list may have been redrawn while decrypting; update whichever copy is on screen.
+        for (const w of [...document.querySelectorAll('.att-voice')].filter((n) => n.dataset.att === String(att.id))) {
+          const audio = player(url);
+          w.replaceChildren(audio);
+          if (w === wrap || !wrap.isConnected) audio.play().catch(() => {});
+        }
+      } catch (e) {
+        play.disabled = false;
+        toast(e.message);
+      }
+    },
+  }, h('span', { class: 'att-icon' }, icon('mic')), h('span', { class: 'att-name' }, 'Voice message', h('small', {}, dur !== null ? clock(dur) : bytes(att.size))), icon('play'));
+  wrap.append(play);
+  return wrap;
+}
+
 async function decryptAttachment(c, att) {
   if (state.objectUrls.has(att.id)) return state.objectUrls.get(att.id);
-  const key = epochKey(c, att.epoch);
+  // A per-file key comes inside an MLS message, which the group authenticated. Files
+  // sent before a conversation moved to MLS carry none and use their v3 epoch key.
+  let key = null;
+  if (c.protocol === 'mls' && typeof att.k === 'string') {
+    try { key = C.unb64(att.k); } catch { key = null; }
+    if (key?.length !== 32) key = null;
+  } else {
+    key = epochKey(c, att.epoch);
+  }
   if (!key) throw new Error('No key for this attachment.');
   const blob = await apiBytes(`/api/attachments/${att.id}`);
   const plain = C.decryptFile(blob, key, c.id, att.epoch, att.id);
-  const url = URL.createObjectURL(new Blob([plain], { type: IMAGE_TYPES.includes(att.type) ? att.type : 'application/octet-stream' }));
+  const url = URL.createObjectURL(new Blob([plain], { type: mediaType(att.type) }));
   state.objectUrls.set(att.id, url);
   return url;
 }
@@ -1248,22 +1325,40 @@ async function coverTransmit(c, payload) {
   addEnvelope(message);
 }
 
-async function attachFile(file) {
+// Strip codec parameters: `audio/webm;codecs=opus` is stored and matched as `audio/webm`.
+const mediaType = (type) => {
+  const base = String(type || '').split(';')[0].trim().toLowerCase();
+  return IMAGE_TYPES.includes(base) || AUDIO_TYPES.includes(base) ? base : 'application/octet-stream';
+};
+
+/**
+ * Encrypt a file and upload the ciphertext. v3 conversations use the epoch key every
+ * member already holds. MLS conversations have no shared epoch key outside the group
+ * state, so each file gets a fresh random key that travels inside the MLS-encrypted
+ * message (`k`), the way Signal handles attachments.
+ */
+async function uploadFile(file, extra = {}) {
   let c = current();
+  c = await ensureFreshEpoch(c);
+  const fileId = C.hex(C.random(16));
+  const fileKey = c.protocol === 'mls' ? C.random(32) : epochKey(c, c.current_epoch);
+  if (!fileKey) throw new Error('No key for this conversation yet.');
+  const plain = new Uint8Array(await file.arrayBuffer());
+  const blob = C.encryptFile(plain, fileKey, c.id, c.current_epoch, fileId);
+  await api(`/api/conversations/${c.id}/attachments/${fileId}`, { method: 'POST', raw: blob });
+  const type = mediaType(file.type);
+  if (type !== 'application/octet-stream') state.objectUrls.set(fileId, URL.createObjectURL(new Blob([plain], { type })));
+  return { id: fileId, name: (file.name || 'file').slice(0, 120), type, size: file.size, epoch: c.current_epoch, ...(c.protocol === 'mls' ? { k: C.b64(fileKey) } : {}), ...extra };
+}
+
+async function attachFile(file) {
+  const c = current();
   if (!c || !file) return;
   if (file.size > MAX_FILE) return toast('Files are limited to 10 MB.');
   els.tray.hidden = false;
   els.tray.replaceChildren(h('span', { class: 'tray-chip busy' }, icon('lock'), `Encrypting ${file.name}…`));
   try {
-    c = await ensureFreshEpoch(c);
-    const key = epochKey(c, c.current_epoch);
-    const fileId = C.hex(C.random(16));
-    const plain = new Uint8Array(await file.arrayBuffer());
-    const blob = C.encryptFile(plain, key, c.id, c.current_epoch, fileId);
-    await api(`/api/conversations/${c.id}/attachments/${fileId}`, { method: 'POST', raw: blob });
-    const type = IMAGE_TYPES.includes(file.type) ? file.type : 'application/octet-stream';
-    if (IMAGE_TYPES.includes(type)) state.objectUrls.set(fileId, URL.createObjectURL(new Blob([plain], { type })));
-    setAttachment({ id: fileId, name: file.name.slice(0, 120), type, size: file.size, epoch: c.current_epoch });
+    setAttachment(await uploadFile(file));
   } catch (e) {
     clearAttachment();
     toast(e.message);
@@ -1279,7 +1374,75 @@ function setAttachment(att) {
   updateComposer();
 }
 
+/* Voice messages: recorded with MediaRecorder, then sent like any encrypted file. */
+const recorder = { rec: null, stream: null, timer: null, started: 0, cancelled: false };
+
+function recorderType() {
+  if (typeof MediaRecorder === 'undefined') return null;
+  return ['audio/webm;codecs=opus', 'audio/ogg;codecs=opus', 'audio/mp4'].find((t) => MediaRecorder.isTypeSupported(t)) ?? '';
+}
+
+async function toggleRecording() {
+  if (recorder.rec) return stopRecording(false);
+  const c = current();
+  if (!c) return;
+  const type = recorderType();
+  if (type === null || !navigator.mediaDevices?.getUserMedia) return toast('This browser cannot record audio.');
+  try {
+    recorder.stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch {
+    return toast('Microphone access was refused.');
+  }
+  const chunks = [];
+  const rec = new MediaRecorder(recorder.stream, type ? { mimeType: type } : {});
+  recorder.rec = rec;
+  recorder.cancelled = false;
+  recorder.started = Date.now();
+  rec.addEventListener('dataavailable', (e) => { if (e.data.size) chunks.push(e.data); });
+  rec.addEventListener('stop', async () => {
+    const seconds = Math.round((Date.now() - recorder.started) / 1000);
+    recorder.stream?.getTracks().forEach((t) => t.stop());
+    clearInterval(recorder.timer);
+    Object.assign(recorder, { rec: null, stream: null, timer: null });
+    els.micBtn.classList.remove('recording');
+    els.micBtn.setAttribute('aria-pressed', 'false');
+    if (recorder.cancelled || !chunks.length) return clearAttachment();
+    const blob = new Blob(chunks, { type: rec.mimeType || type || 'audio/webm' });
+    if (blob.size > MAX_FILE) { clearAttachment(); return toast('That recording is over 10 MB.'); }
+    els.tray.replaceChildren(h('span', { class: 'tray-chip busy' }, icon('lock'), 'Encrypting voice message…'));
+    try {
+      const ext = mediaType(blob.type) === 'audio/mp4' ? 'm4a' : mediaType(blob.type) === 'audio/ogg' ? 'ogg' : 'webm';
+      setAttachment(await uploadFile(new File([blob], `voice-message.${ext}`, { type: blob.type }), { dur: seconds }));
+    } catch (e) {
+      clearAttachment();
+      toast(e.message);
+    }
+  });
+  rec.start(1000);
+  els.micBtn.classList.add('recording');
+  els.micBtn.setAttribute('aria-pressed', 'true');
+  const label = h('span', {}, 'Recording 0:00');
+  els.tray.hidden = false;
+  els.tray.replaceChildren(h('span', { class: 'tray-chip recording' }, icon('mic'), label,
+    h('button', { class: 'tray-x', type: 'button', 'aria-label': 'Stop and attach', title: 'Stop', onclick: () => stopRecording(false) }, icon('check')),
+    h('button', { class: 'tray-x', type: 'button', 'aria-label': 'Discard recording', title: 'Discard', onclick: () => stopRecording(true) }, icon('x'))));
+  recorder.timer = setInterval(() => {
+    const s = (Date.now() - recorder.started) / 1000;
+    label.textContent = `Recording ${clock(s)}`;
+    if (s >= MAX_VOICE_SECONDS) stopRecording(false);
+  }, 250);
+}
+
+function stopRecording(cancel) {
+  if (!recorder.rec) return;
+  // Stopping twice (the time limit and a click together) must not undo a discard.
+  recorder.cancelled ||= cancel;
+  if (recorder.rec.state !== 'inactive') recorder.rec.stop();
+}
+
 function clearAttachment() {
+  // Leaving a conversation mid-recording discards it rather than sending it to the next one.
+  if (recorder.rec) stopRecording(true);
   state.attachment = null;
   els.tray.hidden = true;
   els.tray.replaceChildren();
@@ -1320,6 +1483,8 @@ function onMessage(env) {
   // Sealed envelopes do not say who sent them; decode() works it out from the tag or
   // the credential, and caches, so asking first costs nothing.
   const mine = decode(env).sender_id === me.id;
+  // A call signal that just arrived is acted on whatever its timestamp says.
+  if (decode(env).payload?.call) Calls.receive(env.conversation_id, decode(env), callSender(env, decode(env)), true);
   if (mine && t.pending.length) {
     const msg = decode(env);
     const i = t.pending.findIndex((p) => p.payload.id === msg.payload?.id);
@@ -1468,6 +1633,28 @@ function connect() {
   on('device.sync', ({ device }) => { if (device === Mls.deviceInfo()?.row) applySync().catch(() => {}); });
   on('conversation.left', ({ conversation_id: id }) => removeConversation(id));
   on('typing', onTyping);
+  Calls.init({
+    self: callSelf,
+    async send(cid, call) {
+      const c = state.conversations.get(cid);
+      if (!c) throw new Error('That conversation is gone.');
+      const { message } = await transmit(c, { id: C.hex(C.random(16)), call });
+      return message.id;
+    },
+    async ice() {
+      const { ice_servers: iceServers, relay } = await api('/api/calls/ice-servers');
+      // With a TURN server and the setting on, peers see the relay's address, not ours.
+      return { iceServers, ...(relay && Calls.relayOnly() ? { iceTransportPolicy: 'relay' } : {}) };
+    },
+    name(handle, cid) {
+      const who = senderHandle(state.conversations.get(cid), handle);
+      const id = who === me.username ? me.id : userIdByName(who);
+      return id ? userName(id) : (who ?? 'Someone');
+    },
+    title: (cid) => { const c = state.conversations.get(cid); return c ? nameOf(c) : 'Call'; },
+    direct: (cid) => state.conversations.get(cid)?.kind !== 'group',
+    toast,
+  });
   on('read', onRead);
   on('presence', ({ user_id: userId, online }) => {
     if (online) state.online.add(userId); else state.online.delete(userId);
@@ -2073,6 +2260,11 @@ async function openSettings() {
         h('span', {}, Relay.problem() ? Relay.problem()
           : Relay.relays().length ? 'Messages in MLS conversations are posted without a session. Through a relay the server does not see this browser\'s address either, and the relay sees neither the conversation nor the answer. The relay still sees your address and this server\'s.'
             : 'This server lists no relays. An operator adds them with RELAY_URLS.'))),
+    h('label', { class: 'toggle-row' },
+      h('input', { type: 'checkbox', id: 'call-relay-toggle', checked: Calls.relayOnly(), onchange: (e) => { Calls.setRelayOnly(e.target.checked); toast(e.target.checked ? 'Calls go through the relay when this server has one.' : 'Calls connect directly when they can.', 'ok'); } }),
+      h('div', { class: 'member-main' },
+        h('strong', {}, 'Hide my address in calls'),
+        h('span', {}, 'Calls connect browser to browser, so the other side learns your IP address. With this on, media goes through this server\'s TURN relay instead, which sees only encrypted media. It has no effect if the server runs no relay.'))),
     h('div', { class: 'section-title' }, 'Your public keys'),
     kv([['X25519', C.b64(state.identity.boxPublic)], ['Ed25519', C.b64(state.identity.signPublic)]]),
   ]);
@@ -2291,6 +2483,9 @@ function wire() {
   });
   els.input.addEventListener('input', () => { autosize(); updateComposer(); sendTyping(); });
   els.attachBtn.addEventListener('click', () => els.fileInput.click());
+  els.micBtn.addEventListener('click', toggleRecording);
+  els.callVoice.addEventListener('click', () => current() && Calls.start(current().id, false));
+  els.callVideo.addEventListener('click', () => current() && Calls.start(current().id, true));
   els.timerBtn.addEventListener('click', () => { const c = current(); if (c) openTimerPicker(c); });
   setInterval(sweepExpired, 15000);
   els.fileInput.addEventListener('change', () => attachFile(els.fileInput.files[0]));

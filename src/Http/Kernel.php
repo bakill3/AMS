@@ -81,6 +81,7 @@ final class Kernel
             ->post('/api/conversations/{id}/messages', [ApiController::class, 'send'], $auth)
             ->post('/api/conversations/{id}/read', [ApiController::class, 'read'], $auth)
             ->post('/api/conversations/{id}/typing', [ApiController::class, 'typing'], $auth)
+            ->get('/api/calls/ice-servers', [ApiController::class, 'iceServers'], $auth)
             ->post('/api/conversations/{id}/attachments/{attachment}', [ApiController::class, 'upload'], $auth)
             ->get('/api/attachments/{attachment}', [ApiController::class, 'download'], $auth)
             ->get('/api/passkeys', [ApiController::class, 'passkeys'], $auth)
@@ -167,7 +168,7 @@ final class Kernel
             'X-Content-Type-Options' => 'nosniff',
             'X-Frame-Options' => 'DENY',
             'Referrer-Policy' => 'no-referrer',
-            'Permissions-Policy' => 'camera=(), microphone=(), geolocation=(), interest-cohort=()',
+            'Permissions-Policy' => 'camera=(self), microphone=(self), display-capture=(self), geolocation=(), interest-cohort=()',
             'Cross-Origin-Opener-Policy' => 'same-origin',
         ];
     }

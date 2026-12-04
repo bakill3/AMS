@@ -1,5 +1,5 @@
 import { chromium } from 'playwright';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -10,14 +10,16 @@ const BASE = process.env.AMS_URL || 'http://localhost:8080';
 const OUT = process.env.AMS_SHOTS || join(dirname(fileURLToPath(import.meta.url)), 'out');
 mkdirSync(OUT, { recursive: true });
 const FIXTURE = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'docs', 'screenshots', 'mobile.png');
-const browser = await chromium.launch({ executablePath: process.env.AMS_CHROME || undefined });
+// Fake media devices let the voice-message and call steps run without hardware or a
+// prompt; plain host candidates let two profiles on one machine reach each other.
+const browser = await chromium.launch({ executablePath: process.env.AMS_CHROME || undefined, args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream', '--disable-features=WebRtcHideLocalIpsWithMdns'] });
 const results = []; const errors = [];
 const ok = (n) => { results.push(`PASS ${n}`); console.log(`PASS ${n}`); };
 // Under GitHub Actions a failure is also an annotation, readable from the checks API.
 const fail = (n, e) => { const line = `FAIL ${n}: ${e?.message ?? e}`; results.push(line); console.log(line); if (process.env.GITHUB_ACTIONS) console.log(`::error title=mls::${line.split(String.fromCharCode(10)).join(" | ").slice(0, 900)}`); };
 const step = async (n, fn) => { try { await fn(); ok(n); } catch (e) { fail(n, e); } };
 async function session(label) {
-  const ctx = await browser.newContext({ viewport: { width: 1280, height: 820 }, colorScheme: 'dark' });
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 820 }, colorScheme: 'dark', permissions: ['microphone'] });
   const page = await ctx.newPage();
   page.on('pageerror', (e) => errors.push(`${label}: ${e.message}`));
   page.on('console', (m) => { if (m.type() === 'error' || m.type() === 'warning') { errors.push(`${label} console.${m.type()}: ${m.text()}`); console.log(`[${label}] ${m.text()}`); } });
@@ -127,6 +129,83 @@ await step('bob replies; alice and carol decrypt', async () => {
   await alice.page.waitForSelector(`#messages .msg.peer .bubble:has-text("${text}")`, { timeout: 30000 });
   await carol.page.waitForSelector(`#messages .msg.peer .bubble:has-text("${text}")`, { timeout: 30000 });
 });
+await step('a file sent in an MLS group decrypts for others; the server holds ciphertext', async () => {
+  const marker = `plain file body ${suffix}`;
+  const name = `notes-${suffix}.txt`;
+  const upload = alice.page.waitForRequest((r) => r.method() === 'POST' && /\/attachments\/[0-9a-f]{32}$/.test(r.url()), { timeout: 15000 });
+  await alice.page.setInputFiles('#file-input', { name, mimeType: 'text/plain', buffer: Buffer.from(marker) });
+  // The key travels inside the MLS message; what the server receives must not contain the text.
+  const sent = (await upload).postDataBuffer();
+  if (!sent || sent.length < marker.length + 40 || sent.includes(Buffer.from(marker))) throw new Error('upload was not ciphertext');
+  await alice.page.waitForSelector('#attach-tray .tray-chip:not(.busy)', { timeout: 15000 });
+  await alice.page.click('#send-btn');
+  const button = bob.page.locator(`#messages .msg.peer .att-file:has-text("${name}")`);
+  await button.waitFor({ timeout: 30000 });
+  const [download] = await Promise.all([bob.page.waitForEvent('download', { timeout: 15000 }), button.click()]);
+  const body = readFileSync(await download.path(), 'utf8');
+  if (body !== marker) throw new Error(`bob decrypted ${JSON.stringify(body.slice(0, 40))}`);
+});
+await step('a voice message records, encrypts and plays back on another device', async () => {
+  await alice.page.click('#mic-btn');
+  await alice.page.waitForSelector('#attach-tray .tray-chip.recording', { timeout: 10000 });
+  await alice.page.waitForTimeout(1600);
+  await alice.page.click('#attach-tray button[aria-label="Stop and attach"]');
+  await alice.page.waitForSelector('#attach-tray .tray-chip:has-text("voice-message"):not(.busy)', { timeout: 15000 });
+  await alice.page.click('#send-btn');
+  const play = bob.page.locator('#messages .msg.peer .voice-play').last();
+  await play.waitFor({ timeout: 30000 });
+  const label = await play.textContent();
+  if (!/Voice message\s*0:0[1-3]/.test(label)) throw new Error(`unexpected label ${label}`);
+  await play.click();
+  await bob.page.waitForSelector('#messages .att-voice audio[src^="blob:"]', { timeout: 15000 }).catch(async (e) => {
+    const toasts = await bob.page.locator('.toast').allTextContents().catch(() => []);
+    throw new Error(`${e.message.split(String.fromCharCode(10))[0]} toasts=${JSON.stringify(toasts)}`);
+  });
+  const duration = await bob.page.evaluate(() => new Promise((resolve) => {
+    const a = [...document.querySelectorAll('#messages .att-voice audio')].pop();
+    if (a.readyState >= 1) return resolve(a.duration);
+    a.addEventListener('loadedmetadata', () => resolve(a.duration), { once: true });
+    a.addEventListener('error', () => resolve(-1), { once: true });
+  }));
+  if (duration === -1) throw new Error('bob could not decode the decrypted audio');
+});
+await step('a group call connects over WebRTC with signalling only inside MLS messages', async () => {
+  // Everything alice posts during the call: none of it may carry SDP in the clear.
+  const bodies = [];
+  const watch = (r) => { if (r.method() === 'POST') bodies.push(r.postDataBuffer() ?? Buffer.alloc(0)); };
+  alice.page.on('request', watch);
+  try {
+    await alice.page.click('#call-voice');
+    await alice.page.waitForSelector('#call-panel', { timeout: 10000 });
+    await bob.page.waitForSelector('#call-incoming button:has-text("Accept")', { timeout: 20000 });
+    await carol.page.waitForSelector('#call-incoming', { timeout: 20000 });
+    await bob.page.click('#call-incoming button:has-text("Accept")');
+    const connected = '#call-panel .call-tile figcaption small:text-is("connected")';
+    await alice.page.waitForSelector(connected, { timeout: 30000 });
+    await bob.page.waitForSelector(connected, { timeout: 30000 });
+    // Audio actually flows: bob's connection to alice has received RTP.
+    await bob.page.waitForFunction(async () => {
+      for (const v of document.querySelectorAll('#call-panel .call-tile video')) {
+        const track = v.srcObject?.getAudioTracks?.()[0];
+        if (track && track.readyState === 'live' && !v.classList.contains('self')) return true;
+      }
+      return false;
+    }, null, { timeout: 15000 });
+    await alice.page.screenshot({ path: `${OUT}/call.png` });
+    for (const b of bodies) {
+      for (const marker of ['a=fingerprint', 'a=ice-ufrag', 'v=0\r\n']) if (b.includes(Buffer.from(marker))) throw new Error(`a POST carried "${marker.trim()}" in the clear`);
+    }
+    if (bodies.length < 2) throw new Error(`expected the ring and an offer to be posted, saw ${bodies.length} requests`);
+    await alice.page.click('#call-panel .call-btn.hangup');
+    await alice.page.waitForSelector('#call-panel', { state: 'detached', timeout: 10000 });
+    await bob.page.waitForSelector('#call-panel', { state: 'detached', timeout: 20000 });
+    // Carol never answered; the caller leaving takes the ring away.
+    await carol.page.waitForSelector('#call-incoming', { state: 'detached', timeout: 20000 });
+    await bob.page.waitForSelector('#messages .sys.call-row', { timeout: 10000 });
+  } finally {
+    alice.page.off('request', watch);
+  }
+});
 await step('settings lists this device', async () => {
   await bob.page.click('#me-button');
   await bob.page.waitForSelector('.drawer .member strong:has-text("(this one)")', { timeout: 15000 });
@@ -179,7 +258,17 @@ await step('a second device of alice joins the group and receives history', asyn
   const text = `from my second device ${suffix}`;
   await alice2.page.fill('#composer-input', text);
   await alice2.page.click('#send-btn');
-  await bob.page.waitForSelector(`#messages .msg.peer .bubble:has-text("${text}")`, { timeout: 30000 });
+  await bob.page.waitForSelector(`#messages .msg.peer .bubble:has-text("${text}")`, { timeout: 30000 }).catch(async (e) => {
+    // Say where the message stopped: never posted, posted at another epoch, or not decoded.
+    const view = (s) => s.page.evaluate(async () => {
+      const m = await import('/assets/mls.js');
+      const id = Number(location.hash.match(/#c(\d+)/)?.[1]);
+      const c = (await (await fetch(`/api/conversations/${id}`)).json()).conversation;
+      const last = [...document.querySelectorAll('#messages .msg')].slice(-3).map((n) => `${n.className}: ${n.textContent.slice(0, 60)}`);
+      return { local: m.epochOf(c), server: c.current_epoch, last };
+    }).catch((err) => ({ error: err.message }));
+    throw new Error(`${e.message.split(String.fromCharCode(10))[0]} bob=${JSON.stringify(await view(bob))} alice2=${JSON.stringify(await view(alice2))}`);
+  });
   await alice.page.waitForSelector(`#messages .msg .bubble:has-text("${text}")`, { timeout: 30000 });
 });
 

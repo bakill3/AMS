@@ -31,6 +31,8 @@ safety depends on it; use [Signal](https://signal.org) for that.
 | The server learning who wrote a message | ✅ MLS / ❌ v3 | Sealed sender: MLS messages are posted without a session and stored with no sender. The poster's IP is still visible on the clear web; over the Tor profile it is not. |
 | Another server lying about one of its users' keys | ✅ | A remote lookup is accepted only when the remote transparency log, under a key pinned on first contact, proves the keys and devices; the log must also extend what this server saw before. |
 | The server learning who you look up | ✅ (partial) | Contact discovery sends one of 256 hash buckets, not the name. Thin on a small deployment. |
+| Someone in the middle of a call | ✅ (MLS conversations) | Calls are WebRTC (DTLS-SRTP). The offers and answers that carry the DTLS fingerprints are MLS messages, so the server cannot swap them. A TURN relay, if configured, forwards ciphertext. |
+| A call partner learning your IP address | ⚠️ opt-in | Calls connect browser to browser. The "Hide my address in calls" setting forces the server's TURN relay, if it runs one. |
 | Metadata (who talks to whom, when) | ❌ | Membership is visible to the server. Timing is blurred only when a user turns on cover traffic. |
 
 The full construction is specified in [docs/PROTOCOL.md](docs/PROTOCOL.md).
