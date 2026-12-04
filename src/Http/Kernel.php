@@ -190,6 +190,8 @@ final class Kernel
         }
 
         if ($route->auth && Auth::id() === null) {
+            Session::discardIfNew($request);
+
             return $request->wantsJson()
                 ? Response::json(['error' => 'You are not signed in.'], 401)
                 : Response::redirect('/login');

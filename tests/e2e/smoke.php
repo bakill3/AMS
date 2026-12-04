@@ -102,6 +102,15 @@ $anon = new Client($base);
 [$status, $health] = $anon->request('GET', '/health');
 $check('health check', $status === 200 && ($health['status'] ?? '') === 'ok', json_encode($health) ?: '');
 $check('anonymous users are kept out', $anon->request('GET', '/api/conversations')[0] === 401);
+// A request with a dead session cookie (a page that just signed out) is refused without
+// being handed a new session, which would replace the cookie the sign-in page holds.
+$ch = curl_init($base . '/api/conversations');
+curl_setopt_array($ch, [CURLOPT_RETURNTRANSFER => true, CURLOPT_HEADER => true, CURLOPT_HTTPHEADER => ['Accept: application/json', 'Cookie: ams_session=' . bin2hex(random_bytes(20))]]);
+$raw = (string) curl_exec($ch);
+$code = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+curl_close($ch);
+$check('a stale session cookie is refused without issuing a new one', $code === 401 && stripos($raw, "
+set-cookie:") === false, substr($raw, 0, 300));
 [, $ledger] = $anon->request('GET', '/api/ledger');
 [, $head] = $anon->request('GET', '/api/transparency/head');
 $check('public ledger and transparency head are served', isset($ledger['summary'], $head['head']['root_hash']));

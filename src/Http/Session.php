@@ -46,6 +46,24 @@ final class Session
         session_start();
     }
 
+    /**
+     * Drop a session this request just created, and the cookie that would announce it.
+     *
+     * For requests about to be refused for having no session. A late request from a
+     * page that just signed out carries the old, destroyed id; strict mode answers it
+     * with a fresh session and a Set-Cookie, which can replace the cookie the sign-in
+     * page was given a moment earlier, after which the sign-in form's CSRF token no
+     * longer matches.
+     */
+    public static function discardIfNew(Request $request): void
+    {
+        if (session_status() !== PHP_SESSION_ACTIVE || $request->cookie((string) session_name()) === session_id()) {
+            return;
+        }
+        session_abort();
+        header_remove('Set-Cookie');
+    }
+
     /** Release the session lock early (long-lived requests such as the event stream). */
     public static function close(): void
     {

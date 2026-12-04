@@ -83,6 +83,19 @@ final class Request
         return is_string($value) ? $value : null;
     }
 
+    /** A cookie the client sent, read from the Cookie header. */
+    public function cookie(string $name): ?string
+    {
+        foreach (explode(';', $this->header('Cookie') ?? '') as $pair) {
+            [$key, $value] = array_map('trim', explode('=', $pair, 2)) + [1 => null];
+            if ($key === $name && $value !== null) {
+                return urldecode($value);
+            }
+        }
+
+        return null;
+    }
+
     /** The raw request body (used for encrypted attachment uploads). */
     public function body(): string
     {
