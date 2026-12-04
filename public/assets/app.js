@@ -1576,7 +1576,14 @@ async function transmit(c, payload) {
     // A device just added to the group can see the conversation (and history synced from
     // another of its owner's devices) before it has processed its Welcome. Pick the
     // Welcome up now rather than refuse the message.
-    if (state.mls && !Mls.haveGroup(c)) await Mls.drainWelcomes().catch(() => []);
+    if (state.mls && !Mls.haveGroup(c)) {
+      // Whoever drains a Welcome owns the follow-up: the realtime handler will find
+      // nothing left, so refresh here, or the header keeps showing "no group".
+      for (const { conversation_id: id } of await Mls.drainWelcomes().catch(() => [])) {
+        refreshConversation(id).then(() => retryUndecoded(id)).catch(() => {});
+      }
+      if (state.activeId === c.id) renderHeader();
+    }
     if (!state.mls || !Mls.haveGroup(c)) throw new Error('This device has not been added to the group yet. Another member has to add it first.');
     if (Mls.needsRekey(c)) c = await rekey(c);
     c = await ensureFreshEpoch(c);
@@ -2637,14 +2644,23 @@ async function loadCommunities() {
   if (state.openCommunity !== null) {
     if (state.communities.has(state.openCommunity)) openCommunity(state.openCommunity);
     else closeDrawer();
+  } else if (communitiesShowing()) {
+    const typed = els.drawerBody.querySelector('#community-title')?.value ?? '';
+    openCommunities({ refresh: false });
+    const input = els.drawerBody.querySelector('#community-title');
+    if (input && typed) input.value = typed;
   }
 }
+
+const communitiesShowing = () => els.drawer.classList.contains('open') && els.drawerTitle.textContent === 'Communities';
 
 const roleOf = (k, userId = me.id) => k.members.find((m) => m.id === userId)?.role ?? null;
 const ROLE_LABEL = { owner: 'Owner', admin: 'Admin', member: 'Member' };
 
 /** The list of my communities, and a way to start one. */
-function openCommunities() {
+/** The list of communities. Opening it also fetches the current list, in case an event was missed. */
+function openCommunities({ refresh = true } = {}) {
+  if (refresh) loadCommunities().catch(() => {});
   const title = h('input', { class: 'input', id: 'community-title', placeholder: 'Community name, e.g. Hill Runners', maxlength: '64' });
   const go = h('button', { class: 'btn btn-primary btn-block', type: 'button', id: 'community-create' }, icon('plus'), 'Create community');
   go.addEventListener('click', async () => {
