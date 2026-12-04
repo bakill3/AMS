@@ -365,6 +365,31 @@ await step('polls, pins and on-device search work inside the MLS group, server-b
   await alice.page.click(`#search-results .msg-hit:has(mark:text-is("${needle}"))`);
   await alice.page.waitForSelector(`#messages .msg .bubble:has-text("${needle}")`, { timeout: 20000 });
 });
+await step('search by meaning runs a model in the browser and finds what shares no words with the query', async () => {
+  const said = `My flight lands around nine tomorrow morning ${suffix}`;
+  await bob.page.fill('#composer-input', said);
+  await bob.page.click('#send-btn');
+  await alice.page.waitForSelector(`#messages .bubble:has-text("${said}")`, { timeout: 30000 });
+  await alice.page.click('#me-button');
+  await alice.page.waitForFunction(() => document.querySelector('#ai-toggle') && !document.querySelector('#ai-toggle').disabled, null, { timeout: 15000 });
+  if (!(await alice.page.isChecked('#ai-toggle'))) await alice.page.check('#ai-toggle');
+  await alice.page.keyboard.press('Escape');
+  // Every request while the model loads and runs must stay on this deployment (its realtime
+  // server and relay are other localhost ports here): no CDN, no model hub.
+  const away = [];
+  const spy = (r) => { const u = new URL(r.url()); if (/^https?:$/.test(u.protocol) && u.hostname !== new URL(BASE).hostname) away.push(r.url()); };
+  alice.page.on('request', spy);
+  try {
+    await alice.page.click('#search');
+    await alice.page.fill('#search', 'airplane arrival');
+    await alice.page.waitForSelector(`#search-results .msg-hit:has-text("${suffix}"):has-text("flight lands")`, { timeout: 180000 });
+    if (away.length) throw new Error(`requests left the server: ${away.slice(0, 3).join(', ')}`);
+  } finally {
+    alice.page.off('request', spy);
+  }
+  await alice.page.click('#search-results .msg-hit:has-text("flight lands")');
+  await alice.page.waitForSelector(`#messages .msg .bubble:has-text("${said}")`, { timeout: 10000 });
+});
 await step('a reply starts a thread that members open and continue in a side panel', async () => {
   const root = `thread root ${suffix}`;
   await alice.page.fill('#composer-input', root);

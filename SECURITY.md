@@ -41,6 +41,8 @@ safety depends on it; use [Signal](https://signal.org) for that.
 | The server tampering with a large file | ✅ | Each 1 MiB chunk is sealed with its index and the chunk count in the associated data; a swapped, reordered, dropped or truncated chunk fails to open. |
 | The server reading shared documents | ✅ | The title and every edit travel as encrypted messages; members' browsers merge the edits with a CRDT. The server sees when edits happen and roughly how large they are. |
 | The server reading how a user files their chats | ✅ | Folders are encrypted in the browser under a key derived from the identity and padded to 256-byte blocks; the server stores an opaque blob and a version. |
+| Search by meaning sending messages to an AI service | ✅ | The model runs in a browser worker from files the AMS server hosts, pinned by SHA-256 in `ai/manifest.json`; remote model loading is disabled. The server sees only that the model files were downloaded. |
+| A swapped model or runtime on the server | ⚠️ | `bin/ams ai:fetch` refuses files that do not match the manifest, but the browser does not re-check the hashes, so whoever controls the server can serve a different model, as it can serve different app code. |
 | Metadata (who talks to whom, when) | ❌ | Membership is visible to the server. Timing is blurred only when a user turns on cover traffic. |
 
 The full construction is specified in [docs/PROTOCOL.md](docs/PROTOCOL.md).

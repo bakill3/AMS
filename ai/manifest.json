@@ -1,0 +1,41 @@
+{
+  "comment": "On-device AI assets. bin/ams ai:fetch downloads these into public/ai and refuses any file whose SHA-256 differs. Nothing here is fetched by browsers from a third party.",
+  "sources": [
+    {
+      "url": "https://registry.npmjs.org/@huggingface/transformers/-/transformers-4.3.2.tgz",
+      "license": "Apache-2.0",
+      "extract": {
+        "package/dist/transformers.min.js": { "to": "transformers.min.js", "sha256": "8b5a3171f8876bab2b1820a7d65eb87628e3d30bb5ea85b9dd398e76eb34decb", "size": 587917 }
+      }
+    },
+    {
+      "url": "https://registry.npmjs.org/onnxruntime-web/-/onnxruntime-web-1.31.0-dev.20260914-8d85527a0.tgz",
+      "license": "MIT",
+      "extract": {
+        "package/dist/ort-wasm-simd-threaded.asyncify.mjs": { "to": "ort/ort-wasm-simd-threaded.asyncify.mjs", "sha256": "0966b6105cd936744498aa60df7a22cbd47af3374dbc64a9ab561c08a71e3611", "size": 53057 },
+        "package/dist/ort-wasm-simd-threaded.asyncify.wasm": { "to": "ort/ort-wasm-simd-threaded.asyncify.wasm", "sha256": "49871f5a4409519797e127440868a6d1923339d9185907f301a5b2a1d90af082", "size": 26861777 }
+      }
+    },
+    {
+      "url": "https://huggingface.co/Xenova/all-MiniLM-L6-v2/resolve/751bff37182d3f1213fa05d7196b954e230abad9/config.json",
+      "license": "Apache-2.0",
+      "to": "models/all-MiniLM-L6-v2/config.json", "sha256": "7135149f7cffa1a573466c6e4d8423ed73b62fd2332c575bf738a0d033f70df7", "size": 650
+    },
+    {
+      "url": "https://huggingface.co/Xenova/all-MiniLM-L6-v2/resolve/751bff37182d3f1213fa05d7196b954e230abad9/tokenizer.json",
+      "license": "Apache-2.0",
+      "to": "models/all-MiniLM-L6-v2/tokenizer.json", "sha256": "da0e79933b9ed51798a3ae27893d3c5fa4a201126cef75586296df9b4d2c62a0", "size": 711661
+    },
+    {
+      "url": "https://huggingface.co/Xenova/all-MiniLM-L6-v2/resolve/751bff37182d3f1213fa05d7196b954e230abad9/tokenizer_config.json",
+      "license": "Apache-2.0",
+      "to": "models/all-MiniLM-L6-v2/tokenizer_config.json", "sha256": "9261e7d79b44c8195c1cada2b453e55b00aeb81e907a6664974b4d7776172ab3", "size": 366
+    },
+    {
+      "url": "https://huggingface.co/Xenova/all-MiniLM-L6-v2/resolve/751bff37182d3f1213fa05d7196b954e230abad9/onnx/model_quantized.onnx",
+      "license": "Apache-2.0",
+      "to": "models/all-MiniLM-L6-v2/onnx/model_quantized.onnx", "sha256": "afdb6f1a0e45b715d0bb9b11772f032c399babd23bfc31fed1c170afc848bdb1", "size": 22972370
+    }
+  ],
+  "features": { "embed": "all-MiniLM-L6-v2" }
+}

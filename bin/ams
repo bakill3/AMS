@@ -16,8 +16,10 @@ declare(strict_types=1);
  *                                   Deliver queued server-to-server messages (once, or every N seconds)
  *   php bin/ams transparency:witness <url> [--state=witness.json] [--every=300]
  *                                   Watch another AMS's transparency log and cosign its heads
+ *   php bin/ams ai:fetch            Install the pinned on-device AI runtime and models into public/ai
  */
 
+use Deost\Ams\Ai\AssetFetcher;
 use Deost\Ams\App;
 use Deost\Ams\Crypto\Vault;
 use Deost\Ams\Entropy\CurlTransport;
@@ -233,7 +235,32 @@ switch ($command) {
         } while ($every > 0);
         break;
 
+    case 'ai:fetch':
+        $manifest = json_decode((string) file_get_contents(dirname(__DIR__) . '/ai/manifest.json'), true, 16, JSON_THROW_ON_ERROR);
+        $download = static function (string $url, string $to): void {
+            $out = fopen($to, 'wb');
+            $ch = curl_init($url);
+            if ($out === false || $ch === false) {
+                throw new RuntimeException('cannot start a download of ' . $url);
+            }
+            curl_setopt_array($ch, [CURLOPT_FILE => $out, CURLOPT_FOLLOWLOCATION => true, CURLOPT_FAILONERROR => true,
+                CURLOPT_PROTOCOLS => CURLPROTO_HTTPS, CURLOPT_REDIR_PROTOCOLS => CURLPROTO_HTTPS, CURLOPT_CONNECTTIMEOUT => 20]);
+            $ok = curl_exec($ch);
+            $error = curl_error($ch);
+            fclose($out);
+            if ($ok !== true) {
+                throw new RuntimeException('download of ' . $url . ' failed: ' . $error);
+            }
+        };
+        try {
+            $files = (new AssetFetcher(dirname(__DIR__) . '/public/ai', $download))->install($manifest, $say);
+        } catch (RuntimeException $e) {
+            $fail($e->getMessage());
+        }
+        $say(count($files) . ' files verified in public/ai.');
+        break;
+
     default:
-        $say('Usage: php bin/ams <key:generate|migrate [--fresh]|seed|entropy:warm|entropy:stats|realtime:serve|transparency:witness <url>>');
+        $say('Usage: php bin/ams <key:generate|migrate [--fresh]|seed|entropy:warm|entropy:stats|realtime:serve|transparency:witness <url>|ai:fetch>');
         exit($command === 'help' ? 0 : 1);
 }

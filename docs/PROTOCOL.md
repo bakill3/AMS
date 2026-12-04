@@ -811,7 +811,31 @@ message per batch of edits, so it learns when someone is editing and roughly how
 It never learns the title or the text. The full history of operations stays in the
 conversation, so a document costs more storage than its text. There is no compaction yet.
 
-## 12. Known limitations
+## 12. On-device AI
+
+Search can also rank messages by meaning. It is off until the user turns it on in
+settings, and it is offered only when the server has the models installed.
+
+- **What runs.** all-MiniLM-L6-v2 (Apache-2.0, 8-bit quantised, 384 dimensions)
+  through Transformers.js and ONNX Runtime Web, in a dedicated worker. WebGPU is used
+  when the browser hands out an adapter; otherwise WebAssembly on one thread.
+- **Where it comes from.** `bin/ams ai:fetch` downloads the npm tarballs and model
+  files pinned in `ai/manifest.json`, checks each against its SHA-256 and installs
+  them under `public/ai/`. A file that does not match is deleted and the command fails.
+  `ready.json` is written last, and only then do clients offer the feature. The worker
+  disables remote models and points the runtime at those paths, so the browser never
+  contacts a CDN or model hub. The browser test checks that no request leaves the server
+  while the model loads and runs. The Docker image installs them at build time
+  (`--build-arg AI_MODELS=0` leaves them out).
+- **What the server learns.** That this browser downloaded the model files. Never the
+  query, the messages or the results.
+- **What is kept.** Nothing. Vectors live in memory for the tab, keyed by message id
+  and a hash of the text, and are recomputed after a reload. The meaning search reads
+  the most recent 2000 messages this device can search (the same set as text search)
+  and shows up to ten that score at least 0.3 by cosine similarity and were not
+  already exact matches.
+
+## 13. Known limitations
 
 - **Per-message forward secrecy only in MLS conversations.** v3 conversations rotate
   keys per epoch, and an identity key compromise exposes the epoch keys sealed to it.

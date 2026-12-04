@@ -13,6 +13,18 @@ FROM vendor AS vendor-dev
 RUN composer install --no-interaction --no-progress --prefer-dist --ignore-platform-req=ext-* \
     && composer dump-autoload --optimize
 
+# ---- On-device AI runtime and models ----------------------------------------
+# Pinned by hash in ai/manifest.json and served from this origin, so browsers never fetch
+# them from a CDN or model hub. Build with --build-arg AI_MODELS=0 to leave them out.
+FROM php:8.3-cli AS ai
+ARG AI_MODELS=1
+WORKDIR /app
+COPY --from=vendor /app/vendor ./vendor
+COPY src ./src
+COPY bin ./bin
+COPY ai ./ai
+RUN mkdir -p public/ai && if [ "$AI_MODELS" = "1" ]; then php bin/ams ai:fetch; fi
+
 # ---- Runtime image ----------------------------------------------------------
 FROM php:8.3-apache AS app
 

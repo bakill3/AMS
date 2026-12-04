@@ -13,6 +13,7 @@ import * as Transfers from './transfers.js';
 import * as Backup from './backup.js';
 import * as Crdt from './crdt.js';
 import * as Folders from './folders.js';
+import * as Ai from './ai.js';
 import { api, apiBytes, setCsrf } from './api.js';
 import {
   $, h, icon, avatar, toast, debounce, timeFmt, dateTimeFmt, shortTime, dayLabel, number, bytes, fpFormat, scramble,
@@ -2524,43 +2525,82 @@ function openPollComposer() {
 }
 
 /**
- * Search messages on this device. MLS messages come from the kept plaintext, which stays
- * encrypted at rest and is decrypted entry by entry in memory; v3 messages from the
- * threads already decrypted in this tab. The query never leaves the browser.
+ * Messages this device can search, newest views first. MLS messages come from the kept
+ * plaintext, which stays encrypted at rest and is decrypted entry by entry in memory; v3
+ * messages from the threads already decrypted in this tab. Nothing here leaves the browser.
  */
-function searchMessages(q, limit = 30) {
-  const needle = q.toLocaleLowerCase();
+function* searchable() {
   const textOf = (p) => [p?.text, pollOf(p)?.options.join(' '), docOf(p)?.title, ...(p?.att ?? []).map((a) => a?.name)].filter((x) => typeof x === 'string').join(' ');
-  const found = new Map();
-  const consider = (id, cid, p, sender) => {
-    if (found.has(id) || !state.conversations.has(cid) || !p || isControl(p) || isHidden(p) || p.del) return;
+  const seen = new Set();
+  function* consider(id, cid, p, sender) {
+    if (seen.has(id) || !state.conversations.has(cid) || !p || isControl(p) || isHidden(p) || p.del) return;
     if (heldBack(state.conversations.get(cid), { payload: p, sender_name: sender })) return;
     const t = state.threads.get(cid);
     const shown = t?.messages.find((x) => x.id === id);
     if (shown?.deleted || shown?.expired || expired(p)) return;
-    const payload = shown?.payload ?? p;
-    const hay = textOf(payload);
-    const at = hay.toLocaleLowerCase().indexOf(needle);
-    if (at !== -1) found.set(id, { id, cid, sender, hay, at });
-  };
-  for (const t of state.threads.values()) for (const m of t.messages) consider(m.id, m.conversation_id, m.payload, m.sender_id === me.id ? me.username : (m.sender_name ?? null));
-  if (state.mls) for (const k of Mls.kept()) consider(k.id, k.c, k.p, k.s);
-  return [...found.values()].sort((a, b) => b.id - a.id).slice(0, limit);
+    const hay = textOf(shown?.payload ?? p);
+    seen.add(id);
+    if (hay.trim()) yield { id, cid, sender, hay };
+  }
+  for (const t of state.threads.values()) for (const m of t.messages) yield* consider(m.id, m.conversation_id, m.payload, m.sender_id === me.id ? me.username : (m.sender_name ?? null));
+  if (state.mls) for (const k of Mls.kept()) yield* consider(k.id, k.c, k.p, k.s);
+}
+
+function searchMessages(q, limit = 30) {
+  const needle = q.toLocaleLowerCase();
+  const found = [];
+  for (const m of searchable()) {
+    const at = m.hay.toLocaleLowerCase().indexOf(needle);
+    if (at !== -1) found.push({ ...m, at });
+  }
+  return found.sort((a, b) => b.id - a.id).slice(0, limit);
+}
+
+/** How many recent messages the meaning search reads. Each one is a model run the first time. */
+const MEANING_SCOPE = 2000;
+
+/**
+ * Messages close in meaning to the query, from the on-device embedding model. Appended under
+ * the exact matches; abandoned as soon as a newer query starts.
+ */
+async function relatedByMeaning(q, seq, exact) {
+  const stale = () => seq !== state.searchSeq;
+  const status = h('div', { class: 'empty-note', id: 'meaning-status' }, 'Loading the on-device model…');
+  const label = h('div', { class: 'section-label', title: 'Ranked by a language model running in this browser. Neither the query nor your messages leave it.' }, icon('lock'), 'Related by meaning');
+  els.results.append(label, status);
+  const pool = [...searchable()].sort((a, b) => b.id - a.id).slice(0, MEANING_SCOPE);
+  const byKey = new Map(pool.map((m) => [String(m.id), m]));
+  let ranked;
+  try {
+    ranked = await Ai.rank(q, pool.map((m) => ({ key: String(m.id), text: m.hay })), {
+      shouldStop: stale,
+      onProgress: (done, total) => { if (!stale()) status.textContent = `Reading messages on this device… ${done} of ${total}`; },
+    });
+  } catch (e) {
+    if (!stale()) status.textContent = e.message;
+    return;
+  }
+  if (!ranked || stale()) return;
+  const rows = ranked.filter((r) => !exact.has(Number(r.key))).slice(0, 10).map((r) => messageResultRow({ ...byKey.get(r.key), at: -1 }, q));
+  status.replaceWith(...(rows.length ? rows : [h('div', { class: 'empty-note', id: 'meaning-status' }, 'Nothing else on this device is close in meaning.')]));
 }
 
 function messageResultRow(r, q) {
   const c = state.conversations.get(r.cid);
-  const start = Math.max(0, r.at - 40);
-  const before = (start ? '…' : '') + r.hay.slice(start, r.at);
-  const hit = r.hay.slice(r.at, r.at + q.length);
-  const after = r.hay.slice(r.at + q.length, r.at + q.length + 80);
+  // at < 0: matched by meaning, not by the typed text, so there is nothing to highlight.
+  const at = Math.max(r.at, 0);
+  const len = r.at < 0 ? 0 : q.length;
+  const start = Math.max(0, at - 40);
+  const before = (start ? '…' : '') + r.hay.slice(start, at);
+  const hit = r.hay.slice(at, at + len);
+  const after = r.hay.slice(at + len, at + len + (r.at < 0 ? 120 : 80));
   return h('button', { class: 'row msg-hit', type: 'button', onclick: async () => {
     hideResults(); els.search.value = '';
     await openConversation(r.cid);
     jumpTo(r.id);
   } }, h('div', { class: 'row-main' },
     h('span', { class: 'row-name' }, nameOf(c), r.sender ? h('small', {}, ` · ${r.sender === me.username ? 'you' : r.sender}`) : null),
-    h('span', { class: 'row-preview' }, before, h('mark', {}, hit), after)));
+    h('span', { class: 'row-preview' }, before, hit ? h('mark', {}, hit) : null, after)));
 }
 
 async function runSearch() {
@@ -2598,6 +2638,7 @@ async function runSearch() {
       ...(hits.length ? hits.map((r) => messageResultRow(r, q)) : [h('div', { class: 'empty-note' }, 'No messages on this device match.')])] : []),
   );
   els.results.hidden = false;
+  if (q.length >= 3 && Ai.enabled() && await Ai.available() && seq === state.searchSeq) relatedByMeaning(q, seq, new Set(hits.map((r) => r.id)));
 }
 
 function hideResults() {
@@ -3232,6 +3273,21 @@ function openKeyDrawer() {
   ]);
 }
 
+function aiToggle() {
+  const box = h('input', { type: 'checkbox', id: 'ai-toggle', checked: Ai.enabled(), disabled: true, onchange: (e) => {
+    Ai.setEnabled(e.target.checked);
+    toast(e.target.checked ? 'On-device AI on. The model loads the first time you search.' : 'On-device AI off.', 'ok');
+  } });
+  const note = h('span', {}, 'Checking what this server offers…');
+  Ai.available().then((features) => {
+    box.disabled = !features?.embed;
+    note.textContent = features?.embed
+      ? 'Search also finds messages close in meaning to what you type. A small language model (about 50 MB, downloaded once from this server) runs in this browser, on the GPU when it can. Your messages, queries and the model\'s output never leave the device.'
+      : 'This server has no on-device models installed. An operator adds them with bin/ams ai:fetch.';
+  });
+  return h('label', { class: 'toggle-row' }, box, h('div', { class: 'member-main' }, h('strong', {}, 'Search by meaning'), note));
+}
+
 async function openSettings() {
   const safety = C.safetyNumber(state.identity.signPublic, state.identity.boxPublic);
   const passkeyList = h('div', { class: 'members' }, h('span', { class: 'fine' }, 'Loading…'));
@@ -3287,6 +3343,8 @@ async function openSettings() {
       h('div', { class: 'member-main' },
         h('strong', {}, 'Hide my address in calls'),
         h('span', {}, 'Calls connect browser to browser, so the other side learns your IP address. With this on, media goes through this server\'s TURN relay instead, which sees only encrypted media. It has no effect if the server runs no relay.'))),
+    h('div', { class: 'section-title' }, 'On-device AI'),
+    aiToggle(),
     h('div', { class: 'section-title' }, 'Your public keys'),
     kv([['X25519', C.b64(state.identity.boxPublic)], ['Ed25519', C.b64(state.identity.signPublic)]]),
   ]);
