@@ -81,6 +81,8 @@ final class MlsController extends Controller
             $request->string('group_id'),
             $request->string('commit'),
             self::welcomeMap($request->input('welcome'), $request->input('welcome_to')),
+            $request->input('community_id') === null ? null : (int) $request->input('community_id'),
+            $request->input('broadcast') === true,
         );
 
         return Response::json($result, 201);

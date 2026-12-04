@@ -6,6 +6,8 @@ namespace Deost\Ams;
 
 use Deost\Ams\Auth\AccountService;
 use Deost\Ams\Calls\IceServers;
+use Deost\Ams\Community\CommunityService;
+use Deost\Ams\Repository\CommunityRepository;
 use Deost\Ams\Auth\LoginThrottle;
 use Deost\Ams\Auth\PasskeyService;
 use Deost\Ams\Chat\ChatService;
@@ -237,6 +239,22 @@ final class App
             $this->events(),
             $this->chat(),
             Env::get('AMS_HOST') !== null ? $this->federatedConversations() : null,
+            $this->communities(),
+        ));
+    }
+
+    public function communityRepository(): CommunityRepository
+    {
+        return $this->once(CommunityRepository::class, fn () => new CommunityRepository($this->pdo()));
+    }
+
+    public function communities(): CommunityService
+    {
+        return $this->once(CommunityService::class, fn () => new CommunityService(
+            $this->communityRepository(),
+            $this->conversations(),
+            $this->users(),
+            $this->events(),
         ));
     }
 
@@ -300,6 +318,7 @@ final class App
             $this->devices(),
             Env::int('ROTATE_EVERY_MESSAGES', 500),
             Env::int('ROTATE_EVERY_SECONDS', 7 * 86400),
+            $this->communityRepository(),
         ));
     }
 

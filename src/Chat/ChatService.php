@@ -9,6 +9,7 @@ use Deost\Ams\Entropy\EntropyPool;
 use Deost\Ams\Http\HttpError;
 use Deost\Ams\Realtime\EventBus;
 use Deost\Ams\Repository\AttachmentRepository;
+use Deost\Ams\Repository\CommunityRepository;
 use Deost\Ams\Repository\ConversationRepository;
 use Deost\Ams\Repository\DeviceRepository;
 use Deost\Ams\Repository\MessageRepository;
@@ -35,6 +36,7 @@ final class ChatService
         private readonly DeviceRepository $devices,
         private readonly int $rotateEveryMessages = 500,
         private readonly int $rotateEverySeconds = 7 * 86400,
+        private readonly ?CommunityRepository $communities = null,
     ) {
     }
 
@@ -434,6 +436,11 @@ final class ChatService
             'stale_devices' => ($row['protocol'] ?? 'v3') === 'mls' ? [...$this->conversations->staleDevices($id), ...$remote['stale']] : [],
             // Conversations that span servers: where it is hosted, and who lives elsewhere.
             'origin_host' => $row['origin_host'] ?? null,
+            // Community conversations; in a broadcast one only these people post, which each
+            // member's client enforces against the MLS-authenticated sender.
+            'community_id' => isset($row['community_id']) ? (int) $row['community_id'] : null,
+            'broadcast' => (int) ($row['broadcast'] ?? 0) === 1,
+            'admins' => isset($row['community_id']) && $this->communities !== null ? $this->communities->adminIds((int) $row['community_id']) : [],
             'remote_members' => $remote['members'],
             'keys' => $keys,
             'last_message' => $last,

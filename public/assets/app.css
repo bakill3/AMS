@@ -733,3 +733,14 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width:
 .scheduled-item svg { width: 15px; height: 15px; flex: none; fill: none; stroke: currentColor; stroke-width: 2; color: var(--indigo); }
 .scheduled-text { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--muted); }
 .scheduled-text strong { color: var(--text); font-weight: 600; }
+
+/* Communities and channels */
+.row-name svg { width: 14px; height: 14px; margin-right: 5px; vertical-align: -2px; color: var(--teal); }
+.row-community { flex: none; max-width: 40%; font-size: 11px; color: var(--faint); border: 1px solid var(--line); border-radius: 7px; padding: 1px 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.community-row { width: 100%; text-align: left; color: inherit; font: inherit; cursor: pointer; }
+.drawer .member[data-cid] { width: 100%; text-align: left; color: inherit; font: inherit; cursor: pointer; }
+.drawer-sub { margin: 14px 0 4px; font-size: 12px; font-weight: 650; letter-spacing: 0.06em; text-transform: uppercase; color: var(--faint); }
+.check-list { display: grid; gap: 6px; max-height: 260px; overflow-y: auto; padding: 4px 2px; }
+.check-row { display: flex; align-items: center; gap: 6px; font-size: 14px; cursor: pointer; }
+.composer.locked .icon-btn { display: none; }
+.composer.locked .composer-box { opacity: 0.7; }

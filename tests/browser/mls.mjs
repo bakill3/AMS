@@ -381,6 +381,90 @@ await step('a scheduled message stays in the browser until its time, then arrive
     alice.page.off('request', watch);
   }
 });
+const communityName = `Hill Runners ${suffix}`;
+const channelName = `Announcements ${suffix}`;
+await step('alice starts a community and adds bob and carol', async () => {
+  await alice.page.click('#communities-btn');
+  await alice.page.fill('#community-title', communityName);
+  await alice.page.click('#community-create');
+  await alice.page.waitForSelector(`#drawer-title:text-is("${communityName}")`, { timeout: 15000 });
+  await alice.page.click('#community-add');
+  for (const [u, name] of [['bob', 'Bob Tanaka'], ['carol', 'Carol Okafor']]) {
+    await alice.page.fill('#modal input[placeholder^="Search people"]', u);
+    await alice.page.waitForSelector(`#modal .picker-results .row-name:text-is("${name}")`, { timeout: 15000 });
+    await alice.page.click(`#modal .picker-results .row-name:text-is("${name}")`);
+  }
+  await alice.page.click('#modal button.btn-primary:has-text("Add to community")');
+  await alice.page.waitForSelector('.drawer .member[data-username="carol"]', { timeout: 15000 });
+  // The others learn about it from the realtime event, without reloading.
+  await bob.page.click('#communities-btn');
+  await bob.page.waitForSelector(`.drawer .community-row:has-text("${communityName}")`, { timeout: 15000 });
+  await bob.page.keyboard.press('Escape');
+});
+await step('a channel: the owner posts, members read, and a member\'s forged post is dropped by every browser', async () => {
+  await alice.page.click('#community-new-channel');
+  await alice.page.fill('#community-conv-title', channelName);
+  await alice.page.click('#community-conv-create');
+  await alice.page.waitForSelector(`#peer-name:text-is("${channelName}")`, { timeout: 30000 });
+  const info = await alice.page.evaluate(async () => (await (await fetch(`/api/conversations/${location.hash.match(/#c(\d+)/)[1]}`)).json()).conversation);
+  if (!info.broadcast || info.protocol !== 'mls' || !info.community_id) throw new Error('not an MLS channel: ' + JSON.stringify({ b: info.broadcast, p: info.protocol, k: info.community_id }));
+  for (const s of [bob, carol]) {
+    await s.page.waitForSelector(`#conversation-list .row-name:text-is("${channelName}")`, { timeout: 30000 });
+    await s.page.click(`#conversation-list .row-name:text-is("${channelName}")`);
+    await s.page.waitForSelector('#composer-input[disabled]', { timeout: 15000 });
+  }
+  const first = `Trail closed Saturday ${suffix}`;
+  await alice.page.fill('#composer-input', first);
+  await alice.page.click('#send-btn');
+  for (const s of [bob, carol]) await s.page.waitForSelector(`#messages .msg.peer .bubble:has-text("${first}")`, { timeout: 30000 });
+
+  // Bob goes around his own UI and posts straight into the channel. The server cannot
+  // tell (the post is sealed); alice's and carol's browsers check the MLS sender.
+  const forged = `Forged by a member ${suffix}`;
+  await bob.page.evaluate(async (text) => {
+    const m = await import('/assets/mls.js');
+    const c = (await (await fetch(`/api/conversations/${location.hash.match(/#c(\d+)/)[1]}`)).json()).conversation;
+    const id = [...crypto.getRandomValues(new Uint8Array(8))].map((b) => b.toString(16).padStart(2, '0')).join('');
+    const { message, tag } = m.seal(c, { v: 2, id, ts: Date.now(), text });
+    await m.postSealed(c, message, tag);
+  }, forged);
+  const after = `Meet at the gate instead ${suffix}`;
+  await alice.page.fill('#composer-input', after);
+  await alice.page.click('#send-btn');
+  for (const s of [alice, carol]) {
+    await s.page.waitForSelector(`#messages .bubble:has-text("${after}")`, { timeout: 30000 });
+    if (await s.page.locator(`#messages .bubble:has-text("${forged}")`).count()) throw new Error(`${s.name} shows the forged channel post`);
+    if (await s.page.locator(`#conversation-list .row:has-text("${forged}")`).count()) throw new Error(`${s.name} previews the forged channel post`);
+  }
+
+  // Made an admin, bob can post, and the others accept it.
+  await alice.page.click('#communities-btn');
+  await alice.page.click(`.drawer .community-row:has-text("${communityName}")`);
+  await alice.page.click('.drawer .member[data-username="bob"] button:has-text("Make admin")');
+  await bob.page.waitForSelector('#composer-input:not([disabled])', { timeout: 30000 });
+  const byAdmin = `Water at the 10k mark ${suffix}`;
+  await bob.page.fill('#composer-input', byAdmin);
+  await bob.page.click('#send-btn');
+  await carol.page.waitForSelector(`#messages .msg.peer .bubble:has-text("${byAdmin}")`, { timeout: 30000 });
+  await alice.page.keyboard.press('Escape');
+});
+await step('leaving a community leaves its channels', async () => {
+  await carol.page.click('#communities-btn');
+  await carol.page.click(`.drawer .community-row:has-text("${communityName}")`);
+  carol.page.once('dialog', (d) => d.accept());
+  await carol.page.click('#community-leave');
+  await carol.page.waitForSelector(`#conversation-list .row-name:text-is("${channelName}")`, { state: 'detached', timeout: 30000 });
+  await carol.page.waitForSelector('#scrim', { state: 'hidden', timeout: 15000 });
+  await alice.page.click('#communities-btn');
+  await alice.page.click(`.drawer .community-row:has-text("${communityName}")`);
+  await alice.page.waitForSelector('.drawer .member[data-username="carol"]', { state: 'detached', timeout: 15000 });
+  await alice.page.keyboard.press('Escape');
+  // Back to the group for the steps that follow.
+  for (const s of [alice, bob, carol]) {
+    await s.page.waitForSelector('#scrim', { state: 'hidden', timeout: 5000 });
+    await s.page.click(`#conversation-list .row-name:text-is("${groupName}")`);
+  }
+});
 await step('settings lists this device', async () => {
   await bob.page.click('#me-button');
   await bob.page.waitForSelector('.drawer .member strong:has-text("(this one)")', { timeout: 15000 });

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Deost\Ams\Mls;
 
 use Deost\Ams\Chat\ChatService;
+use Deost\Ams\Community\CommunityService;
 use Deost\Ams\Federation\FederatedConversations;
 use Deost\Ams\Http\HttpError;
 use Deost\Ams\Realtime\EventBus;
@@ -37,6 +38,7 @@ final class DeliveryService
         private readonly EventBus $events,
         private readonly ChatService $chat,
         private readonly ?FederatedConversations $federated = null,
+        private readonly ?CommunityService $communities = null,
     ) {
     }
 
@@ -154,7 +156,7 @@ final class DeliveryService
      * @param array<int|string, string> $welcomes device row id => base64 Welcome
      * @return array<string, mixed>
      */
-    public function create(int $userId, string $deviceId, string $kind, array $usernames, ?string $title, string $groupId, string $commit, array $welcomes): array
+    public function create(int $userId, string $deviceId, string $kind, array $usernames, ?string $title, string $groupId, string $commit, array $welcomes, ?int $communityId = null, bool $broadcast = false): array
     {
         $device = $this->requireDevice($userId, $deviceId);
         if (!in_array($kind, ['direct', 'group'], true)) {
@@ -188,14 +190,25 @@ final class DeliveryService
         }
 
         $memberIds = [$userId, ...$otherIds];
+        if ($communityId !== null) {
+            if ($addresses !== [] || $this->communities === null) {
+                throw new HttpError(422, 'Community conversations are for people on this server.');
+            }
+            $this->communities->checkNewConversation($userId, $communityId, $kind, $memberIds);
+        } elseif ($broadcast) {
+            throw new HttpError(422, 'Channels belong to a community.');
+        }
         // People on other servers are looked up there and proven against their own logs.
         $remote = $addresses !== [] && $this->federated !== null ? $this->federated->resolve($addresses) : [];
         [$localWelcomes, $remoteWelcomes] = $this->splitWelcomes($welcomes, $remote);
         $welcomeRows = $this->validateWelcomes($localWelcomes, $memberIds, $device['id']);
         $commitRaw = self::blob($commit, 'commit');
 
-        $id = $this->conversations->transaction(function () use ($kind, $title, $userId, $memberIds, $groupId, $welcomeRows, $device, $commitRaw, $remote, $remoteWelcomes): int {
+        $id = $this->conversations->transaction(function () use ($kind, $title, $userId, $memberIds, $groupId, $welcomeRows, $device, $commitRaw, $remote, $remoteWelcomes, $communityId, $broadcast): int {
             $id = $this->conversations->createMls($kind, $title, $userId, $memberIds, $groupId);
+            if ($communityId !== null) {
+                $this->communities?->attach($id, $communityId, $broadcast);
+            }
             $this->conversations->storeWelcomes($id, 1, $welcomeRows);
             $this->conversations->addDevices($id, [$device['id'], ...array_keys($welcomeRows)], 1);
             // The founding commit is made in epoch 0, before anyone else exists; members learn
@@ -333,6 +346,15 @@ final class DeliveryService
         if ($removeLocal !== []) {
             $removed = $this->users->findManyByUsername($removeLocal);
             $removeIds = array_values(array_intersect(array_column($removed, 'id'), $memberIds));
+        }
+        // In a community, adding or removing people is for its owner and admins, and only
+        // people who belong to the community can be added. Dropping stale devices is not.
+        $communityId = isset($conversation['community_id']) ? (int) $conversation['community_id'] : 0;
+        if ($communityId > 0 && ($addUsernames !== [] || $removeUsernames !== [])) {
+            if ($addRemote !== [] || $removeRemote !== [] || $this->communities === null) {
+                throw new HttpError(422, 'Community conversations are for people on this server.');
+            }
+            $this->communities->checkMembershipChange($userId, $communityId, $addIds);
         }
         $membership = ['added' => [], 'removed' => [], 'notify' => []];
         if (($addRemote !== [] || $removeRemote !== []) && $this->federated !== null) {

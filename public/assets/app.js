@@ -30,6 +30,8 @@ const MAX_VOICE_SECONDS = 300;
 const state = {
   identity: null,
   conversations: new Map(),
+  communities: new Map(),
+  openCommunity: null,
   threads: new Map(),
   activeId: null,
   cipher: false,
@@ -58,7 +60,7 @@ const els = Object.fromEntries(Object.entries({
   thread: '#thread', messages: '#messages', composer: '#composer', input: '#composer-input', counter: '#counter', send: '#send-btn',
   peerAvatar: '#peer-avatar', peerName: '#peer-name', peerStatus: '#peer-status', keyChip: '#key-chip', cipherToggle: '#cipher-toggle',
   cipherBanner: '#cipher-banner', back: '#back-btn', drawer: '#drawer', drawerTitle: '#drawer-title', drawerBody: '#drawer-body',
-  drawerClose: '#drawer-close', scrim: '#scrim', pill: '#entropy-pill', conn: '#conn-status', meAvatar: '#me-avatar', meButton: '#me-button',
+  drawerClose: '#drawer-close', communitiesBtn: '#communities-btn', scrim: '#scrim', pill: '#entropy-pill', conn: '#conn-status', meAvatar: '#me-avatar', meButton: '#me-button',
   newGroup: '#new-group', trustBar: '#trust-bar', attachBtn: '#attach-btn', pollBtn: '#poll-btn', pinBar: '#pin-bar', scheduledBar: '#scheduled-bar', micBtn: '#mic-btn', callVoice: '#call-voice', callVideo: '#call-video', fileInput: '#file-input', tray: '#attach-tray', timerBtn: '#timer-btn',
   modal: '#modal', modalTitle: '#modal-title', modalBody: '#modal-body', modalClose: '#modal-close',
   unlock: '#unlock', unlockForm: '#unlock-form', unlockError: '#unlock-error', unlockPasskey: '#unlock-passkey', logout: '#logout-form',
@@ -78,7 +80,7 @@ const sameSender = (a, b) => (a.sender_id ?? a.sender_name) === (b.sender_id ?? 
 const userIdByName = (username) => [...state.users.values()].find((u) => u.username === username)?.id ?? null;
 
 function thread(id) {
-  if (!state.threads.has(id)) state.threads.set(id, { messages: [], pending: [], ids: new Set(), byPid: new Map(), orphans: new Map(), pins: new Map(), loaded: false, hasMore: false, loading: false });
+  if (!state.threads.has(id)) state.threads.set(id, { messages: [], pending: [], ids: new Set(), byPid: new Map(), orphans: new Map(), held: new Map(), pins: new Map(), loaded: false, hasMore: false, loading: false });
   return state.threads.get(id);
 }
 
@@ -407,7 +409,8 @@ function decode(env) {
         msg.payload = out.payload;
         msg.sender_leaf = out.sender ?? null;
         attributeMls(msg, who);
-        Mls.remember(env.id, out.payload, env.conversation_id, who);
+        if (refusedInChannel(c, msg)) msg.payload = { ...msg.payload, channelHeld: true };
+        Mls.remember(env.id, msg.payload, env.conversation_id, who);
       } else if (out.kind === 'error') { msg.status = 'undecryptable'; msg.reason = out.error; }
       else if (out.kind === 'own') { msg.status = 'undecryptable'; msg.reason = 'Sent from this device, but its text was not kept.'; }
       else msg.status = 'handshake';
@@ -459,6 +462,7 @@ function addEnvelope(env) {
   // Cover traffic decrypts like anything else and is dropped here, so the server's
   // row count and the thread the user sees differ by design.
   if (Cover.isCover(msg.payload)) return null;
+  if (heldBack(state.conversations.get(env.conversation_id), msg)) { t.held.set(env.id, env); return null; }
   if (msg.payload?.call) {
     Calls.receive(env.conversation_id, msg, callSender(env, msg));
     if (isSignal(msg.payload)) return null;
@@ -497,6 +501,7 @@ function retryUndecoded(conversationId) {
       changed = true;
       return [];
     }
+    if (heldBack(c, again)) { t.held.set(again.id, m); changed = true; return []; }
     if (absorb(t, again)) { changed = true; return []; }
     if (expired(again.payload)) { dropMessage(t, again); changed = true; return []; }
     if (again.payload?.timer && c) applyTimer(c, again);
@@ -681,6 +686,7 @@ function previewText(c) {
   const who = msg.sender_id === me.id ? 'You: ' : c.kind === 'group' ? `${senderName(msg).split(' ')[0]}: ` : '';
   if (msg.status === 'handshake') return c.protocol === 'mls' ? '🔐 Group keys updated' : '';
   if (msg.status !== 'ok') return '⚠ Unverified message';
+  if (heldBack(c, msg)) return '📣 Channel';
   if (Cover.isCover(msg.payload)) return '🕶 Cover traffic';
   if (msg.payload.call) return `${who}📞 ${msg.payload.call.video ? 'Video' : 'Voice'} call`;
   if (pollOf(msg.payload)) return `${who}📊 ${pollOf(msg.payload).q}`;
@@ -709,7 +715,8 @@ function renderList() {
       convAvatar(c),
       h('div', { class: 'row-main' },
         h('div', { class: 'row-top' },
-          h('span', { class: 'row-name' }, nameOf(c)),
+          h('span', { class: 'row-name' }, c.broadcast ? icon('megaphone') : null, nameOf(c)),
+          communityTag(c),
           h('span', { class: 'row-time' }, shortTime(c.last_message?.created_at ?? c.created_at))),
         h('div', { class: 'row-bottom' },
           h('span', { class: `row-preview${state.typing.has(c.id) ? ' typing' : ''}` }, previewText(c)),
@@ -735,6 +742,7 @@ async function refreshConversation(id) {
     const { conversation } = await api(`/api/conversations/${id}`);
     upsert(conversation);
     retryUndecoded(id);
+    releaseHeld(id);
     if (state.activeId === id) { renderHeader(); renderMessages(); }
     renderList();
     Calls.reconcile(id);
@@ -822,7 +830,9 @@ function renderHeader() {
     h('span', { class: 'fp-short' }, mls ? (state.mls && Mls.haveGroup(c) ? `${Mls.membersOf(c).length} leaves` : 'no group') : key ? fpFormat(C.fingerprint(key)).slice(0, 9) : 'locked'),
     h('span', { class: 'proto-tag' }, mls ? 'MLS' : 'v3'),
     h('span', { class: 'epoch-tag' }, `e${c.current_epoch}`));
-  const callable = mls && state.mls && Mls.haveGroup(c) && Calls.supported();
+  // A channel is for reading, not for ringing everyone in a community.
+  const callable = mls && !c.broadcast && state.mls && Mls.haveGroup(c) && Calls.supported();
+  renderComposerLock(c);
   els.callVoice.hidden = !callable;
   els.callVideo.hidden = !callable;
   els.keyChip.title = mls ? 'MLS group: ciphersuite, epoch, devices in the tree, members and safety numbers' : 'Conversation key: fingerprint, entropy receipt, members and safety numbers';
@@ -836,6 +846,9 @@ function updatePeerStatus() {
   if (state.typing.has(c.id)) {
     s.textContent = c.kind === 'group' ? `${userName(state.typing.get(c.id).userId).split(' ')[0]} is typing…` : 'typing…';
     s.className = 'typing';
+  } else if (c.broadcast) {
+    s.textContent = `Channel${state.communities.get(c.community_id) ? ` in ${state.communities.get(c.community_id).title}` : ''} · ${c.members.length} members`;
+    s.className = '';
   } else if (c.kind === 'group') {
     s.textContent = `${c.members.length} members · ${c.members.filter((m) => m.id !== me.id).map((m) => m.display_name.split(' ')[0]).join(', ')}`;
     s.className = '';
@@ -1092,7 +1105,7 @@ function renderThread() {
 function openScheduler() {
   const c = current();
   const text = els.input.value.trim();
-  if (!c || !text || text.length > MAX_CHARS) return;
+  if (!c || !text || text.length > MAX_CHARS || postingLocked(c)) return;
   const pad = (n) => String(n).padStart(2, '0');
   const local = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
   const soon = new Date(Date.now() + 60 * 60_000);
@@ -1145,6 +1158,7 @@ async function sendScheduled(item) {
 
 /** Send a control payload (pin, vote) and apply it locally at once. */
 async function sendControl(c, control) {
+  if (postingLocked(c) && !CHANNEL_OPEN(control)) { toast('Only the owner and admins can do that in a channel.'); return; }
   try {
     const { message } = await transmit(c, { v: 2, id: C.hex(C.random(8)), ts: Date.now(), ...control });
     addEnvelope(message);
@@ -1455,7 +1469,7 @@ async function send(retried = false) {
   let c = current();
   const text = els.input.value.trim();
   const att = state.attachment;
-  if (!c || (!text && !att) || text.length > MAX_CHARS) return;
+  if (!c || (!text && !att) || text.length > MAX_CHARS || postingLocked(c)) return;
 
   els.input.value = '';
   autosize();
@@ -1569,9 +1583,11 @@ async function transmit(c, payload) {
 }
 
 // Conversations this device can send cover traffic in right now.
+// Skipped while one needs a rotation or a re-key: a cover message must never be the
+// thing that commits to a group, or the commit would give it away and change the group.
 function coverCandidates() {
-  return [...state.conversations.values()].filter((c) => (c.protocol === 'mls'
-    ? state.mls && Mls.haveGroup(c)
+  return [...state.conversations.values()].filter((c) => !c.rotation_required && !c.rotation_due && (c.protocol === 'mls'
+    ? state.mls && Mls.haveGroup(c) && !Mls.needsRekey(c) && !postingLocked(c)
     : !!epochKey(c, c.current_epoch)));
 }
 
@@ -1887,6 +1903,12 @@ function connect() {
   });
   on('device.sync', ({ device }) => { if (device === Mls.deviceInfo()?.row) applySync().catch(() => {}); });
   on('conversation.left', ({ conversation_id: id }) => removeConversation(id));
+  on('community.updated', () => loadCommunities().catch(() => {}));
+  on('community.left', ({ community_id: id }) => {
+    state.communities.delete(id);
+    if (state.openCommunity === id) closeDrawer();
+    renderList();
+  });
   on('typing', onTyping);
   Calls.init({
     self: callSelf,
@@ -1931,6 +1953,7 @@ async function catchUpDevices() {
 
 async function resync() {
   await loadConversations().catch(() => {});
+  loadCommunities().catch(() => {});
   const id = state.activeId;
   if (id === null) return;
   const t = thread(id);
@@ -2176,6 +2199,7 @@ function searchMessages(q, limit = 30) {
   const found = new Map();
   const consider = (id, cid, p, sender) => {
     if (found.has(id) || !state.conversations.has(cid) || !p || isControl(p) || isHidden(p) || p.del) return;
+    if (heldBack(state.conversations.get(cid), { payload: p, sender_name: sender })) return;
     const t = state.threads.get(cid);
     const shown = t?.messages.find((x) => x.id === id);
     if (shown?.deleted || shown?.expired || expired(p)) return;
@@ -2304,10 +2328,233 @@ function openAddPeople(c) {
 }
 
 /* -------------------------------------------------------------------------- */
+/* Communities and channels                                                    */
+/* -------------------------------------------------------------------------- */
+/* The server knows who belongs to a community and with which role. A channel  */
+/* is an MLS group where only the owner and admins post. Posts are sealed, so  */
+/* the server cannot tell who wrote one; every member's browser checks the     */
+/* MLS credential of each post against the admin list and drops the rest.      */
+
+// What anyone in a channel may still send: reactions, and votes on an admin's poll.
+const CHANNEL_OPEN = (p) => !!(p && (p.react || p.vote));
+
+function isChannelAdmin(c, username) {
+  if (!c?.broadcast || username == null) return false;
+  const ids = new Set(c.admins ?? []);
+  return c.members.some((m) => !m.remote && m.username === username && ids.has(m.id));
+}
+
+/**
+ * True for a channel post whose MLS sender is not an owner or admin of the community.
+ * Checked when the post is first decrypted. A post that passes stays shown, so demoting
+ * an admin later does not hide what they posted while they were one. A post that fails
+ * is marked `channelHeld` and kept out of the thread (see heldBack).
+ */
+function refusedInChannel(c, msg) {
+  if (!c?.broadcast || !msg?.payload || CHANNEL_OPEN(msg.payload)) return false;
+  return !isChannelAdmin(c, msg.sender_name);
+}
+
+/**
+ * A held post stays hidden while its sender is not an admin. Someone promoted and posting
+ * at once can reach a browser before the new admin list does; such posts appear when it
+ * arrives (releaseHeld) instead of being lost.
+ */
+const heldBack = (c, msg) => !!msg?.payload?.channelHeld && !isChannelAdmin(c, msg.sender_name);
+
+function releaseHeld(conversationId) {
+  const t = state.threads.get(conversationId);
+  const c = state.conversations.get(conversationId);
+  if (!t?.held.size || !c) return;
+  for (const [id, env] of t.held) {
+    if (heldBack(c, decode(env))) continue;
+    t.held.delete(id);
+    t.ids.delete(id);
+    addEnvelope(env);
+  }
+}
+
+const postingLocked = (c) => !!c?.broadcast && !isChannelAdmin(c, me.username);
+
+/** Members read a channel; the composer is shut for them. */
+function renderComposerLock(c) {
+  const locked = postingLocked(c);
+  els.composer.classList.toggle('locked', locked);
+  els.input.disabled = locked;
+  els.input.placeholder = locked ? 'Only the community\'s owner and admins post in this channel.' : 'Write an end-to-end encrypted message…';
+  if (locked) els.send.disabled = true;
+}
+
+function communityTag(c) {
+  const k = c.community_id ? state.communities.get(c.community_id) : null;
+  return k ? h('span', { class: 'row-community' }, k.title) : null;
+}
+
+async function loadCommunities() {
+  const { communities } = await api('/api/communities');
+  state.communities = new Map(communities.map((k) => [k.id, k]));
+  renderList();
+  if (state.activeId !== null) renderHeader();
+  if (state.openCommunity !== null) {
+    if (state.communities.has(state.openCommunity)) openCommunity(state.openCommunity);
+    else closeDrawer();
+  }
+}
+
+const roleOf = (k, userId = me.id) => k.members.find((m) => m.id === userId)?.role ?? null;
+const ROLE_LABEL = { owner: 'Owner', admin: 'Admin', member: 'Member' };
+
+/** The list of my communities, and a way to start one. */
+function openCommunities() {
+  const title = h('input', { class: 'input', id: 'community-title', placeholder: 'Community name, e.g. Hill Runners', maxlength: '64' });
+  const go = h('button', { class: 'btn btn-primary btn-block', type: 'button', id: 'community-create' }, icon('plus'), 'Create community');
+  go.addEventListener('click', async () => {
+    const name = title.value.trim();
+    if (!name) { title.focus(); return; }
+    go.disabled = true;
+    try {
+      const { community } = await api('/api/communities', { method: 'POST', body: { title: name } });
+      state.communities.set(community.id, community);
+      openCommunity(community.id);
+    } catch (e) { toast(e.message); go.disabled = false; }
+  });
+  const rows = [...state.communities.values()].map((k) => h('button', { class: 'member community-row', type: 'button', dataset: { id: k.id }, onclick: () => openCommunity(k.id) },
+    h('span', { class: 'pillar-icon small' }, icon('users')),
+    h('div', { class: 'member-main' },
+      h('strong', {}, k.title),
+      h('span', {}, `${k.members.length} ${k.members.length === 1 ? 'member' : 'members'} · ${k.conversation_ids.length} ${k.conversation_ids.length === 1 ? 'conversation' : 'conversations'} · ${ROLE_LABEL[roleOf(k)] ?? ''}`))));
+  openDrawer('Communities', [
+    h('p', { class: 'fine' }, 'A community gathers people with its groups and channels. Everything inside stays end-to-end encrypted with MLS; the server keeps only who belongs and who may post in channels.'),
+    ...(rows.length ? rows : [h('p', { class: 'muted' }, 'You are not in any community yet.')]),
+    h('div', { class: 'actions' }, title, go),
+  ]);
+}
+
+/** One community: its conversations, its members and what my role lets me do. */
+function openCommunity(id) {
+  const k = state.communities.get(id);
+  if (!k) { openCommunities(); return; }
+  const mine = roleOf(k);
+  const admin = mine === 'owner' || mine === 'admin';
+  const convRows = k.conversation_ids.map((cid) => {
+    const c = state.conversations.get(cid);
+    if (!c) return null;
+    return h('button', { class: 'member', type: 'button', dataset: { cid }, onclick: () => { closeDrawer(); openConversation(cid); } },
+      h('span', { class: 'pillar-icon small' }, icon(c.broadcast ? 'megaphone' : 'users')),
+      h('div', { class: 'member-main' }, h('strong', {}, c.title), h('span', {}, `${c.broadcast ? 'Channel' : 'Group'} · ${c.members.length} members`)));
+  }).filter(Boolean);
+  const memberRow = (m) => {
+    const act = (label, run, danger = false) => h('button', { class: `btn ${danger ? 'btn-danger' : 'btn-ghost'} btn-small`, type: 'button', onclick: async (e) => {
+      const b = e.currentTarget;
+      b.disabled = true;
+      try { if (await run() === false) b.disabled = false; } catch (err) { toast(err.message); b.disabled = false; }
+    } }, label);
+    const isMe = m.id === me.id;
+    const buttons = [];
+    if (mine === 'owner' && m.role !== 'owner') {
+      buttons.push(act(m.role === 'admin' ? 'Make member' : 'Make admin', () => setCommunityRole(k, m, m.role === 'admin' ? 'member' : 'admin')));
+    }
+    if (!isMe && m.role !== 'owner' && admin && (m.role === 'member' || mine === 'owner')) {
+      buttons.push(act('Remove', async () => {
+        if (!confirm(`Remove ${m.display_name} from ${k.title}? They leave all of its groups and channels.`)) return false;
+        await api(`/api/communities/${k.id}/remove`, { method: 'POST', body: { username: m.username } });
+      }, true));
+    }
+    return h('div', { class: 'member', dataset: { username: m.username } },
+      avatar(m.username, m.display_name, 'sm', m.id, state.online.has(m.id)),
+      h('div', { class: 'member-main' }, h('strong', {}, `${m.display_name}${isMe ? ' (you)' : ''}`), h('span', {}, `@${m.username} · ${ROLE_LABEL[m.role] ?? m.role}`)),
+      ...buttons);
+  };
+  const actions = h('div', { class: 'actions' },
+    admin ? h('button', { class: 'btn btn-ghost', type: 'button', id: 'community-new-channel', onclick: () => openNewCommunityConversation(k, true) }, icon('megaphone'), 'New channel') : null,
+    admin ? h('button', { class: 'btn btn-ghost', type: 'button', id: 'community-new-group', onclick: () => openNewCommunityConversation(k, false) }, icon('users'), 'New group') : null,
+    admin ? h('button', { class: 'btn btn-ghost', type: 'button', id: 'community-add', onclick: () => openAddToCommunity(k) }, icon('plus'), 'Add people') : null,
+    mine !== 'owner' ? h('button', { class: 'btn btn-danger', type: 'button', id: 'community-leave', onclick: async () => {
+      if (!confirm(`Leave ${k.title}? You leave all of its groups and channels.`)) return;
+      try { await api(`/api/communities/${k.id}/remove`, { method: 'POST', body: { username: me.username } }); } catch (err) { toast(err.message); }
+    } }, icon('door'), 'Leave community') : null);
+  openDrawer(k.title, [
+    h('p', { class: 'fine' }, `${ROLE_LABEL[mine] ?? ''} · ${k.members.length} ${k.members.length === 1 ? 'member' : 'members'}. Channels are read by everyone in them and written by the owner and admins; each member's browser enforces that against the MLS sender.`),
+    h('h3', { class: 'drawer-sub' }, 'Groups and channels'),
+    ...(convRows.length ? convRows : [h('p', { class: 'muted' }, admin ? 'No conversations yet. Start a channel for announcements, or a group.' : 'You are not in any of its conversations yet.')]),
+    h('h3', { class: 'drawer-sub' }, 'Members'),
+    ...k.members.map(memberRow),
+    actions,
+  ]);
+  state.openCommunity = id;
+}
+
+async function setCommunityRole(k, m, role) {
+  await api(`/api/communities/${k.id}/roles`, { method: 'POST', body: { username: m.username, role } });
+}
+
+/** Add people to the community, then to each of its channels this browser can commit to. */
+function openAddToCommunity(k) {
+  openModal(`Add people to ${k.title}`, [
+    h('p', { class: 'muted' }, 'They join the community and its channels. Groups inside it stay as they are; add them there if you want.'),
+    ...peoplePicker({
+      exclude: k.members.map((m) => m.id),
+      cta: 'Add to community',
+      onDone: async (users) => {
+        await vetRecipients(users);
+        const { community } = await api(`/api/communities/${k.id}/members`, { method: 'POST', body: { usernames: users.map((u) => u.username) } });
+        state.communities.set(community.id, community);
+        let failed = 0;
+        for (const cid of community.conversation_ids) {
+          const c = state.conversations.get(cid);
+          if (!c?.broadcast || c.protocol !== 'mls') continue;
+          const fresh = users.filter((u) => !c.members.some((m) => m.id === u.id));
+          if (!fresh.length) continue;
+          try { await rotate(c, fresh); } catch (e) { failed++; console.warn('channel add failed', cid, e); }
+        }
+        toast(failed ? `Added to the community; ${failed} channel(s) could not be updated yet.` : `Added ${users.length} ${users.length === 1 ? 'person' : 'people'}`, failed ? undefined : 'ok');
+        if (state.openCommunity === k.id || els.drawerTitle.textContent === k.title) openCommunity(k.id);
+      },
+    }),
+  ]);
+}
+
+/** A channel takes every member of the community; a group takes the people picked. */
+function openNewCommunityConversation(k, broadcast) {
+  const title = h('input', { class: 'input', id: 'community-conv-title', placeholder: broadcast ? 'Channel name, e.g. Announcements' : 'Group name', maxlength: '64' });
+  const others = k.members.filter((m) => m.id !== me.id);
+  const boxes = others.map((m) => h('label', { class: 'check-row' }, h('input', { type: 'checkbox', value: m.username, checked: broadcast }), ` ${m.display_name} (@${m.username})`));
+  const go = h('button', { class: 'btn btn-primary btn-block', type: 'button', id: 'community-conv-create' }, icon(broadcast ? 'megaphone' : 'users'), broadcast ? 'Create channel' : 'Create group');
+  go.addEventListener('click', async () => {
+    const name = title.value.trim();
+    const picked = boxes.filter((b) => b.querySelector('input').checked).map((b) => b.querySelector('input').value);
+    if (!name) { title.focus(); return; }
+    if (!picked.length) { toast('Pick at least one person.'); return; }
+    if (!state.mls) { toast('Community conversations need MLS on this device.'); return; }
+    go.disabled = true;
+    try {
+      const users = others.filter((m) => picked.includes(m.username));
+      await vetRecipients(users);
+      const { conversation } = await Mls.create('group', picked, name, { id: k.id, broadcast });
+      upsert(conversation);
+      closeModal();
+      closeDrawer();
+      renderList();
+      await openConversation(conversation.id);
+      loadCommunities().catch(() => {});
+    } catch (e) { toast(e.message); go.disabled = false; }
+  });
+  openModal(broadcast ? `New channel in ${k.title}` : `New group in ${k.title}`, [
+    h('p', { class: 'muted' }, broadcast
+      ? 'Everyone in the channel reads it; only the owner and admins post. People added to the community later join its channels.'
+      : 'Everyone in the group can post. Only members of the community can be in it.'),
+    title,
+    others.length ? h('div', { class: 'check-list' }, ...boxes) : h('p', { class: 'muted' }, 'Add people to the community first.'),
+    go,
+  ]);
+}
+
+/* -------------------------------------------------------------------------- */
 /* Drawers: key details, settings, entropy                                     */
 /* -------------------------------------------------------------------------- */
 
 function openDrawer(title, children) {
+  state.openCommunity = null;
   els.drawerTitle.textContent = title;
   els.drawerBody.replaceChildren(...children);
   els.drawer.classList.add('open');
@@ -2317,6 +2564,7 @@ function openDrawer(title, children) {
 }
 
 function closeDrawer() {
+  state.openCommunity = null;
   state.openThread = null;
   els.drawer.classList.remove('open');
   els.drawer.setAttribute('aria-hidden', 'true');
@@ -2873,6 +3121,7 @@ function wire() {
   els.meButton.addEventListener('click', openSettings);
   els.trustBar.addEventListener('click', openSettings);
   els.newGroup.addEventListener('click', openNewGroup);
+  els.communitiesBtn.addEventListener('click', openCommunities);
   els.drawerClose.addEventListener('click', closeDrawer);
   els.scrim.addEventListener('click', closeDrawer);
   els.modalClose.addEventListener('click', closeModal);
@@ -2905,7 +3154,7 @@ function wire() {
   Scheduled.init(me, state.identity, sendScheduled);
   if (state.mls) await Mls.drainWelcomes().catch(() => []);
   if (state.mls) await applySync().catch(() => {});
-  await Promise.all([loadConversations().catch((e) => toast(e.message)), refreshEntropy(), refreshPresence()]);
+  await Promise.all([loadConversations().catch((e) => toast(e.message)), loadCommunities().catch(() => {}), refreshEntropy(), refreshPresence()]);
   connect();
   runAudit().then(refreshEntropy);
   const match = location.hash.match(/^#c(\d+)$/);

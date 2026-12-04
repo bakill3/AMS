@@ -6,6 +6,7 @@ namespace Deost\Ams\Http;
 
 use Deost\Ams\App;
 use Deost\Ams\Controllers\ApiController;
+use Deost\Ams\Controllers\CommunityController;
 use Deost\Ams\Controllers\AuthController;
 use Deost\Ams\Controllers\ChatController;
 use Deost\Ams\Controllers\FederationController;
@@ -82,6 +83,12 @@ final class Kernel
             ->post('/api/conversations/{id}/read', [ApiController::class, 'read'], $auth)
             ->post('/api/conversations/{id}/typing', [ApiController::class, 'typing'], $auth)
             ->get('/api/calls/ice-servers', [ApiController::class, 'iceServers'], $auth)
+            ->get('/api/communities', [CommunityController::class, 'index'], $auth)
+            ->post('/api/communities', [CommunityController::class, 'create'], $auth)
+            ->get('/api/communities/{id}', [CommunityController::class, 'show'], $auth)
+            ->post('/api/communities/{id}/members', [CommunityController::class, 'addMembers'], $auth)
+            ->post('/api/communities/{id}/roles', [CommunityController::class, 'setRole'], $auth)
+            ->post('/api/communities/{id}/remove', [CommunityController::class, 'removeMember'], $auth)
             ->post('/api/conversations/{id}/attachments/{attachment}', [ApiController::class, 'upload'], $auth)
             ->get('/api/attachments/{attachment}', [ApiController::class, 'download'], $auth)
             ->get('/api/passkeys', [ApiController::class, 'passkeys'], $auth)

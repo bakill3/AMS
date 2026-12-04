@@ -348,3 +348,32 @@ ALTER TABLE federation_outbox ADD KEY IF NOT EXISTS idx_outbox_stream (from_host
 -- Why a remote member's keys could not be proven against their own log, if they could not.
 ALTER TABLE conversation_remote_members ADD COLUMN IF NOT EXISTS verify_error VARCHAR(255) NULL AFTER verified_at;
 ALTER TABLE conversation_remote_members ADD COLUMN IF NOT EXISTS verify_attempted_at DATETIME(3) NULL AFTER verify_error;
+
+-- Communities: a named set of people with roles, holding MLS groups and broadcast
+-- channels. Membership is metadata the server already sees for each conversation; the
+-- conversations themselves stay end-to-end encrypted.
+CREATE TABLE IF NOT EXISTS communities (
+    id         INT UNSIGNED NOT NULL AUTO_INCREMENT,
+    title      VARCHAR(64)  NOT NULL,
+    created_by INT UNSIGNED NOT NULL,
+    created_at DATETIME(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    PRIMARY KEY (id),
+    CONSTRAINT fk_communities_creator FOREIGN KEY (created_by) REFERENCES users (id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS community_members (
+    community_id INT UNSIGNED NOT NULL,
+    user_id      INT UNSIGNED NOT NULL,
+    role         VARCHAR(8)   NOT NULL DEFAULT 'member',
+    joined_at    DATETIME(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    PRIMARY KEY (community_id, user_id),
+    KEY idx_community_members_user (user_id),
+    CONSTRAINT fk_community_members_community FOREIGN KEY (community_id) REFERENCES communities (id) ON DELETE CASCADE,
+    CONSTRAINT fk_community_members_user FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- A conversation can belong to a community; a broadcast one is a channel where only the
+-- community's owner and admins post (enforced by every member's client, see PROTOCOL §12).
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS community_id INT UNSIGNED NULL AFTER origin_id;
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS broadcast TINYINT(1) NOT NULL DEFAULT 0 AFTER community_id;
+ALTER TABLE conversations ADD KEY IF NOT EXISTS idx_conversations_community (community_id);

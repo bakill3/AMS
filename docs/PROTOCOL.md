@@ -680,7 +680,47 @@ connection, not derived from the MLS epoch; a removed device is cut off by closi
 connections, which relies on the remaining devices running the check above. A mesh
 sends each stream once per peer, which limits group calls to a handful of devices.
 
-## 11. Known limitations
+## 11. Communities and channels
+
+A community groups people and the conversations they share. The server stores who
+belongs and with which role (`owner`, `admin`, `member`), and which conversations are
+filed under the community (`conversations.community_id`). Each conversation is still
+an ordinary MLS group (§8), and its messages are end-to-end encrypted like any other.
+
+Rules the server enforces:
+
+- Only the owner and admins create a conversation in a community, and only as a group
+  whose members all belong to the community.
+- In a community conversation, a commit that adds or removes people must come from an
+  owner or admin, and everyone added must already belong to the community. Dropping
+  stale devices (§8) stays open to every member, so a group never gets stuck with a
+  dead leaf.
+- Adding people to a community is a server-side list change. They join a conversation
+  only when an admin's browser commits them into its MLS group, using the same key
+  packages and transparency checks as adding someone to any group.
+- Removing someone, or someone leaving, takes them out of every conversation of the
+  community at once. Their devices then count as stale, and the next member to send
+  commits them out of each group.
+- The owner cannot be removed and does not leave. Only the owner changes roles and
+  removes admins.
+
+A **channel** is a community conversation with `broadcast` set: only the owner and
+admins post, and everyone else reads. Posts in MLS conversations are sealed (§8), so
+the server does not know who wrote them and cannot enforce this. Every browser does
+instead. The conversation lists the community's admins, and a browser drops any
+channel post whose MLS sender is not one of them. The sender is the username in the
+credential that signed the message (`username/device_id`), which the server does not
+control. Control payloads (reactions, read state) and call signals are not posts and
+are not filtered; calls are not offered in channels. The composer is disabled for
+members who cannot post, but the rule holds even when a member bypasses their own UI.
+The test suite forges such a post from a member's browser and checks that the other
+members drop it.
+
+What the server learns: community names, member lists and roles, and which
+conversations belong to which community. It does not learn conversation content, and
+in a channel it does not learn which admin posted.
+
+## 12. Known limitations
 
 - **Per-message forward secrecy only in MLS conversations.** v3 conversations rotate
   keys per epoch, and an identity key compromise exposes the epoch keys sealed to it.

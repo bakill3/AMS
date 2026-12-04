@@ -15,6 +15,9 @@
                 <button class="entropy-pill" id="entropy-pill" type="button" title="Entropy source">
                     <span class="dot"></span><span class="label">Noise</span>
                 </button>
+                <button class="icon-btn" id="communities-btn" type="button" title="Communities" aria-label="Communities">
+                    <svg viewBox="0 0 24 24"><circle cx="12" cy="7" r="3"/><circle cx="5" cy="10" r="2"/><circle cx="19" cy="10" r="2"/><path d="M7 21v-2a5 5 0 0 1 10 0v2"/><path d="M2 20v-1a3 3 0 0 1 3-3"/><path d="M22 20v-1a3 3 0 0 0-3-3"/></svg>
+                </button>
                 <button class="icon-btn" id="new-group" type="button" title="New group" aria-label="New group">
                     <svg viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M19 8v6M22 11h-6"/></svg>
                 </button>

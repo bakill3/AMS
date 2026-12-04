@@ -200,8 +200,11 @@ async function claim(usernames, target = suite()) {
 
 const groupIdFor = () => C.hex(C.random(16));
 
-/** Start an MLS conversation. Server allocates the conversation; we build the group. */
-export async function create(kind, usernames, title) {
+/**
+ * Start an MLS conversation. Server allocates the conversation; we build the group.
+ * `community` ({id, broadcast}) files it under a community, as a group or a channel.
+ */
+export async function create(kind, usernames, title, community = null) {
   const packages = await claim(usernames);
   const groupId = groupIdFor();
   client.createGroupWith(groupId, suite());
@@ -210,7 +213,8 @@ export async function create(kind, usernames, title) {
   try {
     const result = await api('/api/mls/conversations', {
       method: 'POST',
-      body: { device_id: device.device_id, kind, usernames, title, group_id: groupId, commit, welcome, welcome_to: welcomeTo },
+      body: { device_id: device.device_id, kind, usernames, title, group_id: groupId, commit, welcome, welcome_to: welcomeTo,
+        ...(community ? { community_id: community.id, broadcast: community.broadcast === true } : {}) },
     });
     client.mergePendingCommit(groupId);
     persist();

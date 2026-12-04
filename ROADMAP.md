@@ -45,6 +45,9 @@ been independently audited.
 - Privacy relay for sealed-sender posts: a one-file relay anyone can run,
   requests and answers sealed with libsodium boxes, the server's gate key signed
   by the transparency log, relays allow-listed in the page's CSP.
+- Communities and channels: a community groups people and conversations, and
+  in a channel only the owner and admins post. Posts are sealed, so every
+  member's browser checks the MLS sender against the admin list itself.
 - Zero-knowledge accounts, passkeys with WebAuthn PRF, encrypted attachments,
   fixed-size padding, cover traffic (opt in, per browser).
 - CI: PHPUnit on PHP 8.2 to 8.4, PHPStan level 8, Rust tests and wasm build on
@@ -68,7 +71,7 @@ been independently audited.
 - Anonymous delivery queues; relaying of fetches as well as posts.
 - Moving a conversation's hosting server, membership changes from any server,
   and identity portability.
-- Messaging: folders, communities and channels;
+- Messaging: folders;
   resumable large file transfers and encrypted backups.
 - On-device AI (summaries, search, translation) through WebGPU, never sending
   content to an external service by default.
