@@ -1078,12 +1078,10 @@ await step('a remote address resolves to keys proven by the other transparency l
   if (err) throw new Error('lookup failed: ' + await err.textContent());
   await alice.page.click(`#search-results .row:has(.row-sub:text-is("@bob@${peer}"))`);
   await alice.page.waitForSelector('.drawer #remote-fp', { timeout: 15000 });
-  // Bob on the peer is a different account from bob here; federation.mjs compares this
-  // number with the one bob's own browser computes on his server.
+  // Bob on the peer is a different account from bob here, with no device until he signs
+  // in there; federation.mjs does that and checks his devices and this number.
   const fp = await alice.page.textContent('#remote-fp');
   if (!/^([0-9a-f]{4} ){3}[0-9a-f]{4}/.test(fp)) throw new Error(`no fingerprint shown: ${fp}`);
-  const devices = await alice.page.locator('.drawer .members .member').count();
-  if (devices < 1) throw new Error('no devices shown for the remote user');
   await alice.page.screenshot({ path: `${OUT}/federation.png` });
   await alice.page.keyboard.press('Escape');
   await alice.page.fill('#search', '');
