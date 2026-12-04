@@ -1,8 +1,8 @@
 name: CI
 
 on:
+  # Every branch, so work is tested before it is merged.
   push:
-    branches: [main, develop]
   pull_request:
   workflow_dispatch:
 
