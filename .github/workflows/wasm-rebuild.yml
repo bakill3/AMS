@@ -1,0 +1,29 @@
+name: Rebuild wasm
+
+# Push a branch named wasm-rebuild/<anything> after changing core/. This job builds the
+# module in the same pinned container as the CI check and commits it back to that
+# branch, so the committed binary never depends on the machine of whoever changed core/.
+on:
+  push:
+    branches: ['wasm-rebuild/**']
+
+permissions:
+  contents: write
+
+jobs:
+  rebuild:
+    runs-on: ubuntu-latest
+    container: rust:1.100.0-slim-bookworm@sha256:bb875b0f8ce726053e259034848c471840e96bfe591fd52556178ae9a05e6126
+    steps:
+      - run: apt-get update -qq && apt-get install -y -qq git >/dev/null
+      - uses: actions/checkout@v4
+      - name: Build and commit if the module changed
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          sh core/build-wasm.sh public/assets/core
+          if git diff --quiet -- public/assets/core; then echo "already up to date"; exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add public/assets/core
+          git commit -m "build(wasm): rebuild public/assets/core in the pinned container"
+          git push
