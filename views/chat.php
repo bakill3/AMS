@@ -96,6 +96,7 @@
             </div>
 
             <div class="pin-bar" id="pin-bar" hidden></div>
+            <div class="scheduled-bar" id="scheduled-bar" hidden></div>
 
             <div class="messages" id="messages" role="log" aria-live="polite"></div>
 

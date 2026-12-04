@@ -192,6 +192,12 @@ nothing is a root, and every reply whose chain of `reply.id` leads back to it be
 its thread (the chain is followed at most 64 steps). Replying in the thread panel quotes
 the newest message in the thread, so older clients see ordinary quoted replies.
 
+**Scheduled messages** never reach the server early. The browser keeps them in a queue
+encrypted under a key derived from the identity (domain `ams:scheduled:v1:`), and the
+tab sends each one as an ordinary message when its time comes; a Web Lock keeps two tabs
+from sending the same item. The cost is that nothing is sent while every tab of the
+account is closed: a message due then goes out the next time a tab is open.
+
 **Search** runs in the browser over messages this device has decrypted: the threads open
 in the tab and the plaintext kept for MLS history (§8), which stays encrypted at rest and
 is decrypted entry by entry in memory while searching. The query is never sent. Typing a

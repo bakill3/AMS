@@ -8,6 +8,7 @@ import * as Mls from './mls.js';
 import * as Cover from './cover.js';
 import * as Relay from './relay.js';
 import * as Calls from './calls.js';
+import * as Scheduled from './scheduled.js';
 import { api, apiBytes, setCsrf } from './api.js';
 import {
   $, h, icon, avatar, toast, debounce, timeFmt, dateTimeFmt, shortTime, dayLabel, number, bytes, fpFormat, scramble,
@@ -58,7 +59,7 @@ const els = Object.fromEntries(Object.entries({
   peerAvatar: '#peer-avatar', peerName: '#peer-name', peerStatus: '#peer-status', keyChip: '#key-chip', cipherToggle: '#cipher-toggle',
   cipherBanner: '#cipher-banner', back: '#back-btn', drawer: '#drawer', drawerTitle: '#drawer-title', drawerBody: '#drawer-body',
   drawerClose: '#drawer-close', scrim: '#scrim', pill: '#entropy-pill', conn: '#conn-status', meAvatar: '#me-avatar', meButton: '#me-button',
-  newGroup: '#new-group', trustBar: '#trust-bar', attachBtn: '#attach-btn', pollBtn: '#poll-btn', pinBar: '#pin-bar', micBtn: '#mic-btn', callVoice: '#call-voice', callVideo: '#call-video', fileInput: '#file-input', tray: '#attach-tray', timerBtn: '#timer-btn',
+  newGroup: '#new-group', trustBar: '#trust-bar', attachBtn: '#attach-btn', pollBtn: '#poll-btn', pinBar: '#pin-bar', scheduledBar: '#scheduled-bar', micBtn: '#mic-btn', callVoice: '#call-voice', callVideo: '#call-video', fileInput: '#file-input', tray: '#attach-tray', timerBtn: '#timer-btn',
   modal: '#modal', modalTitle: '#modal-title', modalBody: '#modal-body', modalClose: '#modal-close',
   unlock: '#unlock', unlockForm: '#unlock-form', unlockError: '#unlock-error', unlockPasskey: '#unlock-passkey', logout: '#logout-form',
 }).map(([k, sel]) => [k, $(sel)]));
@@ -745,6 +746,7 @@ async function refreshConversation(id) {
 
 function removeConversation(id) {
   state.conversations.delete(id);
+  Scheduled.forgetConversation(id);
   Calls.reconcile(id);
   if (state.activeId === id) closeThread();
   renderList();
@@ -860,6 +862,7 @@ function renderMessages({ scroll = 'auto' } = {}) {
   const c = current();
   if (!c) return;
   renderPinBar(c);
+  renderScheduled(c);
   if (state.openThread?.cid === c.id && els.drawer.classList.contains('open') && els.drawerTitle.textContent === 'Thread' && !els.drawerBody.querySelector('#thread-input')?.value) renderThread();
   const t = thread(c.id);
   const box = els.messages;
@@ -1074,6 +1077,64 @@ function renderThread() {
   // openDrawer focuses its close button; a live refresh must not move focus at all.
   if (hadInputFocus) els.drawerBody.querySelector('#thread-input')?.focus();
   else if (refocus) refocus.focus();
+}
+
+/**
+ * Send later. The text (and reply, if any) is taken from the composer now, sealed in this
+ * browser, and sent by whichever of this account's tabs is open when the time comes.
+ */
+function openScheduler() {
+  const c = current();
+  const text = els.input.value.trim();
+  if (!c || !text || text.length > MAX_CHARS) return;
+  const pad = (n) => String(n).padStart(2, '0');
+  const local = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  const soon = new Date(Date.now() + 60 * 60_000);
+  const when = h('input', { class: 'input', type: 'datetime-local', id: 'schedule-at', value: local(soon), min: local(new Date(Date.now() + 60_000)) });
+  const go = h('button', { class: 'btn btn-primary btn-block', type: 'button', id: 'schedule-confirm' }, icon('timer'), 'Schedule');
+  go.addEventListener('click', () => {
+    const at = new Date(when.value).getTime();
+    const payload = { v: 2, text };
+    const replyTo = state.replyTo;
+    if (replyTo?.payload?.id) payload.reply = { id: replyTo.payload.id, who: replyTo.sender_id === me.id ? me.display_name : senderName(replyTo), text: (replyTo.payload.text || '').slice(0, 140) };
+    try {
+      Scheduled.add(c.id, at, payload);
+    } catch (e) { toast(e.message); return; }
+    els.input.value = '';
+    state.replyTo = null;
+    renderComposerContext();
+    autosize();
+    updateComposer();
+    closeModal();
+    renderScheduled(c);
+    toast(`Scheduled for ${dateTimeFmt.format(new Date(at))}.`, 'ok');
+  });
+  openModal('Send later', [
+    h('p', { class: 'fine' }, 'The message stays in this browser, encrypted, until then. The server does not see it or the time. It goes out only while AMS is open and unlocked in this browser; otherwise it is sent the next time it is.'),
+    when, go]);
+}
+
+/** The scheduled messages for this conversation, above the thread, each cancellable. */
+function renderScheduled(c) {
+  const items = c ? Scheduled.list(c.id) : [];
+  els.scheduledBar.hidden = !items.length;
+  els.scheduledBar.replaceChildren(...items.map((i) => h('div', { class: 'scheduled-item', dataset: { id: i.id } },
+    icon('timer'),
+    h('span', { class: 'scheduled-text' }, h('strong', {}, dateTimeFmt.format(new Date(i.at))), ` · ${i.payload.text.replace(/\s+/g, ' ').slice(0, 100)}`),
+    h('button', { class: 'btn btn-ghost btn-small', type: 'button', onclick: () => { Scheduled.cancel(i.id); renderScheduled(c); } }, 'Cancel'),
+    h('button', { class: 'btn btn-ghost btn-small', type: 'button', onclick: () => { Scheduled.cancel(i.id); sendScheduled({ ...i, at: Date.now() }).catch((e) => toast(e.message)); } }, 'Send now'))));
+}
+
+/** Called by the queue when an item is due; throws to keep it queued. */
+async function sendScheduled(item) {
+  const c = state.conversations.get(item.cid);
+  if (!c) return; // the conversation is gone; drop the message
+  const payload = { ...item.payload, id: C.hex(C.random(8)), ts: Date.now(), ...(timerOf(c) ? { expires: Date.now() + timerOf(c) * 1000 } : {}) };
+  const { message } = await transmit(c, payload);
+  addEnvelope(message);
+  if (c.protocol === 'mls') retryUndecoded(c.id);
+  if (state.activeId === c.id) renderMessages({ scroll: 'bottom' });
+  renderList();
 }
 
 /** Send a control payload (pin, vote) and apply it locally at once. */
@@ -2748,6 +2809,11 @@ async function unlockFlow() {
 function wire() {
   els.meAvatar.replaceChildren(avatar(me.username, me.display_name, 'sm'));
   els.composer.addEventListener('submit', (e) => { e.preventDefault(); send(); });
+  // Send later: right-click Send (a long press, where the browser maps it to a context
+  // menu), or Ctrl/Cmd+Shift+Enter in the composer.
+  els.send.addEventListener('contextmenu', (e) => { e.preventDefault(); if (!els.send.disabled) openScheduler(); });
+  els.input.addEventListener('keydown', (e) => { if (e.key === 'Enter' && e.shiftKey && (e.ctrlKey || e.metaKey)) { e.preventDefault(); e.stopImmediatePropagation(); openScheduler(); } });
+  els.send.title = 'Send. Right-click, or Ctrl+Shift+Enter, to send later.';
   els.input.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); }
   });
@@ -2829,6 +2895,7 @@ function wire() {
   try { if (localStorage.getItem('ams.cipher') === '1') setCipher(true, false); } catch { /* ignore */ }
   Cover.start({ candidates: coverCandidates, transmit: coverTransmit });
   state.mls = await Mls.init(me, state.identity).catch((e) => { console.warn('MLS init failed', e); return false; });
+  Scheduled.init(me, state.identity, sendScheduled);
   if (state.mls) await Mls.drainWelcomes().catch(() => []);
   if (state.mls) await applySync().catch(() => {});
   await Promise.all([loadConversations().catch((e) => toast(e.message)), refreshEntropy(), refreshPresence()]);

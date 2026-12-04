@@ -17,7 +17,11 @@ const results = []; const errors = [];
 const ok = (n) => { results.push(`PASS ${n}`); console.log(`PASS ${n}`); };
 // Under GitHub Actions a failure is also an annotation, readable from the checks API.
 const fail = (n, e) => { const line = `FAIL ${n}: ${e?.message ?? e}`; results.push(line); console.log(line); if (process.env.GITHUB_ACTIONS) console.log(`::error title=mls::${line.split(String.fromCharCode(10)).join(" | ").slice(0, 900)}`); };
-const step = async (n, fn) => { try { await fn(); ok(n); } catch (e) { fail(n, e); } };
+// A failed step still fails; afterwards every tab dismisses panels it may have left open,
+// so the next step reports its own result instead of a click blocked by a backdrop.
+const tidy = async () => { for (const t of tabs) await t.page.evaluate(() => { document.getElementById('modal').hidden = true; document.getElementById('drawer')?.classList.remove('open'); const s = document.getElementById('scrim'); if (s) s.hidden = true; }).catch(() => {}); };
+const tabs = [];
+const step = async (n, fn) => { try { await fn(); ok(n); } catch (e) { fail(n, e); await tidy(); } };
 async function session(label) {
   const ctx = await browser.newContext({ viewport: { width: 1280, height: 820 }, colorScheme: 'dark', permissions: ['microphone'] });
   const page = await ctx.newPage();
@@ -25,7 +29,9 @@ async function session(label) {
   page.on('console', (m) => { if (m.type() === 'error' || m.type() === 'warning') { errors.push(`${label} console.${m.type()}: ${m.text()}`); console.log(`[${label}] ${m.text()}`); } });
   // AMS_CPU_THROTTLE=4 slows every tab down like a busy CI runner, to shake out races.
   if (Number(process.env.AMS_CPU_THROTTLE) > 1) await (await ctx.newCDPSession(page)).send('Emulation.setCPUThrottlingRate', { rate: Number(process.env.AMS_CPU_THROTTLE) });
-  return { ctx, page, label };
+  const tab = { ctx, page, label };
+  tabs.push(tab);
+  return tab;
 }
 async function login(s, user) {
   await s.page.goto(`${BASE}/login`);
@@ -337,6 +343,41 @@ await step('a reply starts a thread that members open and continue in a side pan
   await alice.page.waitForSelector(`.drawer.open .thread-item:has-text("third in thread ${suffix}")`, { timeout: 30000 });
   for (const s of [alice, bob, carol]) { await s.page.keyboard.press('Escape'); await s.page.waitForSelector('.drawer.open', { state: 'detached', timeout: 5000 }).catch(() => {}); }
 });
+await step('a scheduled message stays in the browser until its time, then arrives encrypted', async () => {
+  const text = `scheduled ${suffix}`;
+  const posted = [];
+  const watch = (r) => { if (r.method() === 'POST') posted.push(r.postDataBuffer() ?? Buffer.alloc(0)); };
+  alice.page.on('request', watch);
+  try {
+    await alice.page.fill('#composer-input', text);
+    await alice.page.click('#send-btn', { button: 'right' });
+    await alice.page.waitForSelector('#schedule-at', { timeout: 5000 });
+    // A few seconds out; the input works in local minutes, so set the time directly.
+    const at = await alice.page.evaluate(async (t) => {
+      const S = await import('/assets/scheduled.js');
+      const cid = Number(location.hash.match(/#c(\d+)/)[1]);
+      const when = Date.now() + 6000;
+      S.add(cid, when, { v: 2, text: t });
+      return when;
+    }, text);
+    await alice.page.keyboard.press('Escape');
+    await alice.page.evaluate(() => { document.querySelector('#composer-input').value = ''; });
+    await alice.page.click(`#conversation-list .row-name:text-is("${groupName}")`);
+    await alice.page.waitForSelector(`#scheduled-bar:not([hidden]) .scheduled-item:has-text("${text}")`, { timeout: 5000 });
+    // Nothing is on the server before the time, and the queue is not readable at rest.
+    const early = await alice.page.evaluate((t) => Object.values(localStorage).some((v) => v.includes(t)), text);
+    if (early) throw new Error('the scheduled text is readable in localStorage');
+    if (posted.some((b) => b.includes(Buffer.from(text)))) throw new Error('the scheduled text was posted in the clear');
+    const seenEarly = await bob.page.locator(`#messages .bubble:has-text("${text}")`).count();
+    if (seenEarly) throw new Error('bob saw the message before its time');
+    await bob.page.waitForSelector(`#messages .msg.peer .bubble:has-text("${text}")`, { timeout: 40000 });
+    if (Date.now() < at - 1000) throw new Error('sent early');
+    await alice.page.waitForSelector('#scheduled-bar', { state: 'hidden', timeout: 10000 });
+    if (posted.some((b) => b.includes(Buffer.from(text)))) throw new Error('the scheduled text was posted in the clear');
+  } finally {
+    alice.page.off('request', watch);
+  }
+});
 await step('settings lists this device', async () => {
   await bob.page.click('#me-button');
   await bob.page.waitForSelector('.drawer .member strong:has-text("(this one)")', { timeout: 15000 });
@@ -428,8 +469,9 @@ await step('revoking the second device blocks sending until a member removes its
   await carol.page.waitForSelector('#call-incoming', { timeout: 20000 });
   await alice.page.click('#me-button');
   await alice.page.waitForSelector('.drawer .member strong:has-text("(this one)")', { timeout: 15000 });
-  // The list fills in as devices load; wait for the second device's row, not just the first.
-  await alice.page.waitForSelector(`.drawer .member:has-text("${secondId.slice(0, 8)}") button`, { timeout: 15000 }).catch(() => {});
+  // The device list arrives after the drawer opens; wait for the second device's own row
+  // before counting rows.
+  await alice.page.waitForSelector(`.drawer .member:has(.member-main span:has-text("${secondId.slice(0, 8)}")) button`, { timeout: 15000 });
   alice.page.once('dialog', (d) => d.accept());
   const rows = alice.page.locator('.drawer .member');
   const n = await rows.count();
@@ -441,7 +483,11 @@ await step('revoking the second device blocks sending until a member removes its
       clicked = true;
     }
   }
-  if (!clicked) throw new Error('second device not listed for revocation');
+  if (!clicked) {
+    const listed = await alice.page.evaluate(async () => (await (await fetch('/api/devices')).json()).devices.map((d) => `${d.device_id.slice(0, 8)}${d.revoked_at ? ' revoked' : ''}`));
+    const shown = await rows.allTextContents();
+    throw new Error(`second device ${secondId.slice(0, 8)} not listed for revocation; server lists ${JSON.stringify(listed)}, drawer shows ${JSON.stringify(shown.map((t) => t.slice(0, 40)))}`);
+  }
   await alice.page.keyboard.press('Escape');
   await alice2.page.waitForSelector('#call-panel', { state: 'detached', timeout: 20000 });
   await bob.page.waitForSelector('#call-panel', { state: 'detached', timeout: 20000 });

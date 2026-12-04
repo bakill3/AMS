@@ -35,6 +35,7 @@ safety depends on it; use [Signal](https://signal.org) for that.
 | A replayed, delayed or forged call signal | ✅ | Signals count only when MLS just decrypted them, from a current, non-revoked member, and carry the sender's clock inside the encrypted payload: anything over two minutes off is ignored. |
 | A removed member or revoked device staying in a call | ✅ | Every device closes its connection to a device that leaves the group or is revoked, and a revoked device ends its own call. |
 | A call partner learning your IP address | ⚠️ opt-in | Calls connect browser to browser. The "Hide my address in calls" setting forces the server's TURN relay, if it runs one. |
+| The server reading scheduled messages early | ✅ | They wait in the browser, encrypted under a key derived from the identity, and are sent only when due. A message is not sent while no tab of the account is open. |
 | Metadata (who talks to whom, when) | ❌ | Membership is visible to the server. Timing is blurred only when a user turns on cover traffic. |
 
 The full construction is specified in [docs/PROTOCOL.md](docs/PROTOCOL.md).

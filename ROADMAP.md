@@ -68,7 +68,7 @@ been independently audited.
 - Anonymous delivery queues; relaying of fetches as well as posts.
 - Moving a conversation's hosting server, membership changes from any server,
   and identity portability.
-- Messaging: scheduled messages, folders, communities and channels;
+- Messaging: folders, communities and channels;
   resumable large file transfers and encrypted backups.
 - On-device AI (summaries, search, translation) through WebGPU, never sending
   content to an external service by default.
