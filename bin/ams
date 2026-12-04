@@ -127,7 +127,11 @@ switch ($command) {
             }
         }
         $federated = $app->federatedConversations();
+        // Touched on every pass, so a container health check can tell a live worker
+        // from a hung one without the worker serving HTTP.
+        $heartbeat = sys_get_temp_dir() . '/ams-federation.alive';
         do {
+            @touch($heartbeat);
             try {
                 $stats = $federated->deliverOutbox(500);
                 if ($stats['sent'] + $stats['failed'] + $stats['dropped'] > 0 || $every === 0) {

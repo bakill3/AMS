@@ -76,6 +76,14 @@ services:
   federation:
     image: ams:latest
     command: ["php", "bin/ams", "federation:deliver", "--every=2"]
+    healthcheck:
+      # The image's check calls Apache, which a worker does not run. The worker
+      # touches this file on every pass instead.
+      test: ["CMD", "sh", "-c", "find /tmp/ams-federation.alive -mmin -1 | grep -q ."]
+      interval: 10s
+      timeout: 3s
+      start_period: 20s
+      retries: 5
     environment:
       <<: *app-env
     depends_on:
@@ -87,6 +95,14 @@ services:
   peer-federation:
     image: ams:latest
     command: ["php", "bin/ams", "federation:deliver", "--every=2"]
+    healthcheck:
+      # The image's check calls Apache, which a worker does not run. The worker
+      # touches this file on every pass instead.
+      test: ["CMD", "sh", "-c", "find /tmp/ams-federation.alive -mmin -1 | grep -q ."]
+      interval: 10s
+      timeout: 3s
+      start_period: 20s
+      retries: 5
     environment:
       <<: *app-env
       AMS_HOST: peer
