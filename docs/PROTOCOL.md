@@ -382,8 +382,14 @@ does not verify, and one whose version is lower than the version stored in
 `localStorage` from an earlier visit; in each case it keeps the last good policy, or
 the build default if it has none. A refused policy is shown in the MLS inspector. So a
 server, or anyone in front of it, cannot roll a browser back to a policy older than one
-it has seen. The server holds the log key, though, so it can sign a newer version that
-is weaker; browsers accept any newer version with a valid signature.
+it has seen. The server holds the log key, so the version check alone would not stop it
+from signing a newer, weaker policy. Browsers therefore also apply a fixed floor: a
+policy is refused if it allows any suite other than the two hybrid ones
+(`MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519` and
+`MLS_128_MLKEM768X25519_AES256GCM_SHA384_Ed25519`). The same check discards a stored
+policy that falls below the floor, and a group found on a weaker suite is re-keyed onto
+the preferred one before the next send. The server can still choose between the two
+hybrid suites.
 
 **Key packages.** Each device publishes MLS KeyPackages on the preferred suite, 20 at
 a time, topped up when fewer than 10 remain. A device that finds the preferred suite
@@ -866,9 +872,10 @@ settings, and it is offered only when the server has the models installed.
   a key package it made itself gets a leaf in the group, and with it the messages,
   until someone notices. The MLS inspector marks such a leaf as not in the
   transparency log, but nothing blocks the add or warns outside the inspector.
-- **The ciphersuite policy can be weakened by the server.** Browsers refuse rollback
-  to an older policy version, but the policy is signed with the log key the server
-  holds, so a newer version that prefers a classical suite is accepted.
+- **The ciphersuite floor ships with the code.** Browsers refuse any policy that allows
+  a suite weaker than hybrid ML-KEM-768 + X25519, but the floor is part of the
+  JavaScript the server serves, so a server that serves modified code can remove it
+  (see "Web delivery" above).
 - **Offline password guessing.** A database copy lets an attacker test passwords
   against the stored hash at Argon2id cost (64 MiB, 2 passes per guess). Long
   passphrases or passkeys are the defence.

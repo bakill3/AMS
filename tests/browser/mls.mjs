@@ -889,6 +889,7 @@ await step('cover traffic adds stored rows that nobody sees as messages', async 
 // and a group on a suite the policy no longer allows is re-keyed before the next send.
 const X25519_ONLY = 'MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519';
 const HYBRID = 'MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519';
+const HYBRID_256 = 'MLS_128_MLKEM768X25519_AES256GCM_SHA384_Ed25519';
 const groupConvId = await alice.page.evaluate((name) => Number([...document.querySelectorAll('#conversation-list .row')].find((r) => r.querySelector('.row-name')?.textContent === name)?.dataset.id ?? location.hash.match(/#c(\d+)/)?.[1]), groupName);
 const reopen = async (s, expectSuite) => {
   // Same tab, so the unlocked identity is still in sessionStorage; the MLS core and the
@@ -930,11 +931,11 @@ await step('the ciphersuite policy is signed by the log key and a tampered one i
   if (shown.suite !== r.preferred || !shown.status.includes('Preferred')) throw new Error('inspector does not show the preferred suite: ' + JSON.stringify(shown));
 });
 await step('a deprecated suite re-keys the group before the next send, and back again', async () => {
-  // Pretend every tab has already seen a newer policy that only allows the classical suite.
-  const fake = { allowed: [X25519_ONLY], preferred: X25519_ONLY, deprecated: [HYBRID], version: 99 };
+  // Pretend every tab has already seen a newer policy that moves to the other hybrid suite.
+  const fake = { allowed: [HYBRID_256], preferred: HYBRID_256, deprecated: [HYBRID], version: 99 };
   for (const s of [alice, bob, carol]) {
     await s.page.evaluate((p) => localStorage.setItem('ams.mls.policy', JSON.stringify(p)), fake);
-    await reopen(s, X25519_ONLY);
+    await reopen(s, HYBRID_256);
   }
   const problem = await bob.page.evaluate(async () => (await import('/assets/mls.js')).policyInfo()?.problem ?? null);
   if (!problem || !problem.includes('older')) throw new Error('the server\'s older policy was not refused: ' + problem);
@@ -963,7 +964,7 @@ await step('a deprecated suite re-keys the group before the next send, and back 
   const second = await alice.page.evaluate(async (id) => (await (await fetch(`/api/conversations/${id}`)).json()).conversation.group_id, groupConvId);
   if (second === first) throw new Error('the group was not re-keyed');
   shown = await suiteShown(bob);
-  if (shown.suite !== X25519_ONLY) throw new Error('group is not on the classical suite: ' + JSON.stringify(shown));
+  if (shown.suite !== HYBRID_256) throw new Error('group is not on the new suite: ' + JSON.stringify(shown));
   // Forget the pretend policy: the real one takes over and the group moves back to hybrid.
   for (const s of [alice, bob, carol]) {
     await s.page.evaluate(() => localStorage.removeItem('ams.mls.policy'));
@@ -981,6 +982,23 @@ await step('a deprecated suite re-keys the group before the next send, and back 
     await s.page.waitForSelector(`#messages .msg .bubble:has-text("mls hello ${suffix}")`, { timeout: 15000 });
   }
   await bob.page.screenshot({ path: `${OUT}/mls-rekey.png` });
+});
+await step('a policy that drops to classical key exchange is refused', async () => {
+  // A newer, validly versioned policy that only allows the classical suite: what a
+  // server holding the log key could sign. The browser's floor must refuse it.
+  // Planted as if this tab had already accepted it, then the page is loaded again.
+  const fake = { allowed: [X25519_ONLY], preferred: X25519_ONLY, deprecated: [HYBRID], version: 999 };
+  await bob.page.evaluate((p) => localStorage.setItem('ams.mls.policy', JSON.stringify(p)), fake);
+  await reopen(bob, HYBRID);
+  const r = await bob.page.evaluate(async (classical) => {
+    const Mls = await import('/assets/mls.js');
+    return { info: Mls.policyInfo(), status: Mls.suiteStatus(classical), stored: JSON.parse(localStorage.getItem('ams.mls.policy') || 'null') };
+  }, X25519_ONLY);
+  if (!r.info || r.info.preferred !== HYBRID || r.info.allowed.includes(X25519_ONLY)) throw new Error('a classical-only policy was accepted: ' + JSON.stringify(r));
+  if (r.status === 'preferred' || r.status === 'allowed') throw new Error('the classical suite is still usable: ' + JSON.stringify(r));
+  if (r.stored?.version === 999) throw new Error('the refused policy is still pinned: ' + JSON.stringify(r.stored));
+  const shown = await suiteShown(bob);
+  if (shown.suite !== HYBRID) throw new Error('group left the hybrid suite: ' + JSON.stringify(shown));
 });
 
 // Replies, reactions, edits and deletions travel inside the encrypted payload. The

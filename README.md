@@ -85,7 +85,7 @@ Everything listed here is in the code and covered by tests that run in CI, with 
 
 **If the password is lost.** A recovery code, created in Settings and shown once, wraps the keys in the browser. Proving it sets a new password and changes nothing else: same keys, same devices, same passkeys, same safety number. The server holds a hash and a ciphertext it cannot open.
 
-**Which suite.** The server signs a versioned list of allowed, preferred and deprecated MLS ciphersuites with its log key. Browsers refuse a version older than one they have seen, publish key packages on the preferred suite, and re-key a group on a deprecated suite before the next message. The server holds that key, so it can still sign a newer list that prefers a weaker suite; the inspector shows which suite each group uses. Three suites are compiled in; the hybrid ML-KEM-768 + X25519 one with AES-128-GCM is the default.
+**Which suite.** The server signs a versioned list of allowed, preferred and deprecated MLS ciphersuites with its log key. Browsers refuse a version older than one they have seen, publish key packages on the preferred suite, and re-key a group on a deprecated suite before the next message. The server holds that key, so browsers also apply a fixed floor: they refuse any policy that allows a suite weaker than hybrid ML-KEM-768 + X25519. The inspector shows which suite each group uses. Three suites are compiled in; the hybrid ML-KEM-768 + X25519 one with AES-128-GCM is the default.
 
 </details>
 
@@ -234,7 +234,7 @@ tests/                    PHPUnit (unit, integration, adversarial) · Playwright
 | Server swapping in a fake key or device | Detectable. Transparency log with witnesses, device bindings, safety numbers; the inspector flags an unlogged leaf. |
 | Weak or dishonest randomness provider | Protected for v3 keys. Signed batches are verified, unsigned ones never enter the ledger, browser randomness is always mixed in. MLS keys come from the browser CSPRNG. |
 | Recorded traffic read by a future quantum computer | Protected for MLS conversations (ML-KEM-768 + X25519). Not for v3. Authentication is classical in both. |
-| Server pushing a weaker MLS ciphersuite | Partly. Browsers refuse an older signed policy, but the server can sign a newer one that prefers a weaker suite. The inspector shows the suite each group runs on. |
+| Server pushing a weaker MLS ciphersuite | Protected. Browsers refuse an older signed policy and any policy that allows a suite weaker than hybrid ML-KEM-768 + X25519. A server serving modified JavaScript could remove that check. |
 | Past messages after a stolen key | Protected in MLS (per-message keys). Not in v3. |
 | Server learning who wrote a message | Protected in MLS (sealed sender). Not in v3. The poster's IP is visible on the clear web unless the post goes through a privacy relay or Tor. |
 | Server learning who you look up | Partly. One of 256 hash buckets, not the name. Thin on a small deployment. |
