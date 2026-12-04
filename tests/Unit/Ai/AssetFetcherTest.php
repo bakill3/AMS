@@ -84,6 +84,31 @@ final class AssetFetcherTest extends TestCase
         $this->fetcher()->install($manifest);
     }
 
+    public function testFindsEntriesAfterOthersAndWithLongNames(): void
+    {
+        $long = 'package/' . str_repeat('deep/', 25) . 'model.bin';
+        $bytes = random_bytes(70000);
+        $archive = new PharData($this->dir . '/big.tar');
+        $archive->addFromString('package/dist/skip.bin', random_bytes(5000));
+        $archive->addFromString($long, $bytes);
+        $archive->compress(\Phar::GZ);
+        $this->served['https://registry.test/big.tgz'] = (string) file_get_contents($this->dir . '/big.tar.gz');
+
+        $manifest = $this->manifest();
+        $manifest['sources'][] = ['url' => 'https://registry.test/big.tgz', 'extract' => [
+            $long => ['to' => 'model.bin', 'sha256' => hash('sha256', $bytes), 'size' => strlen($bytes)],
+        ]];
+        $this->fetcher()->install($manifest);
+        $this->assertSame($bytes, file_get_contents($this->dir . '/out/model.bin'));
+    }
+
+    public function testTruncatedArchiveFails(): void
+    {
+        $this->served['https://registry.test/pkg.tgz'] = (string) gzencode(substr((string) gzdecode($this->tgz), 0, 520));
+        $this->expectExceptionMessage('truncated');
+        $this->fetcher()->install($this->manifest());
+    }
+
     private function fetcher(): AssetFetcher
     {
         return new AssetFetcher($this->dir . '/out', function (string $url, string $to): void {

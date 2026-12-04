@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace Deost\Ams\Ai;
 
-use PharData;
 use RuntimeException;
 
 /**
@@ -46,7 +45,7 @@ final class AssetFetcher
                 continue;
             }
             $say('fetching ' . $url);
-            $tmp = $this->tempFile(isset($source['extract']) ? '.tgz' : '');
+            $tmp = $this->tempFile();
             try {
                 ($this->download)($url, $tmp);
                 foreach ($missing as $entry => $file) {
@@ -93,14 +92,72 @@ final class AssetFetcher
         }
     }
 
+    /**
+     * One file out of a gzipped tar, read as a stream. Only that file is held in memory, so
+     * a package far larger than PHP's memory limit still works (PharData inflates it all).
+     */
     private function entry(string $tarball, string $entry): string
     {
-        $archive = new PharData($tarball);
-        if (!isset($archive[$entry])) {
-            throw new RuntimeException($entry . ' is missing from the downloaded package');
+        $in = fopen('compress.zlib://' . $tarball, 'rb');
+        if ($in === false) {
+            throw new RuntimeException('cannot open the downloaded package');
+        }
+        try {
+            $longName = null;
+            while (($header = $this->read($in, 512, true)) !== null && trim($header, "\0") !== '') {
+                $size = (int) octdec(trim(substr($header, 124, 12), " \0"));
+                $blocks = (int) ceil($size / 512) * 512;
+                $type = $header[156];
+                $name = $longName ?? $this->headerName($header);
+                $longName = null;
+                if ($type === 'x' || $type === 'L') {
+                    // A pax or GNU header carrying the next entry's full name.
+                    $data = substr((string) $this->read($in, $blocks), 0, $size);
+                    $longName = $type === 'L' ? rtrim($data, "\0")
+                        : (preg_match('/^\d+ path=(.*)$/m', $data, $m) === 1 ? $m[1] : null);
+                    continue;
+                }
+                if (($type === '0' || $type === "\0") && $name === $entry) {
+                    return $size === 0 ? '' : (string) $this->read($in, $size);
+                }
+                for ($left = $blocks; $left > 0; $left -= 1 << 20) {
+                    $this->read($in, min($left, 1 << 20));
+                }
+            }
+        } finally {
+            fclose($in);
+        }
+        throw new RuntimeException($entry . ' is missing from the downloaded package');
+    }
+
+    private function headerName(string $header): string
+    {
+        $name = rtrim(substr($header, 0, 100), "\0");
+        $prefix = substr($header, 257, 5) === 'ustar' ? rtrim(substr($header, 345, 155), "\0") : '';
+
+        return $prefix === '' ? $name : $prefix . '/' . $name;
+    }
+
+    /**
+     * Exactly $length bytes, or null at a clean end of stream when $endOk.
+     *
+     * @param resource $in
+     */
+    private function read($in, int $length, bool $endOk = false): ?string
+    {
+        $out = '';
+        while (strlen($out) < $length) {
+            $chunk = fread($in, max(1, $length - strlen($out)));
+            if ($chunk === false || $chunk === '') {
+                if ($out === '' && $endOk) {
+                    return null;
+                }
+                throw new RuntimeException('the downloaded package is truncated');
+            }
+            $out .= $chunk;
         }
 
-        return $archive[$entry]->getContent();
+        return $out;
     }
 
     private function path(string $relative): string
@@ -112,18 +169,13 @@ final class AssetFetcher
         return rtrim($this->target, '/') . '/' . $relative;
     }
 
-    private function tempFile(string $suffix): string
+    private function tempFile(): string
     {
-        $base = tempnam(sys_get_temp_dir(), 'ams-ai');
-        if ($base === false) {
+        $path = tempnam(sys_get_temp_dir(), 'ams-ai');
+        if ($path === false) {
             throw new RuntimeException('cannot create a temporary file');
         }
-        if ($suffix === '') {
-            return $base;
-        }
-        // PharData picks the format from the file name.
-        @unlink($base);
 
-        return $base . $suffix;
+        return $path;
     }
 }
