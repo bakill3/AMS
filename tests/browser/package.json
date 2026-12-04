@@ -3,7 +3,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node epoch-keys.mjs && node mls.mjs && node federation.mjs"
+    "test": "node epoch-keys.mjs && node mls.mjs && node federation.mjs",
+    "stress": "node stress-second-device.mjs"
   },
   "devDependencies": {
     "playwright": "^1.49.1"

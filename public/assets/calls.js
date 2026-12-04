@@ -15,7 +15,10 @@
 import { h, icon } from './dom.js';
 
 export const MAX_PEERS = 7; // eight devices in one call
-const FRESH_MS = 120_000; // signals older than this are history, not a call to answer
+// A signal is acted on only if the time its sender wrote inside it is this close to
+// ours. The server cannot change that time, so it cannot hold a ring back and deliver
+// it later, and devices whose clocks are further apart than this cannot call.
+const FRESH_MS = 120_000;
 const GATHER_MS = 4000;
 const MAX_SDP = 60_000;
 const RING_MS = 45_000; // unanswered rings stop after this
@@ -35,9 +38,14 @@ const live = new Map(); // call id -> set of device handles in it
  *   name(handle, conversationId) -> display name,
  *   title(conversationId) -> conversation name,
  *   direct(conversationId) -> true for a one-to-one conversation,
+ *   members(conversationId) -> Set of MLS credentials of devices that may be in a call
+ *     (leaves of the current tree, minus devices revoked or no longer members),
  *   toast(text, kind?)
  * }
  */
+// Every signal carries the sender's clock; MLS authenticates it with the rest.
+const signal = (cid, call) => hooks.send(cid, { ...call, at: Date.now() });
+
 export function init(h0) {
   hooks = h0;
   addEventListener('pagehide', () => { if (active) leave(false); });
@@ -61,18 +69,20 @@ function track(id, op, from) {
 
 /**
  * Feed a decrypted call payload. `from` is the sender's MLS credential (this device's
- * own for what it sent), or null when unknown, as for history kept from before a reload.
- * `streamed` marks a message that just arrived on the event stream; anything else is
- * only acted on while it is recent.
+ * own for what it sent), or null when unknown, as for history kept from before a reload
+ * or a message the server delivers again: only a fresh MLS decryption names a sender.
  */
-export function receive(conversationId, msg, from, streamed) {
+export function receive(conversationId, msg, from) {
   const call = msg.payload?.call;
   if (!hooks || !call || !from || seen.has(msg.id)) return;
   seen.add(msg.id);
   if (typeof call.id !== 'string' || !/^[0-9a-f]{32}$/.test(call.id) || !OPS.has(call.op)) return;
   track(call.id, call.op, from);
   if (from === hooks.self()) return;
-  if (!streamed && !(Date.now() - Date.parse(msg.created_at) < FRESH_MS)) return;
+  if (!(typeof call.at === 'number' && Math.abs(Date.now() - call.at) < FRESH_MS)) return;
+  // MLS proves which leaf sent this; a leaf that is about to be removed (its device was
+  // revoked, or its owner left) is no longer someone to talk to.
+  if (!hooks.members(conversationId).has(from)) return;
   const mineElsewhere = userOf(from) === userOf(hooks.self());
   const forMe = call.to === hooks.self();
 
@@ -120,6 +130,28 @@ export function receive(conversationId, msg, from, streamed) {
   }
 }
 
+/**
+ * Re-check a call against the conversation after its membership changed. Each pair of
+ * devices has its own DTLS keys, so closing a removed device's connection is enough:
+ * it never held the keys of the connections between the others.
+ */
+export function reconcile(cid) {
+  if (incoming?.cid === cid && !hooks.members(cid).has(incoming.from)) { incoming = null; render(); }
+  if (active?.cid !== cid) return;
+  const members = hooks.members(cid);
+  if (!members.has(hooks.self())) return end('You are no longer in this conversation, so the call ended.');
+  for (const handle of [...active.peers.keys()]) {
+    if (!members.has(handle)) drop(handle, `${hooks.name(handle, cid)} was removed from the call`);
+  }
+  if (active.hadPeer && active.peers.size === 0) end('Call ended');
+}
+
+/** End everything at once, for example when this device is revoked. */
+export function endAll(message) {
+  incoming = null;
+  if (active) end(message); else render();
+}
+
 async function media(video) {
   try {
     return await navigator.mediaDevices.getUserMedia({ audio: true, video });
@@ -141,7 +173,7 @@ export async function start(cid, video) {
   try {
     active.local = await media(video);
     render();
-    const seq = await hooks.send(cid, { id, op: 'ring', video });
+    const seq = await signal(cid, { id, op: 'ring', video });
     joined(seq);
     active.noAnswer = setTimeout(() => {
       if (active?.id === id && !active.hadPeer && active.peers.size === 0) { leave(true); hooks.toast('No answer'); }
@@ -171,7 +203,7 @@ async function enter(id, cid, video) {
   try {
     active.local = await media(video);
     render();
-    const seq = await hooks.send(cid, { id, op: 'join' });
+    const seq = await signal(cid, { id, op: 'join' });
     joined(seq);
   } catch (e) {
     end();
@@ -184,7 +216,7 @@ export function decline() {
   const { id, cid, from } = incoming;
   incoming = null;
   render();
-  hooks.send(cid, { id, op: 'decline', to: from }).catch(() => {});
+  signal(cid, { id, op: 'decline', to: from }).catch(() => {});
 }
 
 // Our join has a server id now: offer to anyone who joined after us while it was in flight.
@@ -198,7 +230,7 @@ function leave(notify = true) {
   if (!active) return;
   const { id, cid } = active;
   end();
-  if (notify) hooks.send(cid, { id, op: 'leave' }).catch(() => {});
+  if (notify) signal(cid, { id, op: 'leave' }).catch(() => {});
 }
 export const hangUp = () => leave(true);
 
@@ -260,13 +292,26 @@ async function peer(handle) {
   });
   pc.addEventListener('connectionstatechange', () => {
     p.state = pc.connectionState;
-    if (p.state === 'connected' && active) active.hadPeer = true;
+    if (p.state === 'connected' && active) { active.hadPeer = true; route(p); }
     if (p.state === 'failed') drop(handle, `Lost the connection to ${hooks.name(handle, active?.cid)}`);
     else render();
   });
   active.peers.set(handle, p);
   render();
   return p;
+}
+
+// Whether the connection runs through the TURN relay, read from the selected candidate
+// pair, so the user can see that the relay-only setting took effect.
+async function route(p) {
+  try {
+    const stats = await p.pc.getStats();
+    let pair = null;
+    stats.forEach((s) => { if (s.type === 'transport' && s.selectedCandidatePairId) pair = stats.get(s.selectedCandidatePairId); });
+    if (!pair) stats.forEach((s) => { if (s.type === 'candidate-pair' && s.nominated && s.state === 'succeeded') pair = s; });
+    p.relayed = pair ? stats.get(pair.localCandidateId)?.candidateType === 'relay' : false;
+    render();
+  } catch { /* stats are informational */ }
 }
 
 async function offerTo(handle) {
@@ -279,7 +324,7 @@ async function offerTo(handle) {
     await p.pc.setLocalDescription();
     await gathered(p.pc);
     if (active !== call) return;
-    await hooks.send(call.cid, { id: call.id, op: 'offer', to: handle, sdp: p.pc.localDescription.sdp });
+    await signal(call.cid, { id: call.id, op: 'offer', to: handle, sdp: p.pc.localDescription.sdp });
   } catch (e) {
     drop(handle, `Could not call ${hooks.name(handle, call.cid)}: ${e.message}`);
   }
@@ -295,7 +340,7 @@ async function answer(handle, sdp) {
     await p.pc.setLocalDescription();
     await gathered(p.pc);
     if (active !== call) return;
-    await hooks.send(call.cid, { id: call.id, op: 'answer', to: handle, sdp: p.pc.localDescription.sdp });
+    await signal(call.cid, { id: call.id, op: 'answer', to: handle, sdp: p.pc.localDescription.sdp });
   } catch (e) {
     drop(handle, `Could not answer ${hooks.name(handle, call.cid)}: ${e.message}`);
   }
@@ -391,7 +436,7 @@ function render() {
   if (!active.el) { active.el = h('video', { autoplay: true, playsinline: true, class: 'self' }); }
   if (active.el.srcObject !== active.local) active.el.srcObject = active.local;
   const tiles = [tile(active.el, 'You', active.screen ? 'sharing screen' : active.muted ? 'muted' : 'you', true)];
-  for (const p of active.peers.values()) tiles.push(tile(p.el, hooks.name(p.handle, active.cid), STATE_LABEL[p.state] ?? p.state, false));
+  for (const p of active.peers.values()) tiles.push(tile(p.el, hooks.name(p.handle, active.cid), `${STATE_LABEL[p.state] ?? p.state}${p.state === 'connected' && p.relayed ? ' · via relay' : ''}`, false));
   const status = h('span', { class: 'call-status' });
   panel.replaceChildren(
     h('header', {}, h('strong', {}, hooks.title(active.cid)), status, h('small', { class: 'call-e2ee', title: 'Media is DTLS-SRTP between browsers; the keys were exchanged inside MLS messages.' }, icon('lock'), 'end-to-end encrypted')),

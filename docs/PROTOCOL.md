@@ -420,6 +420,12 @@ current one (409) or an epoch with no key yet (404). The tag is unique per
 conversation, so the same blob cannot be delivered twice. Rate limits for the sealed
 endpoint are per group and per address, since there is no account to charge.
 
+A client that gets 409, or 403 on a sealed post, reloads the conversation and any pending
+commits and seals again once. The 403 case covers a device that loaded the conversation
+just before the commit that added it: its record names the previous epoch while its
+group state is already at the new one, so its first tag was computed for an epoch the
+server is no longer on.
+
 **Privacy relay.** A sealed post still reaches the server from the sender's address.
 A browser that does not want that chooses a relay the server lists (`RELAY_URLS`,
 offered in Settings and added to the page's `connect-src`). The server publishes an
@@ -603,13 +609,22 @@ the conversation, so the fingerprint each browser checks was encrypted to the gr
 authenticated by it. Calls are only offered in MLS conversations.
 
 ```
-call: { id, op: "ring" | "join" | "offer" | "answer" | "leave" | "decline", video?, to?, sdp? }
+call: { id, op: "ring" | "join" | "offer" | "answer" | "leave" | "decline", at, video?, to?, sdp? }
 ```
 
 - `id` is 16 random bytes (hex) chosen by the caller. `to` names one device by its MLS
   credential (`username/device`); offers, answers and declines are meant for that device
   only, and the sender is the credential MLS reports for the message, not anything the
   payload claims.
+- A device acts on a signal only when it has just decrypted it with MLS. A message the
+  server delivers a second time is read from the local history cache, which records no
+  MLS sender, so it is ignored; MLS itself refuses to decrypt the same ciphertext twice.
+- `at` is the sender's clock in milliseconds. A signal more than two minutes away from
+  the receiver's clock is ignored, so the server cannot hold a ring back and deliver it
+  later. Devices whose clocks differ by more than that cannot call each other.
+- The sender must be a leaf of the receiver's current tree and must not be a device the
+  server reports as revoked or as belonging to someone who left (such leaves stay in the
+  tree until a member commits their removal).
 - The caller posts `ring`. A device that answers posts `join`. Among devices in a call,
   the one whose `ring` or `join` has the lower server message id sends the offer, so two
   devices never offer to each other at once. Group calls are a mesh of pairwise
@@ -618,17 +633,27 @@ call: { id, op: "ring" | "join" | "offer" | "answer" | "leave" | "decline", vide
   signal. Both sides open an audio and a video transceiver from the start; muting,
   turning the camera on or off and screen sharing replace tracks and never renegotiate.
 - Signals are stored like any message (padded, sealed sender) and hidden from the
-  thread; only the `ring` shows, as a call row. A signal older than two minutes that
-  arrives from history is not acted on. An unanswered ring stops after 45 seconds.
+  thread; only the `ring` shows, as a call row. An unanswered ring stops after 45
+  seconds.
+- Whenever the conversation changes (a commit, a device revocation, someone leaving),
+  each device re-checks the call: it closes the connection to any device that is no
+  longer a member and ends the call if it is no longer one itself. A device that is
+  revoked ends its call at once. Each pair of devices has its own DTLS keys, so a removed
+  device never held the keys of the connections between the others.
+- Calls with members on other servers work the same way: the signals are MLS messages
+  that the conversation's origin orders and forwards (§9). Only media setup crosses the
+  servers; the media itself goes between the browsers or through a relay.
 - `GET /api/calls/ice-servers` returns STUN servers and, if a TURN secret is configured,
   credentials in the TURN REST form coturn implements (`username = expiry:user_id`,
   `credential = base64(HMAC-SHA1(secret, username))`, one hour). The browser can be told
-  to use the relay only, which hides each side's address from the other.
+  to use the relay only, which hides each side's address from the other; each
+  connection shows whether it actually runs through the relay.
 
 Limits: the server sees that a call happened (message timing and count), and without a
 relay the peers learn each other's IP addresses. Media keys are DTLS keys negotiated per
-connection, not derived from the MLS epoch, so removing someone from the group does not
-cut a call already in progress; they drop out when they hang up or the call ends.
+connection, not derived from the MLS epoch; a removed device is cut off by closing its
+connections, which relies on the remaining devices running the check above. A mesh
+sends each stream once per peer, which limits group calls to a handful of devices.
 
 ## 11. Known limitations
 

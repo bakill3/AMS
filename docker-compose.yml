@@ -243,6 +243,8 @@ services:
     profiles: ["turn"]
     environment:
       ICE_TURN_SECRET: ${ICE_TURN_SECRET:-}
+      # Extra turnserver flags, e.g. --allowed-peer-ip for a relay tested on one host.
+      TURN_EXTRA_ARGS: ${TURN_EXTRA_ARGS:-}
     entrypoint: ["sh", "-c"]
     # Peers on private, loopback and link-local ranges are refused, so the relay
     # cannot be used to reach services inside the network.
@@ -255,7 +257,7 @@ services:
         --denied-peer-ip=100.64.0.0-100.127.255.255 --denied-peer-ip=127.0.0.0-127.255.255.255
         --denied-peer-ip=169.254.0.0-169.254.255.255 --denied-peer-ip=172.16.0.0-172.31.255.255
         --denied-peer-ip=192.168.0.0-192.168.255.255 --denied-peer-ip=::1
-        --denied-peer-ip=fc00::-fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+        --denied-peer-ip=fc00::-fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff $$TURN_EXTRA_ARGS
     ports:
       - "3478:3478/udp"
       - "3478:3478/tcp"

@@ -23,6 +23,8 @@ async function session(label) {
   const page = await ctx.newPage();
   page.on('pageerror', (e) => errors.push(`${label}: ${e.message}`));
   page.on('console', (m) => { if (m.type() === 'error' || m.type() === 'warning') { errors.push(`${label} console.${m.type()}: ${m.text()}`); console.log(`[${label}] ${m.text()}`); } });
+  // AMS_CPU_THROTTLE=4 slows every tab down like a busy CI runner, to shake out races.
+  if (Number(process.env.AMS_CPU_THROTTLE) > 1) await (await ctx.newCDPSession(page)).send('Emulation.setCPUThrottlingRate', { rate: Number(process.env.AMS_CPU_THROTTLE) });
   return { ctx, page, label };
 }
 async function login(s, user) {
@@ -206,6 +208,30 @@ await step('a group call connects over WebRTC with signalling only inside MLS me
     alice.page.off('request', watch);
   }
 });
+await step('call signals that are stale, unattributed or from outside the group do not ring', async () => {
+  // Fed straight to the call module that the app uses, as decrypted payloads would be.
+  const outcome = await carol.page.evaluate(async () => {
+    const Calls = await import('/assets/calls.js');
+    const cid = Number(location.hash.match(/#c(\d+)/)[1]);
+    const mls = await import('/assets/mls.js');
+    const c = (await (await fetch(`/api/conversations/${cid}`)).json()).conversation;
+    const member = mls.membersOf(c).map((m) => m.identity).find((id) => id.startsWith('bob/'));
+    const id = () => [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, '0')).join('');
+    let n = -1000;
+    const ring = (from, at) => Calls.receive(cid, { id: n--, created_at: new Date().toISOString(), payload: { call: { id: id(), op: 'ring', at } } }, from);
+    const banner = () => !!document.getElementById('call-incoming');
+    ring(member, Date.now() - 10 * 60_000); const old = banner();
+    ring(member, undefined); const unsigned = banner();
+    ring('mallory/ffffffffffffffff', Date.now()); const outsider = banner();
+    ring(null, Date.now()); const unattributed = banner();
+    ring(member, Date.now()); const valid = banner();
+    Calls.decline();
+    return { member: !!member, old, unsigned, outsider, unattributed, valid };
+  });
+  if (!outcome.member) throw new Error('bob has no leaf in carol\'s tree');
+  if (!outcome.valid) throw new Error('control: a fresh ring from a member did not ring');
+  for (const k of ['old', 'unsigned', 'outsider', 'unattributed']) if (outcome[k]) throw new Error(`a ${k} ring was shown`);
+});
 await step('settings lists this device', async () => {
   await bob.page.click('#me-button');
   await bob.page.waitForSelector('.drawer .member strong:has-text("(this one)")', { timeout: 15000 });
@@ -289,8 +315,16 @@ await step('MLS inspector shows suite, epoch and every leaf', async () => {
 
 await step('revoking the second device blocks sending until a member removes its leaf', async () => {
   const secondId = await alice2.page.evaluate(() => JSON.parse(Object.entries(localStorage).find(([k]) => k.endsWith('.device'))[1]).device_id);
+  // The second device is in a call with bob when it is revoked: both ends must drop it.
+  await alice2.page.click('#call-voice');
+  await bob.page.waitForSelector('#call-incoming button:has-text("Accept")', { timeout: 20000 });
+  await bob.page.click('#call-incoming button:has-text("Accept")');
+  await bob.page.waitForSelector('#call-panel .call-tile figcaption small:text-is("connected")', { timeout: 30000 });
+  await carol.page.waitForSelector('#call-incoming', { timeout: 20000 });
   await alice.page.click('#me-button');
   await alice.page.waitForSelector('.drawer .member strong:has-text("(this one)")', { timeout: 15000 });
+  // The list fills in as devices load; wait for the second device's row, not just the first.
+  await alice.page.waitForSelector(`.drawer .member:has-text("${secondId.slice(0, 8)}") button`, { timeout: 15000 }).catch(() => {});
   alice.page.once('dialog', (d) => d.accept());
   const rows = alice.page.locator('.drawer .member');
   const n = await rows.count();
@@ -304,6 +338,10 @@ await step('revoking the second device blocks sending until a member removes its
   }
   if (!clicked) throw new Error('second device not listed for revocation');
   await alice.page.keyboard.press('Escape');
+  await alice2.page.waitForSelector('#call-panel', { state: 'detached', timeout: 20000 });
+  await bob.page.waitForSelector('#call-panel', { state: 'detached', timeout: 20000 });
+  // Carol never answered; a ring from a revoked device goes away too.
+  await carol.page.waitForSelector('#call-incoming', { state: 'detached', timeout: 20000 });
   // The server now refuses MLS traffic for this group until the stale leaf is gone.
   const c = await bob.page.evaluate(() => Number(location.hash.match(/#c(\d+)/)[1]));
   const refused = await bob.page.evaluate(async (id) => {

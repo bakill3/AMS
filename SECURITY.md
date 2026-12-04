@@ -32,6 +32,8 @@ safety depends on it; use [Signal](https://signal.org) for that.
 | Another server lying about one of its users' keys | ✅ | A remote lookup is accepted only when the remote transparency log, under a key pinned on first contact, proves the keys and devices; the log must also extend what this server saw before. |
 | The server learning who you look up | ✅ (partial) | Contact discovery sends one of 256 hash buckets, not the name. Thin on a small deployment. |
 | Someone in the middle of a call | ✅ (MLS conversations) | Calls are WebRTC (DTLS-SRTP). The offers and answers that carry the DTLS fingerprints are MLS messages, so the server cannot swap them. A TURN relay, if configured, forwards ciphertext. |
+| A replayed, delayed or forged call signal | ✅ | Signals count only when MLS just decrypted them, from a current, non-revoked member, and carry the sender's clock inside the encrypted payload: anything over two minutes off is ignored. |
+| A removed member or revoked device staying in a call | ✅ | Every device closes its connection to a device that leaves the group or is revoked, and a revoked device ends its own call. |
 | A call partner learning your IP address | ⚠️ opt-in | Calls connect browser to browser. The "Hide my address in calls" setting forces the server's TURN relay, if it runs one. |
 | Metadata (who talks to whom, when) | ❌ | Membership is visible to the server. Timing is blurred only when a user turns on cover traffic. |
 

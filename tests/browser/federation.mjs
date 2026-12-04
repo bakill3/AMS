@@ -11,13 +11,17 @@ const PEER_URL = process.env.AMS_PEER_URL || 'http://localhost:8083';
 const PEER = process.env.AMS_PEER || new URL(PEER_URL).host;
 const OUT = process.env.AMS_SHOTS || join(dirname(fileURLToPath(import.meta.url)), 'out');
 mkdirSync(OUT, { recursive: true });
-const browser = await chromium.launch({ executablePath: process.env.AMS_CHROME || undefined });
+// Fake media devices for the call steps; plain host candidates so two profiles on one
+// machine can reach each other without a STUN server.
+const browser = await chromium.launch({ executablePath: process.env.AMS_CHROME || undefined, args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream', '--disable-features=WebRtcHideLocalIpsWithMdns'] });
 const results = []; const errors = [];
 const ok = (n) => { results.push(`PASS ${n}`); console.log(`PASS ${n}`); };
 const fail = (n, e) => { const line = `FAIL ${n}: ${e?.message ?? e}`; results.push(line); console.log(line); if (process.env.GITHUB_ACTIONS) console.log(`::error title=federation::${line.split(String.fromCharCode(10)).join(' | ').slice(0, 900)}`); };
+// A step that could not run here is reported as skipped, never as passed.
+const skip = (n, why) => { const line = `SKIP ${n}: ${why}`; results.push(line); console.log(line); };
 const step = async (n, fn) => { try { await fn(); ok(n); } catch (e) { fail(n, e); } };
 async function session(label, base) {
-  const ctx = await browser.newContext({ viewport: { width: 1280, height: 820 }, colorScheme: 'dark' });
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 820 }, colorScheme: 'dark', permissions: ['microphone'] });
   const page = await ctx.newPage();
   page.on('pageerror', (e) => errors.push(`${label}: ${e.message}`));
   page.on('console', (m) => { if (m.type() === 'error' || m.type() === 'warning') { errors.push(`${label} console.${m.type()}: ${m.text()}`); console.log(`[${label}] ${m.text()}`); } });
@@ -132,6 +136,60 @@ await step('the member list shows bob as a member on another server', async () =
   await alice.page.screenshot({ path: `${OUT}/federation-members.png` });
   await alice.page.keyboard.press('Escape');
 });
+
+// A call between the two servers: every offer and answer is an MLS message that the
+// origin orders and the outbox carries across, and neither server sees SDP.
+async function placeCall(label) {
+  const posted = [];
+  const watch = (r) => { if (r.method() === 'POST') posted.push(r.postDataBuffer() ?? Buffer.alloc(0)); };
+  alice.page.on('request', watch);
+  bob.page.on('request', watch);
+  try {
+    await alice.page.click('#call-voice');
+    await bob.page.waitForSelector('#call-incoming button:has-text("Accept")', { timeout: 40000 });
+    await bob.page.click('#call-incoming button:has-text("Accept")');
+    const connected = '#call-panel .call-tile figcaption small:has-text("connected")';
+    await alice.page.waitForSelector(connected, { timeout: 45000 });
+    await bob.page.waitForSelector(connected, { timeout: 45000 });
+    for (const b of posted) {
+      for (const marker of ['a=fingerprint', 'a=ice-ufrag', 'v=0\r\n']) if (b.includes(Buffer.from(marker))) throw new Error(`${label}: a POST carried "${marker.trim()}" in the clear`);
+    }
+    return Promise.all([alice, bob].map((s) => s.page.locator(connected).first().textContent()));
+  } finally {
+    alice.page.off('request', watch);
+    bob.page.off('request', watch);
+  }
+}
+async function hangUp() {
+  await alice.page.click('#call-panel .call-btn.hangup');
+  await bob.page.waitForSelector('#call-panel', { state: 'detached', timeout: 30000 });
+  await alice.page.waitForSelector('#call-panel', { state: 'detached', timeout: 10000 });
+}
+
+await step('a call between the two servers connects, with signalling inside MLS', async () => {
+  await placeCall('direct');
+  await alice.page.screenshot({ path: `${OUT}/federation-call.png` });
+  await hangUp();
+});
+
+// The relay step needs a TURN server behind both servers' ICE settings. CI starts coturn
+// and sets AMS_TURN=1, which turns a missing relay into a failure instead of a skip.
+const relayOffered = await alice.page.evaluate(async () => (await (await fetch('/api/calls/ice-servers')).json()).relay === true);
+if (!relayOffered && process.env.AMS_TURN !== '1') {
+  skip('a relay-only call goes through the TURN server', 'no TURN server configured on this stack');
+} else {
+  await step('a relay-only call goes through the TURN server', async () => {
+    if (!relayOffered) throw new Error('AMS_TURN=1 but the server offers no TURN relay');
+    for (const s of [alice, bob]) await s.page.evaluate(() => localStorage.setItem('ams.callRelayOnly', '1'));
+    try {
+      const labels = await placeCall('relay');
+      if (!labels.every((t) => t.includes('via relay'))) throw new Error(`not relayed: ${JSON.stringify(labels)}`);
+      await hangUp();
+    } finally {
+      for (const s of [alice, bob]) await s.page.evaluate(() => localStorage.removeItem('ams.callRelayOnly'));
+    }
+  });
+}
 
 await alice.page.screenshot({ path: `${OUT}/federation-alice.png` });
 await bob.page.screenshot({ path: `${OUT}/federation-bob.png` });

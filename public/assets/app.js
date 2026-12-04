@@ -285,6 +285,16 @@ function epochKey(c, epoch) {
 // This device's MLS credential, which is how call signals address it.
 const callSelf = () => `${me.username}/${Mls.deviceInfo()?.device_id}`;
 
+// Devices that may take part in a call: leaves of the MLS tree this device holds, minus
+// any the server reports as revoked or belonging to someone who left, which stay in the
+// tree until a member commits their removal.
+function callMembers(cid) {
+  const c = state.conversations.get(cid);
+  if (!c || !state.mls || !Mls.haveGroup(c)) return new Set();
+  const stale = new Set((c.stale_devices ?? []).map((d) => `${d.username}/${d.device_id}`));
+  return new Set(Mls.membersOf(c).map((m) => m.identity).filter((id) => id && !stale.has(id)));
+}
+
 // Who sent a call signal: the MLS credential for anything the group decrypted, this
 // device for what it sent itself, and unknown for history restored from storage.
 function callSender(env, msg) {
@@ -411,7 +421,7 @@ function addEnvelope(env) {
   // row count and the thread the user sees differ by design.
   if (Cover.isCover(msg.payload)) return null;
   if (msg.payload?.call) {
-    Calls.receive(env.conversation_id, msg, callSender(env, msg), false);
+    Calls.receive(env.conversation_id, msg, callSender(env, msg));
     if (isSignal(msg.payload)) return null;
   }
   // A reaction, edit or deletion changes another message and is not shown itself.
@@ -687,6 +697,7 @@ async function refreshConversation(id) {
     retryUndecoded(id);
     if (state.activeId === id) { renderHeader(); renderMessages(); }
     renderList();
+    Calls.reconcile(id);
     runAudit();
   } catch (e) {
     if (e.status === 404) removeConversation(id);
@@ -695,6 +706,7 @@ async function refreshConversation(id) {
 
 function removeConversation(id) {
   state.conversations.delete(id);
+  Calls.reconcile(id);
   if (state.activeId === id) closeThread();
   renderList();
 }
@@ -1249,7 +1261,10 @@ async function send(retried = false) {
     Cover.onActivity();
   } catch (e) {
     t.pending = t.pending.filter((p) => p !== temp);
-    if (e.status === 409 && !retried) {
+    // 409: the group moved on. 403 on a sealed post: this tab sealed under a stale view of
+    // the conversation (a device that loaded it just before the commit that added it).
+    // Either way, reload the conversation and its pending commits, then try once more.
+    if ((e.status === 409 || (e.status === 403 && c.protocol === 'mls')) && !retried) {
       await refreshConversation(c.id);
       els.input.value = text;
       state.attachment = att;
@@ -1284,7 +1299,11 @@ async function rekey(c) {
  */
 async function transmit(c, payload) {
   if (c.protocol === 'mls') {
-    if (!state.mls || !Mls.haveGroup(c)) throw new Error('This device has not joined the group yet. Reload to pick up the welcome.');
+    // A device just added to the group can see the conversation (and history synced from
+    // another of its owner's devices) before it has processed its Welcome. Pick the
+    // Welcome up now rather than refuse the message.
+    if (state.mls && !Mls.haveGroup(c)) await Mls.drainWelcomes().catch(() => []);
+    if (!state.mls || !Mls.haveGroup(c)) throw new Error('This device has not been added to the group yet. Another member has to add it first.');
     if (Mls.needsRekey(c)) c = await rekey(c);
     c = await ensureFreshEpoch(c);
     c = await ensureSealed(c);
@@ -1483,8 +1502,6 @@ function onMessage(env) {
   // Sealed envelopes do not say who sent them; decode() works it out from the tag or
   // the credential, and caches, so asking first costs nothing.
   const mine = decode(env).sender_id === me.id;
-  // A call signal that just arrived is acted on whatever its timestamp says.
-  if (decode(env).payload?.call) Calls.receive(env.conversation_id, decode(env), callSender(env, decode(env)), true);
   if (mine && t.pending.length) {
     const msg = decode(env);
     const i = t.pending.findIndex((p) => p.payload.id === msg.payload?.id);
@@ -1625,6 +1642,7 @@ function connect() {
   on('device.added', ({ device }) => welcomeOwnDevice(device).catch((e) => console.warn('device sync', e)));
   on('device.revoked', ({ device }) => {
     if (device.device_id === Mls.deviceInfo()?.device_id) {
+      Calls.endAll('This device was revoked, so the call ended.');
       Mls.forget();
       state.mls = false;
       toast('This device was revoked from another session. MLS conversations are closed here.');
@@ -1653,6 +1671,7 @@ function connect() {
     },
     title: (cid) => { const c = state.conversations.get(cid); return c ? nameOf(c) : 'Call'; },
     direct: (cid) => state.conversations.get(cid)?.kind !== 'group',
+    members: callMembers,
     toast,
   });
   on('read', onRead);
