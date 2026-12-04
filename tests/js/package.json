@@ -1,0 +1,9 @@
+{
+  "name": "ams-js-tests",
+  "private": true,
+  "type": "module",
+  "description": "Unit and property tests for the browser modules in public/assets.",
+  "devDependencies": {
+    "fast-check": "4.11.0"
+  }
+}
