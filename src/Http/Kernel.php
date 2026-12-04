@@ -8,6 +8,7 @@ use Deost\Ams\App;
 use Deost\Ams\Controllers\ApiController;
 use Deost\Ams\Controllers\AuthController;
 use Deost\Ams\Controllers\ChatController;
+use Deost\Ams\Controllers\FederationController;
 use Deost\Ams\Controllers\HealthController;
 use Deost\Ams\Controllers\MlsController;
 use Deost\Ams\Controllers\PublicController;
@@ -29,6 +30,10 @@ final class Kernel
             ->get('/health', [HealthController::class, 'show'], $public)
             ->get('/.well-known/ams', [PublicController::class, 'serverDocument'], $public)
             ->get('/api/federation/users/{username}', [PublicController::class, 'federatedUser'], $public)
+            ->post('/api/federation/key-packages', [FederationController::class, 'keyPackages'], $public)
+            ->post('/api/federation/conversations', [FederationController::class, 'announce'], $public)
+            ->post('/api/federation/conversations/{id}/events', [FederationController::class, 'event'], $public)
+            ->post('/api/federation/conversations/{id}/messages', [FederationController::class, 'forward'], $public)
             ->get('/api/federation/lookup', [ApiController::class, 'remoteUser'], $auth)
 
             // Pages

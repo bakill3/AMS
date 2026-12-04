@@ -207,11 +207,11 @@ final class ConversationRepository
      */
     public function inbox(int $userId, ?int $onlyConversationId = null): array
     {
-        $sql = 'SELECT c.id, c.kind, c.protocol, c.v3_epochs, c.title, c.created_by, c.current_epoch, c.rotation_required, c.created_at,
+        $sql = 'SELECT c.id, c.kind, c.protocol, c.v3_epochs, c.title, c.created_by, c.origin_host, c.origin_id, c.current_epoch, c.rotation_required, c.created_at,
                        me.last_read_message_id AS my_last_read, me.joined_epoch AS my_joined_epoch,
                        (SELECT key_source FROM conversation_epochs WHERE conversation_id = c.id AND key_source LIKE ' . "'mls:%'" . ' ORDER BY epoch DESC LIMIT 1) AS mls_source,
                        (SELECT delivery_key IS NOT NULL FROM conversation_epochs WHERE conversation_id = c.id AND epoch = c.current_epoch) AS sealed,
-                       m.id AS last_id, m.epoch AS last_epoch, m.sender_id AS last_sender_id, m.device_id AS last_device_id, m.version AS last_version, m.counter AS last_counter, m.kind AS last_kind, m.nonce AS last_nonce,
+                       m.id AS last_id, m.epoch AS last_epoch, m.sender_id AS last_sender_id, m.device_id AS last_device_id, m.sender_address AS last_sender_address, m.version AS last_version, m.counter AS last_counter, m.kind AS last_kind, m.nonce AS last_nonce,
                        m.ciphertext AS last_ciphertext, m.signature AS last_signature, m.sealed_tag AS last_sealed_tag, m.created_at AS last_created_at,
                        (SELECT COUNT(*) FROM messages mx
                          WHERE mx.conversation_id = c.id AND mx.id > me.last_read_message_id AND (mx.sender_id IS NULL OR mx.sender_id <> me.user_id)) AS unread
@@ -249,21 +249,23 @@ final class ConversationRepository
      *
      * @param list<int> $memberIds including the creator
      */
-    public function createMls(string $kind, ?string $title, int $creatorId, array $memberIds, string $groupId): int
+    public function createMls(string $kind, ?string $title, int $creatorId, array $memberIds, string $groupId, ?string $originHost = null, ?int $originId = null, int $epoch = 1): int
     {
-        $directKey = $kind === 'direct' ? self::directKey($memberIds[0], $memberIds[1]) : null;
+        // Two local people share one direct conversation. One that crosses servers is
+        // keyed by its origin instead, so no direct key.
+        $directKey = $kind === 'direct' && $originHost === null && count($memberIds) === 2 ? self::directKey($memberIds[0], $memberIds[1]) : null;
 
         $own = $this->begin();
         try {
-            $this->pdo->prepare('INSERT INTO conversations (kind, protocol, title, direct_key, created_by, current_epoch) VALUES (?, ?, ?, ?, ?, 1)')
-                ->execute([$kind, 'mls', $title, $directKey, $creatorId]);
+            $this->pdo->prepare('INSERT INTO conversations (kind, protocol, title, direct_key, created_by, origin_host, origin_id, current_epoch) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+                ->execute([$kind, 'mls', $title, $directKey, $creatorId, $originHost, $originId, $epoch]);
             $id = (int) $this->pdo->lastInsertId();
-            $this->pdo->prepare('INSERT INTO conversation_epochs (conversation_id, epoch, key_source, created_by) VALUES (?, 1, ?, ?)')
-                ->execute([$id, 'mls:' . $groupId, $creatorId]);
+            $this->pdo->prepare('INSERT INTO conversation_epochs (conversation_id, epoch, key_source, created_by) VALUES (?, ?, ?, ?)')
+                ->execute([$id, $epoch, 'mls:' . $groupId, $creatorId]);
 
-            $member = $this->pdo->prepare('INSERT INTO conversation_members (conversation_id, user_id, role, joined_epoch) VALUES (?, ?, ?, 1)');
+            $member = $this->pdo->prepare('INSERT INTO conversation_members (conversation_id, user_id, role, joined_epoch) VALUES (?, ?, ?, ?)');
             foreach ($memberIds as $userId) {
-                $member->execute([$id, $userId, $userId === $creatorId ? 'owner' : 'member']);
+                $member->execute([$id, $userId, $userId === $creatorId && $originHost === null ? 'owner' : 'member', $epoch]);
             }
             if ($own) {
                 $this->pdo->commit();
@@ -574,6 +576,128 @@ final class ConversationRepository
     public function deleteWelcomesForDevice(int $deviceId): void
     {
         $this->pdo->prepare('DELETE FROM mls_welcomes WHERE device_id = ?')->execute([$deviceId]);
+    }
+
+    /** The mirror of a conversation another server hosts, if this server holds one. */
+    public function findByOrigin(string $originHost, int $originId): ?int
+    {
+        $stmt = $this->pdo->prepare('SELECT id FROM conversations WHERE origin_host = ? AND origin_id = ?');
+        $stmt->execute([$originHost, $originId]);
+        $id = $stmt->fetchColumn();
+
+        return $id === false ? null : (int) $id;
+    }
+
+    /**
+     * Members who live on other servers, with the keys recorded for them.
+     *
+     * @return list<array{address: string, host: string, username: string, display_name: string, box_public: string, sign_public: string, joined_epoch: int, verified: bool}>
+     */
+    public function remoteMembers(int $conversationId): array
+    {
+        $stmt = $this->pdo->prepare('SELECT address, host, username, display_name, box_public, sign_public, joined_epoch, verified_at FROM conversation_remote_members WHERE conversation_id = ? ORDER BY created_at, address');
+        $stmt->execute([$conversationId]);
+
+        return array_values(array_map(static fn (array $r) => [
+            'address' => (string) $r['address'],
+            'host' => (string) $r['host'],
+            'username' => (string) $r['username'],
+            'display_name' => (string) $r['display_name'],
+            'box_public' => base64_encode($r['box_public']),
+            'sign_public' => base64_encode($r['sign_public']),
+            'joined_epoch' => (int) $r['joined_epoch'],
+            'verified' => $r['verified_at'] !== null,
+        ], $stmt->fetchAll()));
+    }
+
+    /**
+     * @param list<array{address: string, host: string, username: string, display_name: string, box_public: string, sign_public: string}> $members raw 32-byte keys
+     */
+    public function addRemoteMembers(int $conversationId, array $members, int $epoch, bool $verified): void
+    {
+        $stmt = $this->pdo->prepare(
+            'INSERT INTO conversation_remote_members (conversation_id, address, host, username, display_name, box_public, sign_public, joined_epoch, verified_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE display_name = VALUES(display_name)'
+        );
+        foreach ($members as $m) {
+            $stmt->execute([$conversationId, $m['address'], $m['host'], $m['username'], $m['display_name'], $m['box_public'], $m['sign_public'], $epoch, $verified ? gmdate('Y-m-d H:i:s.v') : null]);
+        }
+    }
+
+    /** @param list<string> $addresses */
+    public function removeRemoteMembers(int $conversationId, array $addresses, int $epoch): void
+    {
+        if ($addresses === []) {
+            return;
+        }
+        $marks = implode(',', array_fill(0, count($addresses), '?'));
+        $this->pdo->prepare("DELETE FROM conversation_remote_members WHERE conversation_id = ? AND address IN ($marks)")->execute([$conversationId, ...$addresses]);
+        $this->pdo->prepare("UPDATE conversation_remote_devices SET removed_epoch = ? WHERE conversation_id = ? AND removed_epoch IS NULL AND address IN ($marks)")->execute([$epoch, $conversationId, ...$addresses]);
+    }
+
+    public function markRemoteVerified(int $conversationId, string $address): void
+    {
+        $this->pdo->prepare('UPDATE conversation_remote_members SET verified_at = NOW(3) WHERE conversation_id = ? AND address = ?')->execute([$conversationId, $address]);
+    }
+
+    /** @return list<string> every other server with a member in this conversation */
+    public function remoteHosts(int $conversationId): array
+    {
+        $stmt = $this->pdo->prepare('SELECT DISTINCT host FROM conversation_remote_members WHERE conversation_id = ? ORDER BY host');
+        $stmt->execute([$conversationId]);
+
+        return array_values(array_map(static fn ($h) => (string) $h, $stmt->fetchAll(PDO::FETCH_COLUMN)));
+    }
+
+    /** @param list<string> $deviceIds */
+    public function addRemoteDevices(int $conversationId, string $address, array $deviceIds, int $epoch): void
+    {
+        $stmt = $this->pdo->prepare(
+            'INSERT INTO conversation_remote_devices (conversation_id, address, device_id, joined_epoch, removed_epoch, revoked_at) VALUES (?, ?, ?, ?, NULL, NULL)
+             ON DUPLICATE KEY UPDATE joined_epoch = VALUES(joined_epoch), removed_epoch = NULL, revoked_at = NULL'
+        );
+        foreach ($deviceIds as $deviceId) {
+            $stmt->execute([$conversationId, $address, $deviceId, $epoch]);
+        }
+    }
+
+    /**
+     * Devices of remote members still in the tree.
+     *
+     * @return list<array{address: string, device_id: string, joined_epoch: int, revoked: bool}>
+     */
+    public function remoteDevices(int $conversationId): array
+    {
+        $stmt = $this->pdo->prepare('SELECT address, device_id, joined_epoch, revoked_at FROM conversation_remote_devices WHERE conversation_id = ? AND removed_epoch IS NULL ORDER BY address, device_id');
+        $stmt->execute([$conversationId]);
+
+        return array_values(array_map(static fn (array $r) => ['address' => (string) $r['address'], 'device_id' => (string) $r['device_id'], 'joined_epoch' => (int) $r['joined_epoch'], 'revoked' => $r['revoked_at'] !== null], $stmt->fetchAll()));
+    }
+
+    /** @param list<array{address: string, device_id: string}> $devices */
+    public function removeRemoteDevices(int $conversationId, array $devices, int $epoch): void
+    {
+        $stmt = $this->pdo->prepare('UPDATE conversation_remote_devices SET removed_epoch = ? WHERE conversation_id = ? AND address = ? AND device_id = ? AND removed_epoch IS NULL');
+        foreach ($devices as $d) {
+            $stmt->execute([$epoch, $conversationId, $d['address'], $d['device_id']]);
+        }
+    }
+
+    /**
+     * A remote member's home server reported this device revoked.
+     *
+     * @return list<int> the conversations it still sits in
+     */
+    public function markRemoteDeviceRevoked(string $address, string $deviceId): array
+    {
+        $stmt = $this->pdo->prepare('SELECT conversation_id FROM conversation_remote_devices WHERE address = ? AND device_id = ? AND removed_epoch IS NULL');
+        $stmt->execute([$address, $deviceId]);
+        $ids = array_values(array_map('intval', $stmt->fetchAll(PDO::FETCH_COLUMN)));
+        if ($ids !== []) {
+            $this->pdo->prepare('UPDATE conversation_remote_devices SET revoked_at = NOW(3) WHERE address = ? AND device_id = ? AND removed_epoch IS NULL')->execute([$address, $deviceId]);
+        }
+
+        return $ids;
     }
 
     public function deleteWelcome(int $conversationId, int $deviceId): void

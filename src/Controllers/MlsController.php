@@ -119,7 +119,7 @@ final class MlsController extends Controller
             self::welcomeMap($request->input('welcome'), $request->input('welcome_to')),
             self::stringList($request->input('add_usernames')),
             self::stringList($request->input('remove_usernames')),
-            self::intList($request->input('remove_devices')),
+            self::deviceRefs($request->input('remove_devices')),
         );
 
         return Response::json($result);
@@ -143,19 +143,6 @@ final class MlsController extends Controller
     public function pullSync(Request $request, array $params): Response
     {
         return Response::json(['sync' => $this->app->mls()->pullSync($this->userId(), (string) ($params['device'] ?? ''))]);
-    }
-
-    /** @return list<int> */
-    private static function intList(mixed $value): array
-    {
-        if ($value === null) {
-            return [];
-        }
-        if (!is_array($value)) {
-            throw new HttpError(422, 'Expected a list.');
-        }
-
-        return array_values(array_map(static fn (mixed $v): int => is_int($v) && $v > 0 ? $v : throw new HttpError(422, 'Expected ids.'), $value));
     }
 
     /** @param array<string, string> $params */
@@ -261,7 +248,7 @@ final class MlsController extends Controller
      * with the list of device rows it is for. A post-quantum Welcome runs to hundreds
      * of kilobytes; repeating it per device made a large group a multi-megabyte request.
      *
-     * @return array<int, string> device row id => base64 welcome
+     * @return array<int|string, string> device row id (or name@host/device) => base64 welcome
      */
     private static function welcomeMap(mixed $welcome, mixed $devices): array
     {
@@ -272,11 +259,36 @@ final class MlsController extends Controller
             throw new HttpError(422, 'Expected a base64 welcome and the device ids it is for.');
         }
         $out = [];
-        foreach ($devices as $deviceId) {
-            if (!is_int($deviceId) || $deviceId < 1) {
-                throw new HttpError(422, 'Device ids must be positive integers.');
-            }
+        foreach (self::deviceRefs($devices) as $deviceId) {
             $out[$deviceId] = $welcome;
+        }
+
+        return $out;
+    }
+
+    /**
+     * Device references: a positive row id for a device on this server, or
+     * `name@host/device_id` for a device on another one.
+     *
+     * @return list<int|string>
+     */
+    private static function deviceRefs(mixed $value): array
+    {
+        if ($value === null) {
+            return [];
+        }
+        if (!is_array($value)) {
+            throw new HttpError(422, 'Expected a list of devices.');
+        }
+        $out = [];
+        foreach ($value as $ref) {
+            if (is_int($ref) && $ref > 0) {
+                $out[] = $ref;
+            } elseif (is_string($ref) && preg_match('#^[a-z0-9_]{3,24}@[a-z0-9.:-]{1,253}/[0-9a-f]{32}$#', $ref) === 1) {
+                $out[] = $ref;
+            } else {
+                throw new HttpError(422, 'Device ids must be positive integers or name@host/device.');
+            }
         }
 
         return $out;

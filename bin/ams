@@ -12,6 +12,8 @@ declare(strict_types=1);
  *   php bin/ams entropy:warm        Pre-fill the atmospheric noise pool from random.org
  *   php bin/ams entropy:stats       Show noise pool and ledger statistics
  *   php bin/ams realtime:serve      Run the async Server-Sent Events server
+ *   php bin/ams federation:deliver [--every=5]
+ *                                   Deliver queued server-to-server messages (once, or every N seconds)
  *   php bin/ams transparency:witness <url> [--state=witness.json] [--every=300]
  *                                   Watch another AMS's transparency log and cosign its heads
  */
@@ -112,6 +114,37 @@ switch ($command) {
             Env::get('REALTIME_ALLOW_ORIGIN'),
             Env::bool('REALTIME_DEBUG'),
         ))->run();
+        break;
+
+    case 'federation:deliver':
+        if (Env::get('AMS_HOST') === null) {
+            $fail('Set AMS_HOST: federation is off without it.');
+        }
+        $every = 0;
+        foreach ($flags as $flag) {
+            if (str_starts_with($flag, '--every=')) {
+                $every = max(1, (int) substr($flag, 8));
+            }
+        }
+        $federated = $app->federatedConversations();
+        do {
+            try {
+                $stats = $federated->deliverOutbox(500);
+                if ($stats['sent'] + $stats['failed'] + $stats['dropped'] > 0 || $every === 0) {
+                    $say(sprintf('[%s] sent %d, failed %d, dropped %d, pending %d', gmdate('c'), $stats['sent'], $stats['failed'], $stats['dropped'], $federated->pendingDeliveries()));
+                }
+            } catch (PDOException $e) {
+                // A database restart or a migration in progress: the queue is still
+                // there, so a worker that keeps running picks up where it left off.
+                if ($every === 0) {
+                    throw $e;
+                }
+                $say(sprintf('[%s] database unavailable, retrying: %s', gmdate('c'), $e->getMessage()));
+            }
+            if ($every > 0) {
+                sleep($every);
+            }
+        } while ($every > 0);
         break;
 
     case 'transparency:witness':

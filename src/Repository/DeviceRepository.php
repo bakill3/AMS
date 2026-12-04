@@ -42,6 +42,30 @@ final class DeviceRepository
         return $row ? self::present($row) : null;
     }
 
+    /**
+     * A device by the id the client chose, whoever owns it. Revoked devices are not found.
+     *
+     * @return array<string, mixed>|null
+     */
+    public function findByDeviceId(string $deviceId): ?array
+    {
+        $stmt = $this->pdo->prepare('SELECT * FROM devices WHERE device_id = ? AND revoked_at IS NULL');
+        $stmt->execute([$deviceId]);
+        $row = $stmt->fetch();
+
+        return $row ? self::present($row) : null;
+    }
+
+    /** The row id of a user's device, revoked or not. */
+    public function rowIdOf(int $userId, string $deviceId): ?int
+    {
+        $stmt = $this->pdo->prepare('SELECT id FROM devices WHERE user_id = ? AND device_id = ?');
+        $stmt->execute([$userId, $deviceId]);
+        $id = $stmt->fetchColumn();
+
+        return $id === false ? null : (int) $id;
+    }
+
     public function isRevoked(int $userId, string $deviceId): bool
     {
         $stmt = $this->pdo->prepare('SELECT 1 FROM devices WHERE user_id = ? AND device_id = ? AND revoked_at IS NOT NULL');
@@ -167,7 +191,7 @@ final class DeviceRepository
      * @param list<int> $deviceIds
      * @return array<int, string> device id => raw key package
      */
-    public function claimKeyPackages(array $deviceIds, int $claimerId): array
+    public function claimKeyPackages(array $deviceIds, ?int $claimerId): array
     {
         $out = [];
         $this->pdo->beginTransaction();

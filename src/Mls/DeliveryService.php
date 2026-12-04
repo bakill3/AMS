@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Deost\Ams\Mls;
 
 use Deost\Ams\Chat\ChatService;
+use Deost\Ams\Federation\FederatedConversations;
 use Deost\Ams\Http\HttpError;
 use Deost\Ams\Realtime\EventBus;
 use Deost\Ams\Repository\ConversationRepository;
@@ -35,6 +36,7 @@ final class DeliveryService
         private readonly TransparencyLog $log,
         private readonly EventBus $events,
         private readonly ChatService $chat,
+        private readonly ?FederatedConversations $federated = null,
     ) {
     }
 
@@ -122,16 +124,22 @@ final class DeliveryService
      */
     public function claimKeyPackages(int $userId, array $usernames): array
     {
-        $users = $this->users->findManyByUsername(array_values(array_unique(array_map(static fn ($u) => strtolower(trim((string) $u)), $usernames))));
-        if ($users === []) {
+        [$local, $remote] = $this->splitNames($usernames);
+        $users = $local === [] ? [] : $this->users->findManyByUsername($local);
+        if (($local !== [] && $users === []) || ($local === [] && $remote === [])) {
             throw new HttpError(404, 'Some of those people do not exist.');
         }
-        $devices = $this->devices->forUsers(array_column($users, 'id'));
+        $devices = $users === [] ? [] : $this->devices->forUsers(array_column($users, 'id'));
         $claimed = $this->devices->claimKeyPackages(array_column($devices, 'id'), $userId);
 
         foreach ($devices as &$device) {
             $device['key_package'] = isset($claimed[$device['id']]) ? base64_encode($claimed[$device['id']]) : null;
             unset($device['packages']);
+        }
+        unset($device);
+        if ($remote !== [] && $this->federated !== null) {
+            // Claimed through each person's own server, and only for devices their log binds.
+            $devices = [...$devices, ...$this->federated->claimKeyPackages($remote)];
         }
 
         return ['users' => $users, 'devices' => $devices];
@@ -155,9 +163,9 @@ final class DeliveryService
         if (preg_match('/^[0-9a-f]{32}$/', $groupId) !== 1) {
             throw new HttpError(422, 'Malformed group id.');
         }
-        $usernames = array_values(array_unique(array_map(static fn ($u) => strtolower(trim((string) $u)), $usernames)));
-        $others = $this->users->findManyByUsername($usernames);
-        if ($usernames === [] || count($others) !== count($usernames)) {
+        [$usernames, $addresses] = $this->splitNames($usernames);
+        $others = $usernames === [] ? [] : $this->users->findManyByUsername($usernames);
+        if (($usernames === [] && $addresses === []) || count($others) !== count($usernames)) {
             throw new HttpError(404, 'Some of those people do not exist.');
         }
         $otherIds = array_column($others, 'id');
@@ -165,11 +173,11 @@ final class DeliveryService
             throw new HttpError(422, "You don't need to add yourself.");
         }
         if ($kind === 'direct') {
-            if (count($otherIds) !== 1) {
+            if (count($otherIds) + count($addresses) !== 1) {
                 throw new HttpError(422, 'A direct conversation has exactly two people.');
             }
             $title = null;
-            if (($existing = $this->conversations->findDirectId($userId, $otherIds[0])) !== null) {
+            if ($otherIds !== [] && ($existing = $this->conversations->findDirectId($userId, $otherIds[0])) !== null) {
                 return ['conversation' => $this->chat->conversation($userId, $existing), 'created' => false];
             }
         } else {
@@ -180,20 +188,29 @@ final class DeliveryService
         }
 
         $memberIds = [$userId, ...$otherIds];
-        $welcomeRows = $this->validateWelcomes($welcomes, $memberIds, $device['id']);
+        // People on other servers are looked up there and proven against their own logs.
+        $remote = $addresses !== [] && $this->federated !== null ? $this->federated->resolve($addresses) : [];
+        [$localWelcomes, $remoteWelcomes] = $this->splitWelcomes($welcomes, $remote);
+        $welcomeRows = $this->validateWelcomes($localWelcomes, $memberIds, $device['id']);
         $commitRaw = self::blob($commit, 'commit');
 
-        $id = $this->conversations->transaction(function () use ($kind, $title, $userId, $memberIds, $groupId, $welcomeRows, $device, $commitRaw): int {
+        $id = $this->conversations->transaction(function () use ($kind, $title, $userId, $memberIds, $groupId, $welcomeRows, $device, $commitRaw, $remote, $remoteWelcomes): int {
             $id = $this->conversations->createMls($kind, $title, $userId, $memberIds, $groupId);
             $this->conversations->storeWelcomes($id, 1, $welcomeRows);
             $this->conversations->addDevices($id, [$device['id'], ...array_keys($welcomeRows)], 1);
             // The founding commit is made in epoch 0, before anyone else exists; members learn
             // the group from their Welcome, so nobody needs to replay it.
-            $this->messages->createMls($id, 0, $userId, $device['id'], 'commit', $commitRaw);
+            $commitRow = $this->messages->createMls($id, 0, $userId, $device['id'], 'commit', $commitRaw);
+            if ($remote !== [] && $this->federated !== null) {
+                // Queued in the same transaction: the conversation and its announcement
+                // to the other servers exist together or not at all.
+                $this->federated->announce($id, $kind, $title, $groupId, $userId, $remote, $remoteWelcomes, $commitRow);
+            }
 
             return $id;
         });
         $this->events->publish($memberIds, 'conversation.created', ['conversation_id' => $id]);
+        $this->federated?->flush();
 
         return ['conversation' => $this->chat->conversation($userId, $id), 'created' => true];
     }
@@ -216,6 +233,9 @@ final class DeliveryService
         }
         if (preg_match('/^[0-9a-f]{32}$/', $groupId) !== 1) {
             throw new HttpError(422, 'Malformed group id.');
+        }
+        if ($this->spansServers($conversation)) {
+            throw new HttpError(422, 'A conversation that spans servers cannot move to a new group yet. Re-key it with a commit instead.');
         }
         if ($conversation['protocol'] === 'mls' && $groupId === $this->chat->conversation($userId, $conversationId)['group_id']) {
             throw new HttpError(409, 'That is the group this conversation already runs on.');
@@ -282,33 +302,48 @@ final class DeliveryService
      * @param array<int|string, string> $welcomes device row id => base64 Welcome, for devices this commit adds
      * @param list<string>          $addUsernames
      * @param list<string>          $removeUsernames
-     * @param list<int>             $removeDevices  device row ids this commit drops from the tree
+     * @param list<int|string>      $removeDevices  device row ids, or name@host/device for remote ones, this commit drops
      * @return array<string, mixed>
      */
     public function commit(int $userId, string $deviceId, int $conversationId, int $epoch, string $commit, array $welcomes, array $addUsernames, array $removeUsernames, array $removeDevices = []): array
     {
         $device = $this->requireDevice($userId, $deviceId);
         $conversation = $this->requireMlsMembership($userId, $conversationId);
+        if ($conversation['origin_host'] !== null) {
+            return $this->commitThroughOrigin($userId, $device, $conversation, $epoch, $commit, $welcomes, $addUsernames, $removeUsernames, $removeDevices);
+        }
         $memberIds = $this->conversations->memberIds($conversationId);
         $commitRaw = self::blob($commit, 'commit');
 
+        [$addLocal, $addRemote] = $this->splitNames($addUsernames);
+        [$removeLocal, $removeRemote] = $this->splitNames($removeUsernames);
         $addIds = [];
+        $added = [];
         if ($addUsernames !== []) {
             if ($conversation['kind'] !== 'group') {
                 throw new HttpError(422, 'People can only be added to groups.');
             }
-            $added = $this->users->findManyByUsername(array_map(static fn ($u) => strtolower(trim((string) $u)), $addUsernames));
+            $added = $addLocal === [] ? [] : $this->users->findManyByUsername($addLocal);
             $addIds = array_values(array_diff(array_column($added, 'id'), $memberIds));
-            if (count($added) !== count($addUsernames)) {
+            if (count($added) !== count($addLocal)) {
                 throw new HttpError(422, 'Pick people who exist.');
             }
         }
         $removeIds = [];
-        if ($removeUsernames !== []) {
-            $removed = $this->users->findManyByUsername(array_map(static fn ($u) => strtolower(trim((string) $u)), $removeUsernames));
+        if ($removeLocal !== []) {
+            $removed = $this->users->findManyByUsername($removeLocal);
             $removeIds = array_values(array_intersect(array_column($removed, 'id'), $memberIds));
         }
-        $welcomeRows = $this->validateWelcomes($welcomes, [...$memberIds, ...$addIds], $device['id'], $conversationId);
+        $membership = ['added' => [], 'removed' => [], 'notify' => []];
+        if (($addRemote !== [] || $removeRemote !== []) && $this->federated !== null) {
+            $membership = $this->federated->prepareMembership($conversationId, $addRemote, $removeRemote);
+        }
+        [$localWelcomes, $remoteWelcomes] = $this->splitWelcomes($welcomes, $membership['added']);
+        $welcomeRows = $this->validateWelcomes($localWelcomes, [...$memberIds, ...$addIds], $device['id'], $conversationId);
+        $localDrops = array_values(array_filter($removeDevices, 'is_int'));
+        $remoteDrops = array_values(array_filter($removeDevices, 'is_string'));
+        $removeDevices = $localDrops;
+        $droppedRemote = $remoteDrops === [] ? [] : ($this->federated?->droppableRemote($conversationId, $remoteDrops, $membership['removed']) ?? throw new HttpError(422, 'That device cannot be removed by this commit.'));
 
         // A commit may drop devices that are stale (revoked, or their owner left), devices
         // of the people it removes, and the committer's own other devices. Nothing else.
@@ -333,21 +368,55 @@ final class DeliveryService
             }
         }
 
+        // Devices of people leaving the remote side go with them.
+        foreach ($membership['removed'] === [] ? [] : $this->conversations->remoteDevices($conversationId) as $d) {
+            if (in_array($d['address'], $membership['removed'], true) && !in_array($d, $droppedRemote, true)) {
+                $droppedRemote[] = ['address' => $d['address'], 'device_id' => $d['device_id']];
+            }
+        }
+        $wireDropped = [...$this->wireDevices($conversationId, $removeDevices), ...$droppedRemote];
+        $wireAdded = $this->wireDevices($conversationId, array_keys($welcomeRows), [...$memberIds, ...$addIds]);
+        foreach (FederatedConversations::devicesByAddress($remoteWelcomes) as $address => $deviceIds) {
+            foreach ($deviceIds as $remoteDevice) {
+                $wireAdded[] = ['address' => $address, 'device_id' => $remoteDevice];
+            }
+        }
+
         try {
-            [$newEpoch, $row] = $this->conversations->transaction(function () use ($conversationId, $epoch, $addIds, $removeIds, $welcomeRows, $removeDevices, $userId, $device, $commitRaw): array {
+            [$newEpoch, $row] = $this->conversations->transaction(function () use ($conversationId, $epoch, $addIds, $removeIds, $welcomeRows, $removeDevices, $userId, $device, $commitRaw, $membership, $remoteWelcomes, $droppedRemote, $added, $wireDropped, $wireAdded): array {
                 $newEpoch = $this->conversations->advanceMlsEpoch($conversationId, $epoch, $addIds, $removeIds);
                 $this->conversations->storeWelcomes($conversationId, $newEpoch, $welcomeRows);
                 $this->conversations->addDevices($conversationId, array_keys($welcomeRows), $newEpoch);
                 $this->conversations->removeDevices($conversationId, array_values(array_unique($removeDevices)), $newEpoch);
                 $row = $this->messages->createMls($conversationId, $epoch, $userId, $device['id'], 'commit', $commitRaw);
+                if ($this->federated !== null && ($this->conversations->remoteHosts($conversationId) !== [] || $membership['added'] !== [])) {
+                    $this->conversations->addRemoteMembers($conversationId, $membership['added'], $newEpoch, true);
+                    foreach (FederatedConversations::devicesByAddress($remoteWelcomes) as $address => $deviceIds) {
+                        $this->conversations->addRemoteDevices($conversationId, $address, $deviceIds, $newEpoch);
+                    }
+                    $this->conversations->removeRemoteMembers($conversationId, $membership['removed'], $newEpoch);
+                    $this->conversations->removeRemoteDevices($conversationId, $droppedRemote, $newEpoch);
+                    $localAdded = array_values(array_filter($added, static fn (array $u) => in_array($u['id'], $addIds, true)));
+                    $removedAddresses = [...$membership['removed'], ...array_map(fn (int $id) => $this->federated->addressOf((string) ($this->users->findById($id)['username'] ?? '')), $removeIds)];
+                    $this->federated->fanOut($conversationId, $row, [
+                        'new_epoch' => $newEpoch,
+                        'added' => [...array_map(fn (array $u) => $this->localAsRemote($u), $localAdded), ...$membership['added']],
+                        'removed' => $removedAddresses,
+                        'added_devices' => $wireAdded,
+                        'removed_devices' => $wireDropped,
+                        'welcomes' => $remoteWelcomes,
+                        'notify' => $membership['notify'],
+                    ]);
+                }
                 // Sending stays blocked until every stale device is out of the tree.
-                $this->conversations->setRotationRequired($conversationId, $this->conversations->staleDevices($conversationId) !== []);
+                $this->conversations->setRotationRequired($conversationId, $this->federated?->blocked($conversationId) ?? $this->conversations->staleDevices($conversationId) !== []);
 
                 return [$newEpoch, $row];
             });
         } catch (\DomainException $e) {
             throw new HttpError(409, $e->getMessage());
         }
+        $this->federated?->flush();
 
         $envelope = MessageRepository::envelope($row);
         $this->events->publish([...$memberIds, ...$addIds], 'message.created', ['message' => $envelope]);
@@ -378,11 +447,21 @@ final class DeliveryService
             // read what comes next. Whoever sends first has to commit its removal.
             throw new HttpError(409, 'A revoked or departed device is still in the group: remove it with a commit before sending.');
         }
-        $row = $this->messages->createMls($conversationId, $epoch, $userId, $device['id'], 'message', self::blob($message, 'message'));
+        $blob = self::blob($message, 'message');
+        if ($conversation['origin_host'] !== null && $this->federated !== null) {
+            // Hosted elsewhere: the origin orders it, then this mirror keeps its copy.
+            $user = $this->users->findById($userId) ?? throw new HttpError(401, 'Unknown user.');
+            $reply = $this->federated->forward($conversation, ['kind' => 'message', 'sender' => $this->federated->addressOf($user['username']), 'epoch' => $epoch, 'blob' => $message]);
+            $row = $this->messages->createFederated($conversationId, $epoch, 'message', $blob, $userId, $device['id'], null, self::originId($reply));
+        } else {
+            $row = $this->messages->createMls($conversationId, $epoch, $userId, $device['id'], 'message', $blob);
+            $this->federated?->fanOut($conversationId, $row);
+        }
         $this->conversations->markRead($conversationId, $userId, (int) $row['id']);
 
         $envelope = MessageRepository::envelope($row);
         $this->events->publish($this->conversations->memberIds($conversationId), 'message.created', ['message' => $envelope]);
+        $this->federated?->flush();
 
         return ['message' => $envelope];
     }
@@ -410,10 +489,18 @@ final class DeliveryService
         if ($raw === false || strlen($raw) !== SODIUM_CRYPTO_AUTH_KEYBYTES) {
             throw new HttpError(422, 'Malformed delivery key.');
         }
+        if ($conversation['origin_host'] !== null && $this->federated !== null) {
+            // The origin checks sealed posts too, so it has to agree on the key first.
+            $this->federated->forward($conversation, ['kind' => 'delivery-key', 'epoch' => $epoch, 'key' => $key]);
+        }
         if (!$this->conversations->setDeliveryKey($conversationId, $epoch, $raw)) {
             // Another member registered a different key. Everyone derives the same value
             // from the group, so one of them is not running the group this server sees.
             throw new HttpError(409, 'Another member registered a different delivery key for this epoch.');
+        }
+        if ($conversation['origin_host'] === null && $this->federated !== null) {
+            $this->federated->fanOutDeliveryKey($conversationId, $epoch, $raw);
+            $this->federated->flush();
         }
 
         return ['epoch' => $epoch, 'sealed' => true];
@@ -447,8 +534,17 @@ final class DeliveryService
             throw new HttpError(409, 'A revoked or departed device is still in the group: remove it with a commit before sending.');
         }
 
+        $blob = self::blob($message, 'message');
         try {
-            $row = $this->messages->createSealed($conversationId, $epoch, self::blob($message, 'message'), $rawTag);
+            if ($conversation['origin_host'] !== null && $this->federated !== null) {
+                // The tag was checked here with the key the whole group agreed on. The
+                // origin learns that one of this server's members posted, not which one.
+                $reply = $this->federated->forward($conversation, ['kind' => 'message', 'sealed' => true, 'mirror_id' => $conversationId, 'epoch' => $epoch, 'blob' => $message, 'tag' => $tag]);
+                $row = $this->messages->createFederated($conversationId, $epoch, 'message', $blob, null, null, null, self::originId($reply), $rawTag);
+            } else {
+                $row = $this->messages->createSealed($conversationId, $epoch, $blob, $rawTag);
+                $this->federated?->fanOut($conversationId, $row);
+            }
         } catch (\PDOException $e) {
             if ((string) $e->getCode() === '23000') {
                 throw new HttpError(409, 'That message was already delivered.');
@@ -458,6 +554,7 @@ final class DeliveryService
 
         $envelope = MessageRepository::envelope($row);
         $this->events->publish($this->conversations->memberIds($conversationId), 'message.created', ['message' => $envelope]);
+        $this->federated?->flush();
 
         return ['message' => $envelope];
     }
@@ -515,9 +612,12 @@ final class DeliveryService
             foreach ($affected as $conversationId) {
                 $this->conversations->setRotationRequired($conversationId, true);
             }
+            // Other servers in those conversations hear about it from the same transaction.
+            $this->federated?->deviceRevoked($user['username'], $deviceId, $affected);
 
             return $affected;
         });
+        $this->federated?->flush();
         foreach ($affected as $conversationId) {
             $this->events->publish($this->conversations->memberIds($conversationId), 'conversation.updated', ['conversation_id' => $conversationId]);
         }
@@ -549,6 +649,175 @@ final class DeliveryService
         $device = $this->requireDevice($userId, $deviceId);
 
         return $this->devices->takeSync($device['id']);
+    }
+
+    /**
+     * A member of a mirror commits: the origin orders it, then this server applies it.
+     * Only self-updates, the committer's own new devices and dropping revoked or departed
+     * devices are allowed here; adding or removing people happens on the origin.
+     *
+     * @param array<string, mixed> $device
+     * @param array<string, mixed> $conversation
+     * @param array<array-key, mixed> $welcomes
+     * @param list<string> $addUsernames
+     * @param list<string> $removeUsernames
+     * @param list<int|string> $removeDevices
+     * @return array<string, mixed>
+     */
+    private function commitThroughOrigin(int $userId, array $device, array $conversation, int $epoch, string $commit, array $welcomes, array $addUsernames, array $removeUsernames, array $removeDevices): array
+    {
+        $federated = $this->federated ?? throw new HttpError(503, 'Federation is not configured on this server.');
+        $conversationId = (int) $conversation['id'];
+        if ($addUsernames !== [] || $removeUsernames !== []) {
+            throw new HttpError(403, "People are added and removed by members on {$conversation['origin_host']}, which hosts this conversation.");
+        }
+        if ($epoch !== (int) $conversation['current_epoch']) {
+            throw new HttpError(409, 'The group moved to a new epoch. Process pending commits and try again.');
+        }
+        $commitRaw = self::blob($commit, 'commit');
+        // Welcomes only for my own devices that are not in the tree yet.
+        $welcomeRows = $this->validateWelcomes($welcomes, [$userId], $device['id'], $conversationId);
+        $drops = $federated->mirrorDrops($conversationId, $removeDevices);
+        $user = $this->users->findById($userId) ?? throw new HttpError(401, 'Unknown user.');
+        $me = $federated->addressOf($user['username']);
+        $added = array_map(static fn (array $d) => ['address' => $me, 'device_id' => (string) $d['device_id']], array_values(array_filter($this->devices->forUsers([$userId]), static fn (array $d) => isset($welcomeRows[$d['id']]))));
+
+        $reply = $federated->forward($conversation, ['kind' => 'commit', 'sender' => $me, 'epoch' => $epoch, 'blob' => $commit, 'removed_devices' => $drops['wire'], 'added_devices' => $added]);
+        try {
+            [$newEpoch, $row] = $this->conversations->transaction(function () use ($conversationId, $epoch, $welcomeRows, $drops, $userId, $device, $commitRaw, $reply, $federated): array {
+                $newEpoch = $this->conversations->advanceMlsEpoch($conversationId, $epoch, [], []);
+                $this->conversations->storeWelcomes($conversationId, $newEpoch, $welcomeRows);
+                $this->conversations->addDevices($conversationId, array_keys($welcomeRows), $newEpoch);
+                $this->conversations->removeDevices($conversationId, $drops['local'], $newEpoch);
+                $this->conversations->removeRemoteDevices($conversationId, $drops['remote'], $newEpoch);
+                $row = $this->messages->createFederated($conversationId, $epoch, 'commit', $commitRaw, $userId, $device['id'], null, self::originId($reply));
+                $this->conversations->setRotationRequired($conversationId, $federated->blocked($conversationId));
+
+                return [$newEpoch, $row];
+            });
+        } catch (\DomainException $e) {
+            // The origin took it but this mirror could not follow: its next event will retry.
+            throw new HttpError(409, $e->getMessage());
+        }
+
+        $memberIds = $this->conversations->memberIds($conversationId);
+        $envelope = MessageRepository::envelope($row);
+        $this->events->publish($memberIds, 'message.created', ['message' => $envelope]);
+        if ($welcomeRows !== []) {
+            $this->events->publish([$userId], 'mls.welcome', ['conversation_id' => $conversationId]);
+        }
+        $this->events->publish($memberIds, 'conversation.updated', ['conversation_id' => $conversationId, 'epoch' => $newEpoch]);
+
+        return ['message' => $envelope, 'conversation' => $this->chat->conversation($userId, $conversationId)];
+    }
+
+    /**
+     * Names as the client sends them: plain usernames, or name@host for people elsewhere.
+     *
+     * @param list<string> $names
+     * @return array{0: list<string>, 1: list<string>} local usernames, remote addresses
+     */
+    private function splitNames(array $names): array
+    {
+        $names = array_values(array_unique(array_map(static fn ($u) => strtolower(trim((string) $u)), $names)));
+        if ($this->federated === null) {
+            return [$names, []];
+        }
+
+        return $this->federated->split($names);
+    }
+
+    /**
+     * Welcomes for local devices are keyed by row id; welcomes for devices on other
+     * servers by address/device_id, and only for devices those servers' logs vouch for.
+     *
+     * @param array<array-key, mixed> $welcomes
+     * @param list<array{address: string, devices: list<array<string, mixed>>}> $remote
+     * @return array{0: array<int, mixed>, 1: array<string, string>} local (base64), remote (raw)
+     */
+    private function splitWelcomes(array $welcomes, array $remote): array
+    {
+        $allowed = FederatedConversations::welcomeKeys($remote);
+        $local = [];
+        $out = [];
+        foreach ($welcomes as $key => $b64) {
+            if (is_int($key)) {
+                $local[$key] = $b64;
+                continue;
+            }
+            if (!isset($allowed[$key])) {
+                throw new HttpError(422, 'A welcome was addressed to a device that is not in this conversation.');
+            }
+            $out[$key] = self::blob(is_string($b64) ? $b64 : '', 'welcome');
+        }
+
+        return [$local, $out];
+    }
+
+    /**
+     * Local devices in wire form, {address, device_id}.
+     *
+     * @param list<int> $rowIds
+     * @param list<int> $owners users whose devices may be listed (defaults to the tree)
+     * @return list<array{address: string, device_id: string}>
+     */
+    private function wireDevices(int $conversationId, array $rowIds, array $owners = []): array
+    {
+        if ($this->federated === null || !$this->federated->enabled() || $rowIds === []) {
+            return [];
+        }
+        $rows = $owners === [] ? $this->conversations->devicesIn($conversationId) : $this->devices->forUsers($owners);
+        foreach ($this->conversations->staleDevices($conversationId) as $d) {
+            $rows[] = $d;
+        }
+        $out = [];
+        foreach ($rows as $d) {
+            if (in_array((int) $d['id'], $rowIds, true)) {
+                $user = $this->users->findById((int) $d['user_id']);
+                if ($user !== null) {
+                    $out[(int) $d['id']] = ['address' => $this->federated->addressOf((string) $user['username']), 'device_id' => (string) $d['device_id']];
+                }
+            }
+        }
+
+        return array_values($out);
+    }
+
+    /**
+     * A local user as other servers see them: an address with raw keys.
+     *
+     * @param array<string, mixed> $user
+     * @return array{address: string, host: string, username: string, display_name: string, box_public: string, sign_public: string}
+     */
+    private function localAsRemote(array $user): array
+    {
+        $federated = $this->federated ?? throw new \LogicException('Federation is off.');
+
+        return [
+            'address' => $federated->addressOf((string) $user['username']),
+            'host' => $federated->host(),
+            'username' => (string) $user['username'],
+            'display_name' => (string) $user['display_name'],
+            'box_public' => base64_decode((string) $user['box_public'], true) ?: '',
+            'sign_public' => base64_decode((string) $user['sign_public'], true) ?: '',
+        ];
+    }
+
+    /** @param array<string, mixed> $conversation */
+    private function spansServers(array $conversation): bool
+    {
+        return ($conversation['origin_host'] ?? null) !== null || $this->conversations->remoteHosts((int) $conversation['id']) !== [];
+    }
+
+    /** @param array<string, mixed> $reply the origin's answer to a forwarded message or commit */
+    private static function originId(array $reply): int
+    {
+        $id = is_array($reply['message'] ?? null) ? (int) ($reply['message']['id'] ?? 0) : 0;
+        if ($id < 1) {
+            throw new HttpError(502, 'The server hosting this conversation answered without a message id.');
+        }
+
+        return $id;
     }
 
     /** @return array<string, mixed> */

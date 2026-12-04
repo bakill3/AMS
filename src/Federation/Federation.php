@@ -106,6 +106,25 @@ final class Federation
         ];
     }
 
+    /**
+     * A signed JSON POST to a pinned peer. Returns the HTTP status and raw body; a
+     * transport failure surfaces as a FederationException.
+     *
+     * @param array<string, mixed> $body
+     * @return array{status: int, body: string}
+     */
+    public function post(string $host, string $path, array $body): array
+    {
+        $host = self::validHost($host);
+        if ($host === $this->host()) {
+            throw new FederationException('A server does not federate with itself.');
+        }
+        $this->peer($host);
+        $json = json_encode($body, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES);
+
+        return $this->transport->request('POST', $this->origin($host) . $path, $this->sign('POST', $path, $json) + ['Content-Type' => 'application/json'], $json);
+    }
+
     private static function signedMessage(string $host, string $method, string $path, string $timestamp, string $nonce, string $body): string
     {
         return self::S2S_CONTEXT . $host . "\n" . strtoupper($method) . "\n" . $path . "\n" . $timestamp . "\n" . $nonce . "\n" . hash('sha256', $body);

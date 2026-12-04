@@ -394,6 +394,8 @@ final class ChatService
             || ($epochStarted !== null && time() - $epochStarted > $this->rotateEverySeconds)
             || $this->messages->countInEpoch($id, $currentEpoch) >= $this->rotateEveryMessages;
 
+        $remote = $this->remoteSide($id);
+
         $last = null;
         if ($row['last_id'] !== null && (int) $row['last_epoch'] >= (int) $row['my_joined_epoch']) {
             $last = MessageRepository::envelope([
@@ -402,6 +404,7 @@ final class ChatService
                 'epoch' => $row['last_epoch'],
                 'sender_id' => $row['last_sender_id'],
                 'device_id' => $row['last_device_id'],
+                'sender_address' => $row['last_sender_address'] ?? null,
                 'version' => $row['last_version'],
                 'counter' => $row['last_counter'],
                 'kind' => $row['last_kind'],
@@ -428,11 +431,39 @@ final class ChatService
             'sealed' => (int) ($row['sealed'] ?? 0) === 1,
             'members' => $this->conversations->members($id),
             'devices' => ($row['protocol'] ?? 'v3') === 'mls' ? $this->conversations->devicesIn($id) : [],
-            'stale_devices' => ($row['protocol'] ?? 'v3') === 'mls' ? $this->conversations->staleDevices($id) : [],
+            'stale_devices' => ($row['protocol'] ?? 'v3') === 'mls' ? [...$this->conversations->staleDevices($id), ...$remote['stale']] : [],
+            // Conversations that span servers: where it is hosted, and who lives elsewhere.
+            'origin_host' => $row['origin_host'] ?? null,
+            'remote_members' => $remote['members'],
             'keys' => $keys,
             'last_message' => $last,
             'unread' => (int) $row['unread'],
             'created_at' => (new \DateTimeImmutable($row['created_at'], new \DateTimeZone('UTC')))->format('Y-m-d\TH:i:s.v\Z'),
         ];
+    }
+
+    /**
+     * Members on other servers with the devices they have in the tree, and those of
+     * their devices their home server reported revoked (which block sending until a
+     * commit drops them, like a local stale device).
+     *
+     * @return array{members: list<array<string, mixed>>, stale: list<array<string, mixed>>}
+     */
+    private function remoteSide(int $conversationId): array
+    {
+        $devices = [];
+        $stale = [];
+        foreach ($this->conversations->remoteDevices($conversationId) as $d) {
+            $devices[$d['address']][] = $d['device_id'];
+            if ($d['revoked']) {
+                $stale[] = ['id' => $d['address'] . '/' . $d['device_id'], 'device_id' => $d['device_id'], 'username' => explode('@', $d['address'])[0], 'address' => $d['address']];
+            }
+        }
+        $members = [];
+        foreach ($this->conversations->remoteMembers($conversationId) as $m) {
+            $members[] = $m + ['devices' => $devices[$m['address']] ?? []];
+        }
+
+        return ['members' => $members, 'stale' => $stale];
     }
 }

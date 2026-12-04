@@ -61,7 +61,7 @@ final class Database
     public static function dropAll(PDO $pdo): void
     {
         $pdo->exec('SET FOREIGN_KEY_CHECKS = 0');
-        foreach ([...self::V1_TABLES, 'transparency_log', 'transparency_cosignatures', 'passkeys', 'attachments', 'conversation_keys', 'conversation_epochs', 'entropy_batches', 'device_sync', 'conversation_devices', 'mls_welcomes', 'key_packages', 'devices', 'federation_peers', 'recovery_keys'] as $table) {
+        foreach ([...self::V1_TABLES, 'transparency_log', 'transparency_cosignatures', 'passkeys', 'attachments', 'conversation_keys', 'conversation_epochs', 'entropy_batches', 'device_sync', 'conversation_devices', 'mls_welcomes', 'key_packages', 'devices', 'federation_peers', 'recovery_keys', 'conversation_remote_members', 'conversation_remote_devices', 'federation_outbox'] as $table) {
             $pdo->exec("DROP TABLE IF EXISTS `{$table}`");
         }
         $pdo->exec('SET FOREIGN_KEY_CHECKS = 1');

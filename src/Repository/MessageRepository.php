@@ -9,7 +9,7 @@ use PDO;
 
 final class MessageRepository
 {
-    private const COLUMNS = 'id, conversation_id, epoch, sender_id, device_id, version, counter, kind, nonce, ciphertext, signature, sealed_tag, created_at';
+    private const COLUMNS = 'id, conversation_id, epoch, sender_id, device_id, sender_address, origin_message_id, version, counter, kind, nonce, ciphertext, signature, sealed_tag, created_at';
 
     public function __construct(private readonly PDO $pdo)
     {
@@ -57,6 +57,39 @@ final class MessageRepository
             ->execute([$conversationId, $epoch, 'message', $blob, $tag]);
 
         return $this->find((int) $this->pdo->lastInsertId()) ?? throw new \RuntimeException('Message vanished after insert.');
+    }
+
+    /**
+     * Store an MLS row that arrived from another server, or that a local member sent
+     * into a conversation hosted elsewhere. `originMessageId` is the id the hosting server
+     * gave it; a second delivery of the same id returns the row already stored.
+     *
+     * @return array<string, mixed> the stored row
+     */
+    public function createFederated(int $conversationId, int $epoch, string $kind, string $blob, ?int $senderId, ?int $deviceRowId, ?string $senderAddress, ?int $originMessageId, ?string $tag = null): array
+    {
+        try {
+            $counter = $senderId !== null ? $this->nextCounter($conversationId, $epoch, $senderId) : 0;
+            $this->pdo->prepare('INSERT INTO messages (conversation_id, epoch, sender_id, device_id, sender_address, origin_message_id, version, counter, kind, nonce, ciphertext, signature, sealed_tag) VALUES (?, ?, ?, ?, ?, ?, 4, ?, ?, NULL, ?, NULL, ?)')
+                ->execute([$conversationId, $epoch, $senderId, $deviceRowId, $senderAddress, $originMessageId, $counter, $kind, $blob, $tag]);
+        } catch (\PDOException $e) {
+            if ((string) $e->getCode() === '23000' && $originMessageId !== null && ($existing = $this->findByOrigin($conversationId, $originMessageId)) !== null) {
+                return $existing;
+            }
+            throw $e;
+        }
+
+        return $this->find((int) $this->pdo->lastInsertId()) ?? throw new \RuntimeException('Message vanished after insert.');
+    }
+
+    /** @return array<string, mixed>|null */
+    public function findByOrigin(int $conversationId, int $originMessageId): ?array
+    {
+        $stmt = $this->pdo->prepare('SELECT ' . self::COLUMNS . ' FROM messages WHERE conversation_id = ? AND origin_message_id = ?');
+        $stmt->execute([$conversationId, $originMessageId]);
+        $row = $stmt->fetch();
+
+        return $row === false ? null : $row;
     }
 
     /** The counter the sender's next message in this epoch must carry. */
@@ -134,6 +167,7 @@ final class MessageRepository
             'version' => (int) $row['version'],
             'counter' => (int) $row['counter'],
             'device_id' => isset($row['device_id']) ? (int) $row['device_id'] : null,
+            'sender_address' => isset($row['sender_address']) ? (string) $row['sender_address'] : null,
             'kind' => (string) ($row['kind'] ?? 'message'),
             'nonce' => $row['nonce'] === null ? null : base64_encode($row['nonce']),
             'ciphertext' => base64_encode($row['ciphertext']),

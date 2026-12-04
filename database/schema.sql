@@ -285,3 +285,58 @@ CREATE TABLE IF NOT EXISTS recovery_keys (
     created_at       DATETIME(3)    NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
     CONSTRAINT fk_recovery_user FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- Cross-server conversations. A conversation lives on the server of whoever created it
+-- (the origin); every other server with a member keeps a mirror row that points back at
+-- it. Members who live elsewhere are listed here with the keys their home log vouched for.
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS origin_host VARCHAR(253) NULL AFTER created_by;
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS origin_id INT UNSIGNED NULL AFTER origin_host;
+ALTER TABLE conversations ADD UNIQUE KEY IF NOT EXISTS uq_conversations_origin (origin_host, origin_id);
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS sender_address VARCHAR(253) NULL AFTER device_id;
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS origin_message_id INT UNSIGNED NULL AFTER sender_address;
+ALTER TABLE messages ADD UNIQUE KEY IF NOT EXISTS uq_messages_origin (conversation_id, origin_message_id);
+
+CREATE TABLE IF NOT EXISTS conversation_remote_members (
+    conversation_id INT UNSIGNED NOT NULL,
+    address         VARCHAR(253) NOT NULL COMMENT 'username@host',
+    host            VARCHAR(253) NOT NULL,
+    username        VARCHAR(24)  NOT NULL,
+    display_name    VARCHAR(48)  NOT NULL,
+    box_public      BINARY(32)   NOT NULL,
+    sign_public     BINARY(32)   NOT NULL,
+    joined_epoch    INT UNSIGNED NOT NULL,
+    verified_at     DATETIME(3)  NULL COMMENT 'when this server last proved the keys against the member''s home log',
+    created_at      DATETIME(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    PRIMARY KEY (conversation_id, address),
+    KEY idx_remote_members_host (host),
+    CONSTRAINT fk_remote_members_conversation FOREIGN KEY (conversation_id) REFERENCES conversations (id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- Devices of remote members that are in an MLS tree hosted here. The origin needs them
+-- to know which leaves a commit may drop once their home server reports one revoked.
+CREATE TABLE IF NOT EXISTS conversation_remote_devices (
+    conversation_id INT UNSIGNED NOT NULL,
+    address         VARCHAR(253) NOT NULL,
+    device_id       CHAR(32)     NOT NULL,
+    joined_epoch    INT UNSIGNED NOT NULL,
+    removed_epoch   INT UNSIGNED NULL,
+    revoked_at      DATETIME(3)  NULL,
+    PRIMARY KEY (conversation_id, address, device_id),
+    CONSTRAINT fk_remote_devices_conversation FOREIGN KEY (conversation_id) REFERENCES conversations (id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- Signed server-to-server deliveries that did not get through yet. Delivered in order per
+-- host, so a message never overtakes the welcome or commit it depends on.
+CREATE TABLE IF NOT EXISTS federation_outbox (
+    id              BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    from_host       VARCHAR(253)    NOT NULL COMMENT 'the server identity that signs the delivery',
+    host            VARCHAR(253)    NOT NULL,
+    path            VARCHAR(255)    NOT NULL,
+    body            MEDIUMTEXT      NOT NULL,
+    attempts        INT UNSIGNED    NOT NULL DEFAULT 0,
+    last_error      TEXT            NULL,
+    next_attempt_at DATETIME(3)     NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    created_at      DATETIME(3)     NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    PRIMARY KEY (id),
+    KEY idx_outbox_host (from_host, host, id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

@@ -15,6 +15,8 @@ use Deost\Ams\Entropy\EntropyPool;
 use Deost\Ams\Entropy\FailoverSource;
 use Deost\Ams\Entropy\RandomOrgSource;
 use Deost\Ams\Federation\CurlTransport as FederationTransport;
+use Deost\Ams\Federation\FederatedConversations;
+use Deost\Ams\Federation\Outbox;
 use Deost\Ams\Federation\Federation;
 use Deost\Ams\Federation\Peers;
 use Deost\Ams\Http\Kernel;
@@ -232,6 +234,20 @@ final class App
             $this->transparency(),
             $this->events(),
             $this->chat(),
+            Env::get('AMS_HOST') !== null ? $this->federatedConversations() : null,
+        ));
+    }
+
+    public function federatedConversations(): FederatedConversations
+    {
+        return $this->once(FederatedConversations::class, fn () => new FederatedConversations(
+            $this->federation(),
+            $this->conversations(),
+            $this->messages(),
+            $this->devices(),
+            $this->users(),
+            new Outbox($this->pdo()),
+            $this->events(),
         ));
     }
 
