@@ -58,7 +58,7 @@ const els = Object.fromEntries(Object.entries({
   peerAvatar: '#peer-avatar', peerName: '#peer-name', peerStatus: '#peer-status', keyChip: '#key-chip', cipherToggle: '#cipher-toggle',
   cipherBanner: '#cipher-banner', back: '#back-btn', drawer: '#drawer', drawerTitle: '#drawer-title', drawerBody: '#drawer-body',
   drawerClose: '#drawer-close', scrim: '#scrim', pill: '#entropy-pill', conn: '#conn-status', meAvatar: '#me-avatar', meButton: '#me-button',
-  newGroup: '#new-group', trustBar: '#trust-bar', attachBtn: '#attach-btn', micBtn: '#mic-btn', callVoice: '#call-voice', callVideo: '#call-video', fileInput: '#file-input', tray: '#attach-tray', timerBtn: '#timer-btn',
+  newGroup: '#new-group', trustBar: '#trust-bar', attachBtn: '#attach-btn', pollBtn: '#poll-btn', pinBar: '#pin-bar', micBtn: '#mic-btn', callVoice: '#call-voice', callVideo: '#call-video', fileInput: '#file-input', tray: '#attach-tray', timerBtn: '#timer-btn',
   modal: '#modal', modalTitle: '#modal-title', modalBody: '#modal-body', modalClose: '#modal-close',
   unlock: '#unlock', unlockForm: '#unlock-form', unlockError: '#unlock-error', unlockPasskey: '#unlock-passkey', logout: '#logout-form',
 }).map(([k, sel]) => [k, $(sel)]));
@@ -77,7 +77,7 @@ const sameSender = (a, b) => (a.sender_id ?? a.sender_name) === (b.sender_id ?? 
 const userIdByName = (username) => [...state.users.values()].find((u) => u.username === username)?.id ?? null;
 
 function thread(id) {
-  if (!state.threads.has(id)) state.threads.set(id, { messages: [], pending: [], ids: new Set(), byPid: new Map(), orphans: new Map(), loaded: false, hasMore: false, loading: false });
+  if (!state.threads.has(id)) state.threads.set(id, { messages: [], pending: [], ids: new Set(), byPid: new Map(), orphans: new Map(), pins: new Map(), loaded: false, hasMore: false, loading: false });
   return state.threads.get(id);
 }
 
@@ -94,12 +94,21 @@ function thread(id) {
 /* -------------------------------------------------------------------------- */
 
 const REACTIONS = ['👍', '❤️', '😂', '😮', '😢', '🔥'];
-const isControl = (p) => !!(p && (p.react || p.edit || p.del));
+const isControl = (p) => !!(p && (p.react || p.edit || p.del || p.pin || p.vote));
 // Call signalling (offers, answers, joins) is stored like any message but never shown;
 // only the ring that starts a call appears in the thread.
 const isSignal = (p) => !!(p?.call && p.call.op !== 'ring');
 const isHidden = (p) => Cover.isCover(p) || isSignal(p);
-const controlTarget = (p) => p.react?.to ?? p.edit?.of ?? p.del?.of ?? null;
+const controlTarget = (p) => p.react?.to ?? p.edit?.of ?? p.del?.of ?? p.pin?.of ?? p.vote?.of ?? null;
+const MAX_POLL_OPTIONS = 10;
+// A poll is valid only with a question and 2 to 10 distinct, non-empty options.
+function pollOf(p) {
+  const poll = p?.poll;
+  if (!poll || typeof poll.q !== 'string' || !poll.q.trim() || !Array.isArray(poll.options)) return null;
+  const options = poll.options.filter((o) => typeof o === 'string' && o.trim()).map((o) => o.slice(0, 100));
+  if (options.length < 2 || options.length > MAX_POLL_OPTIONS || new Set(options).size !== options.length) return null;
+  return { q: poll.q.slice(0, 300), options, multi: poll.multi === true };
+}
 
 /** Apply one control message to its target, or park it until the target arrives. Returns true if it was a control message. */
 function absorb(t, msg) {
@@ -129,6 +138,19 @@ function absorb(t, msg) {
   } else if (p.del && same) {
     target.deleted = true;
     target.payload = { ...target.payload, text: '', att: [] };
+  } else if (p.pin) {
+    // Any member may pin or unpin; the newest change wins.
+    const prev = t.pins.get(pid);
+    if (!prev || prev.id < msg.id) t.pins.set(pid, { on: p.pin.on !== false, id: msg.id, by: msg.sender_id ?? msg.sender_name ?? null });
+  } else if (p.vote && pollOf(target.payload) && Array.isArray(p.vote.choices)) {
+    // One ballot per sender, newest wins; out-of-range or duplicate choices void it.
+    const poll = pollOf(target.payload);
+    const choices = p.vote.choices;
+    const valid = choices.every((i) => Number.isInteger(i) && i >= 0 && i < poll.options.length) && new Set(choices).size === choices.length && (poll.multi || choices.length <= 1);
+    const who = msg.sender_id ?? msg.sender_name ?? '?';
+    target.votes ??= new Map();
+    const prev = target.votes.get(who);
+    if (valid && (!prev || prev.id < msg.id)) target.votes.set(who, { choices, id: msg.id });
   }
   return true;
 }
@@ -644,6 +666,7 @@ function previewText(c) {
   if (msg.status !== 'ok') return '⚠ Unverified message';
   if (Cover.isCover(msg.payload)) return '🕶 Cover traffic';
   if (msg.payload.call) return `${who}📞 ${msg.payload.call.video ? 'Video' : 'Voice'} call`;
+  if (pollOf(msg.payload)) return `${who}📊 ${pollOf(msg.payload).q}`;
   if (expired(msg.payload)) return '⏳ Message disappeared';
   if (msg.payload.timer) return `${msg.sender_id === me.id ? 'You' : senderName(msg).split(' ')[0]} ${msg.payload.timer.seconds ? `set messages to disappear after ${timerLabel(msg.payload.timer.seconds)}` : 'turned disappearing messages off'}`;
   if (isControl(msg.payload)) {
@@ -717,7 +740,9 @@ function removeConversation(id) {
 
 async function openConversation(id) {
   if (!state.conversations.has(id)) return;
+  if (state.activeId !== id) state.pinIndex = 0;
   state.activeId = id;
+  renderPinBar(null);
   history.replaceState(null, '', `#c${id}`);
   root.classList.add('thread-open');
   els.empty.hidden = true;
@@ -818,6 +843,7 @@ function seenLabel(c, t) {
 function renderMessages({ scroll = 'auto' } = {}) {
   const c = current();
   if (!c) return;
+  renderPinBar(c);
   const t = thread(c.id);
   const box = els.messages;
   const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 140;
@@ -895,9 +921,11 @@ function messageNode(c, m, { cont, gap, seen }) {
 
   if (m.deleted) classes.push('deleted');
 
+  const poll = m.deleted ? null : pollOf(m.payload);
+  if (poll) text.replaceChildren();
   const node = h('div', { class: classes.join(' '), dataset: { id: String(m.id), ...(m.payload?.id ? { pid: m.payload.id } : {}) } },
     !mine && c.kind === 'group' && !cont ? h('span', { class: 'sender' }, senderName(m)) : null,
-    h('div', { class: 'bubble' }, quoteNode(c, m), media, text, meta),
+    h('div', { class: 'bubble' }, quoteNode(c, m), media, poll ? pollNode(c, m, poll) : null, text, meta),
     reactionsNode(c, m),
     m.pending || m.deleted || (m.status && m.status !== 'ok') ? null : actionsNode(c, m));
   if (seen) node.append(h('span', { class: 'seen' }, icon('checks'), seen));
@@ -922,6 +950,32 @@ function quoteNode(c, m) {
   }, h('strong', {}, who), h('span', {}, excerpt.replace(/\s+/g, ' ').slice(0, 140)));
 }
 
+/** A poll: the server stores it and every ballot as ordinary padded ciphertext, so only members see the question, options and tally. */
+function pollNode(c, m, poll) {
+  const ballots = [...(m.votes?.values() ?? [])];
+  const counts = poll.options.map((_, i) => ballots.filter((b) => b.choices.includes(i)).length);
+  const voters = ballots.filter((b) => b.choices.length).length;
+  const mineBallot = m.votes?.get(me.id)?.choices ?? [];
+  const choose = (i) => {
+    let next;
+    if (poll.multi) next = mineBallot.includes(i) ? mineBallot.filter((x) => x !== i) : [...mineBallot, i].sort((a, b) => a - b);
+    else next = mineBallot.includes(i) ? [] : [i];
+    sendControl(c, { vote: { of: m.payload.id, choices: next } });
+  };
+  return h('div', { class: 'poll', role: 'group', 'aria-label': `Poll: ${poll.q}` },
+    h('strong', { class: 'poll-q' }, icon('poll'), poll.q),
+    ...poll.options.map((o, i) => {
+      const share = voters ? Math.round((counts[i] / voters) * 100) : 0;
+      const picked = mineBallot.includes(i);
+      const opt = h('button', { class: `poll-opt${picked ? ' picked' : ''}`, type: 'button', 'aria-pressed': picked ? 'true' : 'false', disabled: m.pending ? true : undefined, onclick: () => choose(i) },
+        h('span', { class: 'poll-label' }, picked ? icon('check') : null, o), h('small', {}, `${counts[i]} · ${share}%`));
+      // Through the CSSOM: the CSP forbids inline style attributes.
+      opt.style.setProperty('--share', `${share}%`);
+      return opt;
+    }),
+    h('small', { class: 'poll-foot' }, `${voters} ${voters === 1 ? 'vote' : 'votes'} · ${poll.multi ? 'pick any' : 'pick one'} · tap again to take a vote back`));
+}
+
 function reactionsNode(c, m) {
   const counts = reactionCounts(m);
   if (!counts.length) return null;
@@ -938,7 +992,45 @@ function actionsNode(c, m) {
     h('button', { class: 'act', type: 'button', 'data-act': 'reply', title: 'Reply', onclick: () => startReply(m) }, icon('reply')),
     m.payload?.text ? h('button', { class: 'act', type: 'button', 'data-act': 'forward', title: 'Forward', onclick: () => openForwardPicker(m) }, icon('forward')) : null,
     mine && !m.payload?.att?.length ? h('button', { class: 'act', type: 'button', 'data-act': 'edit', title: 'Edit', onclick: () => startEdit(m) }, icon('edit')) : null,
+    h('button', { class: 'act', type: 'button', 'data-act': 'pin', title: isPinned(c, m) ? 'Unpin for everyone' : 'Pin for everyone', onclick: () => sendControl(c, { pin: { of: m.payload.id, on: !isPinned(c, m) } }) }, icon('pin')),
     mine ? h('button', { class: 'act danger', type: 'button', 'data-act': 'delete', title: 'Delete for everyone', onclick: () => deleteMessage(c, m) }, icon('trash')) : null);
+}
+
+const isPinned = (c, m) => typeof m.payload?.id === 'string' && thread(c.id).pins.get(m.payload.id)?.on === true;
+
+/** Send a control payload (pin, vote) and apply it locally at once. */
+async function sendControl(c, control) {
+  try {
+    const { message } = await transmit(c, { v: 2, id: C.hex(C.random(8)), ts: Date.now(), ...control });
+    addEnvelope(message);
+    if (c.protocol === 'mls') retryUndecoded(c.id);
+    if (state.activeId === c.id) renderMessages();
+    Cover.onActivity();
+  } catch (e) { toast(e.message); }
+}
+
+/** The bar above the thread: the newest pinned message, cycling through the rest on click. */
+function renderPinBar(c) {
+  const t = c ? thread(c.id) : null;
+  const pinned = t ? [...t.pins.entries()].filter(([pid, p]) => p.on && t.byPid.has(pid) && !t.byPid.get(pid).deleted).sort((a, b) => b[1].id - a[1].id).map(([pid]) => t.byPid.get(pid)) : [];
+  els.pinBar.hidden = !pinned.length;
+  if (!pinned.length) { els.pinBar.replaceChildren(); return; }
+  const at = Math.min(state.pinIndex ?? 0, pinned.length - 1);
+  const m = pinned[at];
+  const excerpt = (pollOf(m.payload)?.q ?? m.payload?.text ?? (m.payload?.att?.[0] ? `📎 ${m.payload.att[0].name}` : '')).replace(/\s+/g, ' ').slice(0, 120);
+  els.pinBar.replaceChildren(h('button', {
+    class: 'pin-jump', type: 'button', title: pinned.length > 1 ? 'Go to this message; click again for the next pinned one' : 'Go to the pinned message',
+    onclick: () => { jumpTo(m.id); state.pinIndex = (at + 1) % pinned.length; renderPinBar(c); },
+  }, icon('pin'), h('span', { class: 'pin-text' }, h('strong', {}, pinned.length > 1 ? `Pinned ${at + 1} of ${pinned.length}` : 'Pinned'), h('span', {}, excerpt))));
+}
+
+/** Scroll to a message by its row id and flash it; says so when it is not loaded. */
+function jumpTo(id) {
+  const node = els.messages.querySelector(`.msg[data-id="${id}"]`);
+  if (!node) { toast('That message is further up than what is loaded.'); return false; }
+  node.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  node.classList.remove('flash'); void node.offsetWidth; node.classList.add('flash');
+  return true;
 }
 
 async function react(c, m, emoji, on) {
@@ -1672,6 +1764,7 @@ function connect() {
     title: (cid) => { const c = state.conversations.get(cid); return c ? nameOf(c) : 'Call'; },
     direct: (cid) => state.conversations.get(cid)?.kind !== 'group',
     members: callMembers,
+    changed: (cid) => { if (state.activeId === cid) renderMessages(); },
     toast,
   });
   on('read', onRead);
@@ -1889,6 +1982,83 @@ async function startRemote({ user, address }) {
   toast(`Conversation started with ${user.display_name} on another server.`, 'ok');
 }
 
+/** Compose a poll: a question and 2 to 10 options, sent as one encrypted message. */
+function openPollComposer() {
+  const c = current();
+  if (!c) return;
+  const q = h('input', { class: 'input', id: 'poll-question', placeholder: 'Ask a question', maxlength: '300' });
+  const list = h('div', { class: 'poll-options' });
+  const multi = h('input', { type: 'checkbox', id: 'poll-multi' });
+  const create = h('button', { class: 'btn btn-primary btn-block', type: 'button', id: 'poll-create', disabled: true }, icon('poll'), 'Send poll');
+  const values = () => [...list.querySelectorAll('input')].map((i) => i.value.trim()).filter(Boolean);
+  const refresh = () => {
+    const v = values();
+    create.disabled = !q.value.trim() || v.length < 2 || new Set(v).size !== v.length;
+    // Keep one empty field at the end until the limit.
+    const inputs = [...list.querySelectorAll('input')];
+    if (inputs.every((i) => i.value.trim()) && inputs.length < MAX_POLL_OPTIONS) addOption();
+  };
+  const addOption = () => list.append(h('input', { class: 'input', placeholder: `Option ${list.children.length + 1}`, maxlength: '100', oninput: refresh }));
+  addOption(); addOption();
+  q.addEventListener('input', refresh);
+  create.addEventListener('click', async () => {
+    create.disabled = true;
+    const poll = { q: q.value.trim(), options: values(), multi: multi.checked };
+    try {
+      const { message } = await transmit(c, { v: 2, id: C.hex(C.random(8)), ts: Date.now(), text: poll.q, poll, ...(timerOf(c) ? { expires: Date.now() + timerOf(c) * 1000 } : {}) });
+      addEnvelope(message);
+      if (c.protocol === 'mls') retryUndecoded(c.id);
+      closeModal();
+      if (state.activeId === c.id) renderMessages({ scroll: 'bottom' });
+      renderList();
+    } catch (e) { create.disabled = false; toast(e.message); }
+  });
+  openModal('New poll', [
+    h('p', { class: 'fine' }, 'The question, options and every vote are end-to-end encrypted. The server stores them as ordinary messages and cannot count them.'),
+    q, list,
+    h('label', { class: 'toggle-row' }, multi, h('div', { class: 'member-main' }, h('strong', {}, 'Allow several answers'))),
+    create]);
+}
+
+/**
+ * Search messages on this device. MLS messages come from the kept plaintext, which stays
+ * encrypted at rest and is decrypted entry by entry in memory; v3 messages from the
+ * threads already decrypted in this tab. The query never leaves the browser.
+ */
+function searchMessages(q, limit = 30) {
+  const needle = q.toLocaleLowerCase();
+  const textOf = (p) => [p?.text, pollOf(p)?.options.join(' '), ...(p?.att ?? []).map((a) => a?.name)].filter((x) => typeof x === 'string').join(' ');
+  const found = new Map();
+  const consider = (id, cid, p, sender) => {
+    if (found.has(id) || !state.conversations.has(cid) || !p || isControl(p) || isHidden(p) || p.del) return;
+    const t = state.threads.get(cid);
+    const shown = t?.messages.find((x) => x.id === id);
+    if (shown?.deleted || shown?.expired || expired(p)) return;
+    const payload = shown?.payload ?? p;
+    const hay = textOf(payload);
+    const at = hay.toLocaleLowerCase().indexOf(needle);
+    if (at !== -1) found.set(id, { id, cid, sender, hay, at });
+  };
+  for (const t of state.threads.values()) for (const m of t.messages) consider(m.id, m.conversation_id, m.payload, m.sender_id === me.id ? me.username : (m.sender_name ?? null));
+  if (state.mls) for (const k of Mls.kept()) consider(k.id, k.c, k.p, k.s);
+  return [...found.values()].sort((a, b) => b.id - a.id).slice(0, limit);
+}
+
+function messageResultRow(r, q) {
+  const c = state.conversations.get(r.cid);
+  const start = Math.max(0, r.at - 40);
+  const before = (start ? '…' : '') + r.hay.slice(start, r.at);
+  const hit = r.hay.slice(r.at, r.at + q.length);
+  const after = r.hay.slice(r.at + q.length, r.at + q.length + 80);
+  return h('button', { class: 'row msg-hit', type: 'button', onclick: async () => {
+    hideResults(); els.search.value = '';
+    await openConversation(r.cid);
+    jumpTo(r.id);
+  } }, h('div', { class: 'row-main' },
+    h('span', { class: 'row-name' }, nameOf(c), r.sender ? h('small', {}, ` · ${r.sender === me.username ? 'you' : r.sender}`) : null),
+    h('span', { class: 'row-preview' }, before, h('mark', {}, hit), after)));
+}
+
 async function runSearch() {
   const q = els.search.value.trim();
   const seq = ++state.searchSeq;
@@ -1914,11 +2084,14 @@ async function runSearch() {
   try { users = await searchUsers(q); } catch { return; }
   if (seq !== state.searchSeq || document.activeElement !== els.search) return;
   const rows = users.map((u) => userRow(u, () => { hideResults(); els.search.value = ''; startDirect(u).catch((e) => toast(e.message)); }));
+  const hits = q.length >= 2 ? searchMessages(q) : [];
   els.results.replaceChildren(
     h('div', { class: 'section-label' }, q ? 'People' : 'People you know'),
     ...(rows.length ? rows : [h('div', { class: 'empty-note' }, q
       ? `No one matches “${q}”. Type a full @username to find someone new, or name@server for someone elsewhere; the server only sees a hash bucket.`
       : 'Nobody yet. Type a full @username to find someone.')]),
+    ...(q.length >= 2 ? [h('div', { class: 'section-label', title: 'Searched in this browser over messages it has decrypted. The query is not sent anywhere.' }, icon('lock'), 'Messages on this device'),
+      ...(hits.length ? hits.map((r) => messageResultRow(r, q)) : [h('div', { class: 'empty-note' }, 'No messages on this device match.')])] : []),
   );
   els.results.hidden = false;
 }
@@ -2503,6 +2676,7 @@ function wire() {
   els.input.addEventListener('input', () => { autosize(); updateComposer(); sendTyping(); });
   els.attachBtn.addEventListener('click', () => els.fileInput.click());
   els.micBtn.addEventListener('click', toggleRecording);
+  els.pollBtn.addEventListener('click', openPollComposer);
   els.callVoice.addEventListener('click', () => current() && Calls.start(current().id, false));
   els.callVideo.addEventListener('click', () => current() && Calls.start(current().id, true));
   els.timerBtn.addEventListener('click', () => { const c = current(); if (c) openTimerPicker(c); });

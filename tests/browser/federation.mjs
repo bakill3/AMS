@@ -184,6 +184,7 @@ if (!relayOffered && process.env.AMS_TURN !== '1') {
     try {
       const labels = await placeCall('relay');
       if (!labels.every((t) => t.includes('via relay'))) throw new Error(`not relayed: ${JSON.stringify(labels)}`);
+      if (process.env.GITHUB_ACTIONS) console.log(`::notice title=federation::relay-only call connected through TURN: ${labels.join(' / ')}`);
       await hangUp();
     } finally {
       for (const s of [alice, bob]) await s.page.evaluate(() => localStorage.removeItem('ams.callRelayOnly'));

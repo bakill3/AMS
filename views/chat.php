@@ -95,6 +95,8 @@
                 <span>This is everything the server holds: a nonce, padded XChaCha20-Poly1305 ciphertext and an Ed25519 signature. It has no key to read any of it.</span>
             </div>
 
+            <div class="pin-bar" id="pin-bar" hidden></div>
+
             <div class="messages" id="messages" role="log" aria-live="polite"></div>
 
             <div class="attach-tray" id="attach-tray" hidden></div>
@@ -104,6 +106,9 @@
                     <svg viewBox="0 0 24 24"><path d="m21.4 11.1-9.2 9.2a6 6 0 0 1-8.5-8.5l9.2-9.2a4 4 0 0 1 5.7 5.7l-9.2 9.2a2 2 0 0 1-2.8-2.8l8.5-8.5"/></svg>
                 </button>
                 <input type="file" id="file-input" hidden>
+                <button class="icon-btn poll-btn" id="poll-btn" type="button" title="Create an encrypted poll" aria-label="Create poll">
+                    <svg viewBox="0 0 24 24"><path d="M3 3v18h18"/><path d="M7 16v-3"/><path d="M12 16V8"/><path d="M17 16v-6"/></svg>
+                </button>
                 <button class="icon-btn mic-btn" id="mic-btn" type="button" title="Record an encrypted voice message" aria-label="Record voice message" aria-pressed="false">
                     <svg viewBox="0 0 24 24"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><path d="M12 17v5"/></svg>
                 </button>

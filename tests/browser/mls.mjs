@@ -204,6 +204,8 @@ await step('a group call connects over WebRTC with signalling only inside MLS me
     // Carol never answered; the caller leaving takes the ring away.
     await carol.page.waitForSelector('#call-incoming', { state: 'detached', timeout: 20000 });
     await bob.page.waitForSelector('#messages .sys.call-row', { timeout: 10000 });
+    // The call is over for everyone, so its row no longer offers to join it.
+    for (const s of [alice, bob]) await s.page.waitForFunction(() => { const rows = document.querySelectorAll('#messages .sys.call-row'); return rows.length && !rows[rows.length - 1].querySelector('button'); }, null, { timeout: 15000 }).catch((e) => { throw new Error(`${s.label} still offers to join the ended call: ${e.message.split(String.fromCharCode(10))[0]}`); });
   } finally {
     alice.page.off('request', watch);
   }
@@ -231,6 +233,69 @@ await step('call signals that are stale, unattributed or from outside the group 
   if (!outcome.member) throw new Error('bob has no leaf in carol\'s tree');
   if (!outcome.valid) throw new Error('control: a fresh ring from a member did not ring');
   for (const k of ['old', 'unsigned', 'outsider', 'unattributed']) if (outcome[k]) throw new Error(`a ${k} ring was shown`);
+});
+await step('polls, pins and on-device search work inside the MLS group, server-blind', async () => {
+  const question = `Which storm next ${suffix}?`;
+  const posted = [];
+  const watch = (r) => { if (r.method() === 'POST') posted.push(r.postDataBuffer() ?? Buffer.alloc(0)); };
+  alice.page.on('request', watch);
+  try {
+    await alice.page.click('#poll-btn');
+    await alice.page.fill('#poll-question', question);
+    const opts = alice.page.locator('#modal .poll-options input');
+    await opts.nth(0).fill('Supercell');
+    await opts.nth(1).fill('Derecho');
+    await opts.nth(2).fill('Haboob');
+    await alice.page.click('#poll-create');
+    // Bob and carol vote; everyone converges on the same tally.
+    for (const [s, choice] of [[bob, 'Derecho'], [carol, 'Derecho'], [alice, 'Supercell']]) {
+      const opt = s.page.locator(`#messages .msg .poll:has-text("${question}") .poll-opt:has-text("${choice}")`);
+      await opt.waitFor({ timeout: 30000 });
+      await opt.click();
+      await s.page.waitForSelector(`#messages .msg .poll:has-text("${question}") .poll-opt.picked:has-text("${choice}")`, { timeout: 30000 });
+    }
+    for (const s of [alice, bob, carol]) {
+      await s.page.waitForSelector(`#messages .poll:has-text("${question}") .poll-opt:has-text("Derecho") small:text-is("2 · 67%")`, { timeout: 30000 });
+      await s.page.waitForSelector(`#messages .poll:has-text("${question}") .poll-foot:has-text("3 votes")`, { timeout: 30000 });
+    }
+    // Changing a vote replaces the earlier ballot instead of adding one.
+    await bob.page.click(`#messages .poll:has-text("${question}") .poll-opt:has-text("Haboob")`);
+    await carol.page.waitForSelector(`#messages .poll:has-text("${question}") .poll-opt:has-text("Haboob") small:text-is("1 · 33%")`, { timeout: 30000 });
+    await carol.page.waitForSelector(`#messages .poll:has-text("${question}") .poll-opt:has-text("Derecho") small:text-is("1 · 33%")`, { timeout: 30000 });
+
+    // Carol pins the poll; the bar appears for everyone and jumps to it.
+    const pollMsg = carol.page.locator(`#messages .msg:has(.poll:has-text("${question}"))`);
+    await pollMsg.hover();
+    await pollMsg.locator('[data-act="pin"]').click();
+    for (const s of [alice, bob, carol]) await s.page.waitForSelector(`#pin-bar:not([hidden]) .pin-text:has-text("${question}")`, { timeout: 30000 });
+    await alice.page.click('#pin-bar .pin-jump');
+    await alice.page.waitForSelector(`#messages .msg.flash:has(.poll:has-text("${question}"))`, { timeout: 10000 });
+    await alice.page.screenshot({ path: `${OUT}/poll.png` });
+
+    // Nothing alice posted carried the question or the options in the clear.
+    for (const b of posted) for (const t of [question, 'Supercell', 'Derecho', 'Haboob']) if (b.includes(Buffer.from(t))) throw new Error(`a POST carried "${t}" in the clear`);
+  } finally {
+    alice.page.off('request', watch);
+  }
+
+  // Search runs in the browser: typing a query sends no request containing it.
+  const needle = `vortex${suffix}`;
+  await bob.page.fill('#composer-input', `the ${needle} formed at dusk`);
+  await bob.page.click('#send-btn');
+  await alice.page.waitForSelector(`#messages .bubble:has-text("${needle}")`, { timeout: 30000 });
+  const urls = [];
+  const spy = (r) => urls.push(r.url() + ' ' + (r.postData() ?? ''));
+  alice.page.on('request', spy);
+  try {
+    await alice.page.click('#search');
+    await alice.page.fill('#search', needle);
+    await alice.page.waitForSelector(`#search-results .msg-hit:has(mark:text-is("${needle}"))`, { timeout: 15000 });
+    if (urls.some((u) => u.includes(needle))) throw new Error('the search query was sent to the server');
+    await alice.page.click(`#search-results .msg-hit:has(mark:text-is("${needle}"))`);
+    await alice.page.waitForSelector(`#messages .msg.flash .bubble:has-text("${needle}")`, { timeout: 10000 });
+  } finally {
+    alice.page.off('request', spy);
+  }
 });
 await step('settings lists this device', async () => {
   await bob.page.click('#me-button');

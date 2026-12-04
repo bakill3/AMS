@@ -41,7 +41,7 @@ Everything below is in the code, wired into the app and covered by tests that ru
   </tr>
 </table>
 
-Signatures stay Ed25519, so authentication is classical ([docs/PQ-AUTH.md](docs/PQ-AUTH.md) explains why). A new device is added to every group by one of the owner's open sessions and receives that session's opened history. Accounts are zero-knowledge: Argon2id in the browser derives a login key and a vault key, and passkeys with the WebAuthn PRF extension unlock the keys without the password. Contact discovery sends a hash bucket, not the name. Attachments and voice messages are encrypted before upload (in MLS groups each file gets its own key inside the MLS message), payloads are padded to fixed sizes, and an opt-in setting sends cover traffic the server cannot tell from real messages. Voice and video calls, screen sharing and group calls of up to eight devices run on WebRTC, with the offers and answers sent as MLS messages so the server cannot sit in the middle.
+Signatures stay Ed25519, so authentication is classical ([docs/PQ-AUTH.md](docs/PQ-AUTH.md) explains why). A new device is added to every group by one of the owner's open sessions and receives that session's opened history. Accounts are zero-knowledge: Argon2id in the browser derives a login key and a vault key, and passkeys with the WebAuthn PRF extension unlock the keys without the password. Contact discovery sends a hash bucket, not the name. Attachments and voice messages are encrypted before upload (in MLS groups each file gets its own key inside the MLS message), payloads are padded to fixed sizes, and an opt-in setting sends cover traffic the server cannot tell from real messages. Polls, pinned messages and search all stay inside the encryption: votes are encrypted messages each device tallies itself, and search runs in the browser over what it has decrypted. Voice and video calls, screen sharing and group calls of up to eight devices run on WebRTC, with the offers and answers sent as MLS messages so the server cannot sit in the middle.
 
 **Which suite.** The server publishes a signed, versioned list of allowed, preferred and deprecated MLS ciphersuites. Browsers pin the version so the list can only tighten, publish key packages on the preferred suite, and re-key a group on a deprecated suite before the next message. Three suites are compiled in; the hybrid ML-KEM-768 + X25519 one with AES-128-GCM is the default.
 
@@ -55,7 +55,7 @@ Signatures stay Ed25519, so authentication is classical ([docs/PQ-AUTH.md](docs/
 
 **If the password is lost.** A recovery code, created in Settings and shown once, wraps the keys in the browser. Proving it sets a new password and changes nothing else: same keys, same devices, same passkeys, same safety number. The server holds a hash and a ciphertext it cannot open.
 
-**Not implemented.** Moving a conversation to another hosting server, pins, search, on-device AI, reproducible wasm builds and signed releases. AMS has not been independently audited.
+**Not implemented.** Moving a conversation to another hosting server, on-device AI, reproducible wasm builds and signed releases. AMS has not been independently audited.
 
 <img src="docs/brand/divider.svg" width="100%" alt="">
 

@@ -161,6 +161,11 @@ timer: {seconds}            from now, this sender's messages disappear after `se
                             (0 turns it off); shown as a notice, applied by everyone
 expires: <unix ms>          this message is dropped by every device at that time
 fwd:   {who}                this text was forwarded; `who` names its original sender
+poll:  {q, options, multi}  with `text` = q: a poll of 2 to 10 distinct options
+vote:  {of, choices}        the sender's ballot on poll `of` (option indexes; empty
+                            takes the vote back); the newest ballot per sender wins
+pin:   {of, on}             pins (on: true) or unpins payload `of` for everyone; the
+                            newest change wins
 ```
 
 A device drops an expired message from its thread, its decode cache and the plaintext
@@ -171,13 +176,22 @@ device; in a v3 conversation a member who still holds the epoch key could. `@nam
 tokens that match a member are rendered as mentions; nothing about them leaves the
 payload.
 
-`react`, `edit` and `del` payloads are control payloads: a client applies them to the
+`react`, `edit`, `del`, `vote` and `pin` payloads are control payloads: a client applies them to the
 message they name and never shows them as messages. An edit or deletion is honoured only
 when its sender is the sender of the original, as established by the signature (v3) or
-the credential or sealed-sender tag (MLS); a reaction is honoured from any member. The
+the credential or sealed-sender tag (MLS); a reaction, vote or pin is honoured from any
+member. A ballot with an index out of range, a repeated index, or several choices on a
+single-answer poll is ignored, so a member can neither stuff a poll nor vote twice; the
+tally is computed by each device from the ballots it decrypted. The
 server stores each as one more padded row and cannot tell a reaction from a message.
 Deleting cannot reach a copy another device already decrypted, and the attachment's
 ciphertext stays on the server until the conversation is deleted.
+
+**Search** runs in the browser over messages this device has decrypted: the threads open
+in the tab and the plaintext kept for MLS history (§8), which stays encrypted at rest and
+is decrypted entry by entry in memory while searching. The query is never sent. Typing a
+single word in the same box still runs contact discovery for that word, which sends one
+of 256 hash buckets ("Finding people", §1), never the word itself.
 
 The server verifies the signature against the sender's registered Ed25519 key and
 rejects anything else, then stores and relays `{version, counter, nonce, ciphertext,

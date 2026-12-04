@@ -456,6 +456,23 @@ function recallRaw(messageId) {
   }
 }
 
+/**
+ * Every message this device kept, decrypted one at a time in memory. Search runs over
+ * this; nothing decrypted is written back, so there is no plaintext index at rest.
+ * Yields {id, c: conversation id, p: payload, s: sender}.
+ */
+export function* kept() {
+  if (!wrapKey || !store) return;
+  const prefix = `${keys.snapshot}.m.`;
+  for (let i = 0; i < store.length; i++) {
+    const k = store.key(i);
+    if (!k?.startsWith(prefix)) continue;
+    const id = Number(k.slice(prefix.length));
+    const entry = Number.isInteger(id) ? recallRaw(id) : null;
+    if (entry) yield { id, c: entry.c, p: entry.p, s: entry.s ?? null };
+  }
+}
+
 /** Drop the kept plaintext of one message, e.g. when it disappears. */
 export function forgetMessage(messageId) {
   if (!store || !keys) return;

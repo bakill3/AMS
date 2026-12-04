@@ -557,7 +557,8 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width:
 .attach-btn, .mic-btn { width: 44px; height: 48px; border-radius: 14px; }
 .mic-btn.recording { color: var(--danger); animation: pulse 1.2s ease-in-out infinite; }
 .tray-chip.recording { border-color: rgba(251, 113, 133, 0.45); background: rgba(251, 113, 133, 0.1); color: #ffe4e6; }
-.att-voice audio { width: min(320px, 100%); height: 40px; }
+.att-voice { width: min(300px, 62vw); }
+.att-voice audio { display: block; width: 100%; height: 40px; }
 .attach-tray { padding: 0 clamp(14px, 4vw, 48px); }
 .tray-chip { display: inline-flex; align-items: center; gap: 8px; padding: 7px 8px 7px 12px; border-radius: 12px; border: 1px solid rgba(94, 234, 212, 0.35); background: rgba(94, 234, 212, 0.08); color: #ccfbf1; font-size: 13px; }
 .tray-chip.busy { padding-right: 12px; }
@@ -689,3 +690,27 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width:
 .call-btn.hangup { background: var(--danger); border-color: var(--danger); color: #1b0710; }
 .call-btn:focus-visible { outline: 2px solid var(--teal); outline-offset: 2px; }
 @media (prefers-reduced-motion: reduce) { .call-pulse { animation: none; } }
+
+/* Pins, polls, message search --------------------------------------------- */
+.pin-bar { border-bottom: 1px solid var(--line); background: var(--panel-2); }
+.pin-jump { display: flex; align-items: center; gap: 10px; width: 100%; padding: 8px 18px; border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.pin-jump:hover { background: rgba(148, 163, 184, 0.06); }
+.pin-jump svg, .poll-q svg, .section-label svg { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; color: var(--teal); }
+.pin-text { display: grid; min-width: 0; font-size: 13px; }
+.pin-text strong { font-size: 12px; color: var(--teal); }
+.pin-text span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--muted); }
+.poll-btn { width: 44px; height: 48px; border-radius: 14px; }
+.poll { display: grid; gap: 6px; min-width: min(300px, 70vw); margin-bottom: 4px; }
+.poll-q { display: flex; align-items: center; gap: 8px; font-size: 14.5px; }
+.poll-opt { position: relative; display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 10px; border-radius: 10px; border: 1px solid rgba(255, 255, 255, 0.18); background: linear-gradient(90deg, rgba(94, 234, 212, 0.18) var(--share, 0%), rgba(7, 10, 18, 0.25) var(--share, 0%)); color: inherit; font: inherit; font-size: 13.5px; text-align: left; cursor: pointer; }
+.poll-opt.picked { border-color: rgba(94, 234, 212, 0.6); }
+.poll-opt:focus-visible { outline: 2px solid var(--teal); outline-offset: 2px; }
+.poll-opt small { opacity: 0.75; font-size: 11.5px; white-space: nowrap; }
+.poll-label { display: inline-flex; align-items: center; gap: 6px; min-width: 0; overflow-wrap: anywhere; }
+.poll-label svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 2.5; }
+.poll-foot { opacity: 0.7; font-size: 11.5px; }
+.poll-options { display: grid; gap: 8px; }
+.section-label svg { width: 12px; height: 12px; vertical-align: -1px; margin-right: 4px; }
+.msg-hit { width: 100%; border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.msg-hit .row-preview { white-space: normal; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.msg-hit mark { background: rgba(94, 234, 212, 0.25); color: inherit; border-radius: 3px; padding: 0 1px; }

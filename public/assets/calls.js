@@ -38,6 +38,7 @@ const live = new Map(); // call id -> set of device handles in it
  *   name(handle, conversationId) -> display name,
  *   title(conversationId) -> conversation name,
  *   direct(conversationId) -> true for a one-to-one conversation,
+ *   changed(conversationId) -> a call in that conversation started or ended (redraw rows),
  *   members(conversationId) -> Set of MLS credentials of devices that may be in a call
  *     (leaves of the current tree, minus devices revoked or no longer members),
  *   toast(text, kind?)
@@ -52,7 +53,14 @@ export function init(h0) {
 }
 
 export const current = () => active;
-export const isLive = (id) => (live.get(id)?.size ?? 0) > 0 && !(active?.id === id);
+// A call counts as going on while someone is in it and the last signal about it is
+// recent; devices that crash or lose the network never send 'leave', so a call nobody
+// has signalled about for a while is treated as over.
+const LIVE_MS = 10 * 60_000;
+export const isLive = (id) => {
+  const entry = live.get(id);
+  return !!entry && entry.who.size > 0 && Date.now() - entry.at < LIVE_MS && active?.id !== id;
+};
 // Calls through the TURN relay only, so the other side never learns this browser's address.
 export const relayOnly = () => localStorage.getItem('ams.callRelayOnly') === '1';
 export const setRelayOnly = (on) => (on ? localStorage.setItem('ams.callRelayOnly', '1') : localStorage.removeItem('ams.callRelayOnly'));
@@ -60,11 +68,22 @@ export const supported = () => typeof RTCPeerConnection !== 'undefined' && !!nav
 const userOf = (handle) => String(handle).split('/')[0];
 const randomId = () => [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, '0')).join('');
 
-function track(id, op, from) {
-  if (!live.has(id)) live.set(id, new Set());
-  const set = live.get(id);
-  if (op === 'ring' || op === 'join') set.add(from);
-  if (op === 'leave') set.delete(from);
+function track(id, op, from, at = Date.now()) {
+  if (!live.has(id)) live.set(id, { who: new Set(), at: 0 });
+  const entry = live.get(id);
+  entry.at = Math.max(entry.at, at);
+  const before = isLive(id);
+  if (op === 'ring' || op === 'join') entry.who.add(from);
+  if (op === 'leave') entry.who.delete(from);
+  if (isLive(id) !== before) changedIn.add(id);
+}
+
+// Calls whose live state changed since the app last redrew; flushed after each signal.
+const changedIn = new Set();
+function flushChanged(cid) {
+  if (!changedIn.size) return;
+  changedIn.clear();
+  hooks.changed?.(cid);
 }
 
 /**
@@ -77,12 +96,15 @@ export function receive(conversationId, msg, from) {
   if (!hooks || !call || !from || seen.has(msg.id)) return;
   seen.add(msg.id);
   if (typeof call.id !== 'string' || !/^[0-9a-f]{32}$/.test(call.id) || !OPS.has(call.op)) return;
-  track(call.id, call.op, from);
-  if (from === hooks.self()) return;
-  if (!(typeof call.at === 'number' && Math.abs(Date.now() - call.at) < FRESH_MS)) return;
-  // MLS proves which leaf sent this; a leaf that is about to be removed (its device was
-  // revoked, or its owner left) is no longer someone to talk to.
-  if (!hooks.members(conversationId).has(from)) return;
+  const own = from === hooks.self();
+  // MLS proves which leaf sent this. Only fresh signals from current members count, both
+  // for answering and for whether a call shows as going on; a leaf that is about to be
+  // removed (its device was revoked, or its owner left) is no longer someone to talk to.
+  if (!own && !(typeof call.at === 'number' && Math.abs(Date.now() - call.at) < FRESH_MS)) return;
+  if (!own && !hooks.members(conversationId).has(from)) return;
+  track(call.id, call.op, from, call.at);
+  flushChanged(conversationId);
+  if (own) return;
   const mineElsewhere = userOf(from) === userOf(hooks.self());
   const forMe = call.to === hooks.self();
 
@@ -118,7 +140,7 @@ export function receive(conversationId, msg, from) {
       if (incoming?.id === call.id && incoming.from === from) { incoming = null; hooks.toast(`Missed call from ${hooks.name(from, conversationId)}`); render(); }
       if (active?.id === call.id) {
         drop(from);
-        if (active.hadPeer && active.peers.size === 0) end('Call ended');
+        if (active.hadPeer && active.peers.size === 0) endAndLeave('Call ended');
       }
       return;
     case 'decline':
@@ -143,7 +165,10 @@ export function reconcile(cid) {
   for (const handle of [...active.peers.keys()]) {
     if (!members.has(handle)) drop(handle, `${hooks.name(handle, cid)} was removed from the call`);
   }
-  if (active.hadPeer && active.peers.size === 0) end('Call ended');
+  // No leave signal here: the membership change that ended the call reaches every
+  // device, and posting into a group that still has a stale leaf would race the commit
+  // that removes it.
+  if (active.hadPeer && active.peers.size === 0) { live.delete(active.id); end('Call ended'); }
 }
 
 /** End everything at once, for example when this device is revoked. */
@@ -229,14 +254,29 @@ function joined(seq) {
 function leave(notify = true) {
   if (!active) return;
   const { id, cid } = active;
+  // Whoever hangs up last ends the call for this device's view too; the others' joins are
+  // only known from their signals, and a device the call ended on never sends a leave.
+  if (notify && active.peers.size === 0) live.delete(id);
   end();
   if (notify) signal(cid, { id, op: 'leave' }).catch(() => {});
 }
 export const hangUp = () => leave(true);
 
+// The call ended under us (everyone else left): say so, so nobody's view keeps it open.
+function endAndLeave(message) {
+  if (!active) return;
+  const { id, cid } = active;
+  end(message);
+  signal(cid, { id, op: 'leave' }).catch(() => {});
+}
+
 function end(message) {
   if (!active) return;
   clearTimeout(active.noAnswer);
+  // Our own leave is never fed back through receive(); record it here.
+  live.get(active.id)?.who.delete(hooks.self());
+  const cid = active.cid;
+  queueMicrotask(() => hooks.changed?.(cid));
   for (const handle of [...active.peers.keys()]) drop(handle);
   for (const s of [active.local, active.screen]) s?.getTracks().forEach((t) => t.stop());
   active = null;
