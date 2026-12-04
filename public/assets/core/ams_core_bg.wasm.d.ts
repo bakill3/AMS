@@ -29,6 +29,7 @@ export const mlsclient_joinFromWelcome: (a: number, b: number, c: number) => [nu
 export const mlsclient_keyPackage: (a: number) => [number, number, number, number];
 export const mlsclient_keyPackageCiphersuite: (a: number, b: number, c: number) => [number, number, number, number];
 export const mlsclient_keyPackageFor: (a: number, b: number, c: number) => [number, number, number, number];
+export const mlsclient_keyPackageInfo: (a: number, b: number, c: number) => [number, number, number];
 export const mlsclient_members: (a: number, b: number, c: number) => [number, number, number];
 export const mlsclient_mergePendingCommit: (a: number, b: number, c: number) => [number, number];
 export const mlsclient_new: (a: number, b: number) => [number, number, number];
