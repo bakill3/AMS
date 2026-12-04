@@ -86,6 +86,9 @@ services:
       retries: 5
     environment:
       <<: *app-env
+    volumes:
+      # The app key lives here; the worker signs with the log key derived from it.
+      - storage:/var/www/html/storage
     depends_on:
       web:
         condition: service_healthy
@@ -106,6 +109,9 @@ services:
     environment:
       <<: *app-env
       AMS_HOST: peer
+    volumes:
+      # The app key lives here; the worker signs with the log key derived from it.
+      - storage:/var/www/html/storage
     depends_on:
       web:
         condition: service_healthy
