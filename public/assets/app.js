@@ -14,7 +14,7 @@ import * as Backup from './backup.js';
 import * as Crdt from './crdt.js';
 import * as Folders from './folders.js';
 import * as Ai from './ai.js';
-import { api, apiBytes, setCsrf } from './api.js';
+import { api, apiBytes, setCsrf, startSignOut } from './api.js';
 import {
   $, h, icon, avatar, toast, debounce, timeFmt, dateTimeFmt, shortTime, dayLabel, number, bytes, fpFormat, scramble,
 } from './dom.js';
@@ -3644,7 +3644,7 @@ function wire() {
   els.modalClose.addEventListener('click', closeModal);
   els.modal.addEventListener('click', (e) => { if (e.target === els.modal) closeModal(); });
   els.back.addEventListener('click', closeThread);
-  els.logout.addEventListener('submit', () => Vault.clear());
+  els.logout.addEventListener('submit', () => { startSignOut(); Vault.clear(); });
 
   document.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); els.search.focus(); }

@@ -12,6 +12,11 @@ export class ApiError extends Error {
 }
 
 // `anonymous` sends no cookie and no CSRF token: for routes that must not learn who we are.
+// Set once the sign-out form is submitted: requests still in flight then get 401s, and
+// redirecting on those would abort the sign-out navigation itself.
+let signingOut = false;
+export const startSignOut = () => { signingOut = true; };
+
 export async function api(path, { method = 'GET', body, raw, redirectOn401 = true, anonymous = false } = {}) {
   const headers = anonymous ? { Accept: 'application/json' } : { Accept: 'application/json', 'X-CSRF-Token': csrf };
   let payload;
@@ -25,7 +30,7 @@ export async function api(path, { method = 'GET', body, raw, redirectOn401 = tru
 
   const res = await fetch(path, { method, credentials: anonymous ? 'omit' : 'same-origin', headers, body: payload });
   if (res.status === 401 && redirectOn401 && !anonymous) {
-    location.href = '/login';
+    if (!signingOut) location.href = '/login';
     throw new ApiError('Signed out', 401);
   }
   const data = await res.json().catch(() => ({}));
