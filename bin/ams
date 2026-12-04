@@ -85,7 +85,17 @@ switch ($command) {
         break;
 
     case 'seed':
-        require $app->root . '/database/seed.php';
+        // The seed checks for demo data, then creates it; with two containers seeding at
+        // once both would see none. Take the same lock as migrate.
+        $lock = $app->pdo()->query("SELECT GET_LOCK('ams.migrate', 300)");
+        if ($lock === false || (int) $lock->fetchColumn() !== 1) {
+            $fail('Timed out waiting for another container to finish setting up.');
+        }
+        try {
+            require $app->root . '/database/seed.php';
+        } finally {
+            $app->pdo()->query("SELECT RELEASE_LOCK('ams.migrate')");
+        }
         break;
 
     case 'entropy:warm':
