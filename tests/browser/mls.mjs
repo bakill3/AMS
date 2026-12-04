@@ -900,11 +900,25 @@ await step('a deprecated suite re-keys the group before the next send, and back 
   let shown = await suiteShown(bob);
   if (!shown.status.includes('Deprecated')) throw new Error('inspector does not flag the deprecated suite: ' + JSON.stringify(shown));
   const first = await alice.page.evaluate(async (id) => (await (await fetch(`/api/conversations/${id}`)).json()).conversation.group_id, groupConvId);
+  // Hold one Welcome fetch of alice's, answered before bob re-keys, so bob's Welcome
+  // arrives while that stale drain is still running: it must still be picked up.
+  let held = false;
+  await alice.page.route('**/welcomes', async (route) => {
+    if (held) return route.continue();
+    held = true;
+    const response = await route.fetch();
+    await new Promise((r) => setTimeout(r, 4000));
+    await route.fulfill({ response });
+  });
+  await alice.page.evaluate(async () => { (await import('/assets/mls.js')).drainWelcomes(); });
+  await alice.page.waitForTimeout(500);
   const text = `after re-key ${suffix}`;
   await bob.page.fill('#composer-input', text);
   await bob.page.click('#send-btn');
   await alice.page.waitForSelector(`#messages .msg.peer .bubble:has-text("${text}")`, { timeout: 45000 });
   await carol.page.waitForSelector(`#messages .msg.peer .bubble:has-text("${text}")`, { timeout: 45000 });
+  await alice.page.unroute('**/welcomes');
+  if (!held) throw new Error('the Welcome fetch was not held');
   const second = await alice.page.evaluate(async (id) => (await (await fetch(`/api/conversations/${id}`)).json()).conversation.group_id, groupConvId);
   if (second === first) throw new Error('the group was not re-keyed');
   shown = await suiteShown(bob);

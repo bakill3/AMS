@@ -396,12 +396,19 @@ export function process(c, env) {
 
 /** Pull and apply pending Welcomes. Returns the conversation ids we joined. */
 let draining = null;
+let rerun = null;
 export function drainWelcomes() {
   // Two triggers can fire together (the stream opening and an mls.welcome event);
   // a welcome fetched twice fails the second time because its key package is spent.
-  if (draining) return draining;
-  draining = drainOnce().finally(() => { draining = null; });
-  return draining;
+  if (!draining) {
+    draining = drainOnce().finally(() => { draining = null; });
+    return draining;
+  }
+  // A drain is already running, but it may have fetched the list before the Welcome
+  // this caller was told about was stored. Run once more after it, shared by everyone
+  // who asks in the meantime; otherwise that Welcome waits for some unrelated trigger.
+  rerun ??= draining.catch(() => []).then(() => { rerun = null; return drainWelcomes(); });
+  return rerun;
 }
 
 async function drainOnce() {

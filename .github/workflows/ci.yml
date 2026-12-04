@@ -107,7 +107,7 @@ jobs:
           node-version: 22
       - run: for f in public/assets/*.js; do node --check "$f"; done
       - name: JavaScript unit tests (document CRDT convergence)
-        run: node --test tests/js/
+        run: node --test tests/js/*.test.mjs
       - uses: shivammathur/setup-php@v2
         with:
           php-version: "8.3"
