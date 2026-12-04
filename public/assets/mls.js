@@ -244,6 +244,9 @@ async function claim(usernames, target = suite()) {
   const reply = await api('/api/mls/key-packages/claim', { method: 'POST', body: { usernames } });
   const { accepted, rejected } = await verified(reply, reply.devices.filter((d) => usable(d, target)));
   if (rejected.length) console.warn('AMS: refused key packages', rejected.map((r) => `${r.device.device_id}: ${r.reason}`));
+  // A person whose every offered package failed is not quietly left out of the group.
+  const refusedOutright = rejected.find((r) => !accepted.some((a) => a.user_id === r.device.user_id));
+  if (refusedOutright) throw new Error(`No device could be added for ${refusedOutright.device.address ?? refusedOutright.device.user_id}: ${refusedOutright.reason}.`);
   if (!accepted.length) {
     throw new Error(rejected.length ? `No device could be added: ${rejected[0].reason}.` : 'None of those people have an MLS-capable device online yet.');
   }
