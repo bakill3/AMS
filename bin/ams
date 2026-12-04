@@ -64,6 +64,12 @@ switch ($command) {
                 sleep(2);
             }
         }
+        // Several containers (web, peer) start at once against one database. Their DDL
+        // must not interleave, so only one applies the schema at a time.
+        $lock = $pdo->query("SELECT GET_LOCK('ams.migrate', 300)");
+        if ($lock === false || (int) $lock->fetchColumn() !== 1) {
+            $fail('Timed out waiting for another migration to finish.');
+        }
         if (in_array('--fresh', $flags, true)) {
             Database::dropAll($pdo);
             $say('Dropped all AMS tables.');
@@ -72,6 +78,8 @@ switch ($command) {
             $count = Database::migrate($pdo, $app->root . '/database/schema.sql');
         } catch (RuntimeException $e) {
             $fail($e->getMessage());
+        } finally {
+            $pdo->query("SELECT RELEASE_LOCK('ams.migrate')");
         }
         $say("Schema is up to date ({$count} statements applied).");
         break;

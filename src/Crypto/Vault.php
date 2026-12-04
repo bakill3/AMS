@@ -56,12 +56,21 @@ final class Vault
             throw new CryptoException("Unable to create storage directory: {$storageDir}");
         }
 
-        if (file_put_contents($file, self::encodeAppKey(random_bytes(32)) . "\n", LOCK_EX) === false) {
+        // Containers sharing the storage volume may all get here at once. Write the key
+        // aside, then link it into place, which fails if another process got there first:
+        // nobody reads a half-written key, and the first key written is the only one.
+        $tmp = $file . '.' . bin2hex(random_bytes(6)) . '.tmp';
+        if (file_put_contents($tmp, self::encodeAppKey(random_bytes(32)) . "\n") === false) {
             throw new CryptoException("Unable to write master key file: {$file}");
         }
-        @chmod($file, 0600);
+        @chmod($tmp, 0600);
+        $created = @link($tmp, $file);
+        @unlink($tmp);
+        if (!$created && !is_file($file)) {
+            throw new CryptoException("Unable to write master key file: {$file}");
+        }
 
-        return true;
+        return $created;
     }
 
     public static function encodeAppKey(#[\SensitiveParameter] string $raw): string

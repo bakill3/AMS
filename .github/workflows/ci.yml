@@ -95,7 +95,7 @@ jobs:
 
       - name: Logs on failure
         if: failure()
-        run: docker compose logs --no-color
+        run: sh .github/scripts/compose-failure-annotations.sh
 
   frontend:
     name: JavaScript syntax
@@ -183,7 +183,7 @@ jobs:
           path: tests/browser/out
       - name: Logs on failure
         if: failure()
-        run: docker compose logs --no-color
+        run: sh .github/scripts/compose-failure-annotations.sh
 
   audit:
     name: Dependency advisories
