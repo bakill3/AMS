@@ -863,7 +863,7 @@ function renderMessages({ scroll = 'auto' } = {}) {
   if (!c) return;
   renderPinBar(c);
   renderScheduled(c);
-  if (state.openThread?.cid === c.id && els.drawer.classList.contains('open') && els.drawerTitle.textContent === 'Thread' && !els.drawerBody.querySelector('#thread-input')?.value) renderThread();
+  if (state.openThread?.cid === c.id && threadShowing() && !els.drawerBody.querySelector('#thread-input')?.value) renderThread();
   const t = thread(c.id);
   const box = els.messages;
   const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 140;
@@ -1028,6 +1028,8 @@ function threadChip(c, m) {
     icon('reply'), `${replies} ${replies === 1 ? 'reply' : 'replies'}`);
 }
 
+const threadShowing = () => els.drawer.classList.contains('open') && els.drawerTitle.textContent === 'Thread';
+
 /** The thread panel: the root, its replies, and a composer that replies in the thread. */
 function openThread(c, root) {
   state.openThread = { cid: c.id, pid: root.payload.id };
@@ -1043,7 +1045,11 @@ function renderThread() {
   const c = open && state.conversations.get(open.cid);
   const t = c && thread(c.id);
   const root = t?.byPid.get(open.pid);
-  if (!root || root.deleted) { state.openThread = null; return; }
+  if (!root || root.deleted) {
+    if (open && threadShowing()) closeDrawer();
+    state.openThread = null;
+    return;
+  }
   const items = threadOf(t, root);
   const input = h('textarea', { class: 'input thread-input', id: 'thread-input', rows: 2, maxlength: String(MAX_CHARS), placeholder: 'Reply in thread' });
   const sendIt = async () => {
@@ -1061,8 +1067,8 @@ function renderThread() {
       if (c.protocol === 'mls') retryUndecoded(c.id);
       if (state.activeId === c.id) renderMessages();
       renderList();
-      renderThread();
-      els.drawerBody.querySelector('#thread-input')?.focus();
+      // The panel may have been closed, or switched to another thread, while sending.
+      if (state.openThread === open && threadShowing()) { renderThread(); els.drawerBody.querySelector('#thread-input')?.focus(); }
     } catch (e) { input.disabled = false; toast(e.message); }
   };
   input.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendIt(); } });
@@ -2311,6 +2317,7 @@ function openDrawer(title, children) {
 }
 
 function closeDrawer() {
+  state.openThread = null;
   els.drawer.classList.remove('open');
   els.drawer.setAttribute('aria-hidden', 'true');
   els.scrim.hidden = true;

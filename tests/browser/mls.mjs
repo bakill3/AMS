@@ -341,7 +341,10 @@ await step('a reply starts a thread that members open and continue in a side pan
   await bob.page.fill('#thread-input', `third in thread ${suffix}`);
   await bob.page.click('#thread-send');
   await alice.page.waitForSelector(`.drawer.open .thread-item:has-text("third in thread ${suffix}")`, { timeout: 30000 });
-  for (const s of [alice, bob, carol]) { await s.page.keyboard.press('Escape'); await s.page.waitForSelector('.drawer.open', { state: 'detached', timeout: 5000 }).catch(() => {}); }
+  // Closing the panel while a reply is still being sent must keep it closed.
+  for (const s of [alice, bob, carol]) { await s.page.keyboard.press('Escape'); await s.page.waitForSelector('#scrim', { state: 'hidden', timeout: 5000 }); }
+  await bob.page.waitForTimeout(1500);
+  if (await bob.page.locator('.drawer.open').count()) throw new Error('the thread panel reopened after it was closed');
 });
 await step('a scheduled message stays in the browser until its time, then arrives encrypted', async () => {
   const text = `scheduled ${suffix}`;
