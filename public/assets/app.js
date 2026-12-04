@@ -273,8 +273,17 @@ function epochKey(c, epoch) {
   }
 }
 
-// The MLS credential names the sender as `username/device`. Map it back to a member;
-// someone who has since left keeps their name but has no id to click on.
+// The MLS credential names the sender as `username/device`. Usernames repeat across
+// servers, so a device that belongs to a member elsewhere is named by their address.
+function senderHandle(c, credential) {
+  if (!credential) return null;
+  const [username, deviceId] = credential.split('/');
+  const remote = (c?.remote_members ?? []).find((m) => m.devices?.includes(deviceId));
+  return remote ? remote.address : username;
+}
+
+// Map the handle back to a member; someone who has since left keeps their name but has
+// no id to click on.
 function attributeMls(msg, username) {
   if (username == null) return;
   msg.sender_name = username;
@@ -328,7 +337,7 @@ function decode(env) {
     } else {
       const out = Mls.process(c, env);
       if (out.kind === 'message') {
-        const who = out.sender?.split('/')[0] ?? null;
+        const who = senderHandle(c, out.sender);
         msg.payload = out.payload;
         msg.sender_leaf = out.sender ?? null;
         attributeMls(msg, who);
@@ -434,7 +443,20 @@ function rememberMembers(c) {
   for (const m of c.members) state.users.set(m.id, m);
 }
 
+// People on other servers are members too. They have no local id, so their address
+// stands in for it: it is also how the server labels their devices and key packages.
+function withRemoteMembers(c) {
+  if (!Array.isArray(c.remote_members) || !Array.isArray(c.members)) return c;
+  const local = c.members.filter((m) => !m.remote);
+  const remote = c.remote_members.map((r) => ({
+    id: r.address, username: r.address, display_name: r.display_name, box_public: r.box_public, sign_public: r.sign_public,
+    role: 'member', joined_epoch: r.joined_epoch, last_read: 0, remote: true, verified: r.verified, devices: r.devices,
+  }));
+  return { ...c, members: [...local, ...remote] };
+}
+
 function upsert(c) {
+  c = withRemoteMembers(c);
   rememberMembers(c);
   const existing = state.conversations.get(c.id);
   // The server counts every row as unread, cover rows included; this client knows
@@ -1529,7 +1551,7 @@ async function applySync() {
 
 async function runAudit() {
   const ids = new Set([me.id]);
-  for (const c of state.conversations.values()) for (const m of c.members) ids.add(m.id);
+  for (const c of state.conversations.values()) for (const m of c.members) if (!m.remote) ids.add(m.id);
   try {
     const result = await audit(window.sodium, api, [...ids]);
     const problems = [...result.problems];
@@ -1641,8 +1663,24 @@ function openRemoteUser({ user, devices, log, server, address }) {
       ['Log size', String(log.tree_size)],
       ['Log root', `${log.root_hash.slice(0, 16)}…`],
     ]),
-    h('p', { class: 'fine' }, 'Conversations with people on other servers are not available yet. Compare this safety number with them in person to be ready when they are.'),
+    h('button', { class: 'btn btn-primary', type: 'button', id: 'remote-message', disabled: !devices.length || !state.mls, onclick: () => startRemote({ user, address }).catch((e) => toast(e.message)) },
+      icon('send'), 'Message'),
+    !devices.length ? h('p', { class: 'fine' }, `${user.display_name} has no device on ${server} yet. They need to sign in there once before you can write to them.`) : null,
+    !state.mls ? h('p', { class: 'fine' }, 'This browser could not start MLS, which conversations across servers need.') : null,
+    h('p', { class: 'fine' }, `The conversation is hosted here. ${server} keeps a copy for ${user.display_name} and relays only MLS ciphertext. Compare this safety number with them in person.`),
   ]);
+}
+
+async function startRemote({ user, address }) {
+  const existing = [...state.conversations.values()].find((c) => c.kind === 'direct' && c.members.some((m) => m.id === address));
+  closeDrawer();
+  if (existing) return openConversation(existing.id);
+  if (!state.mls) throw new Error('Conversations across servers need MLS, which this browser has not set up.');
+  const { conversation } = await Mls.create('direct', [address], null);
+  upsert(conversation);
+  renderList();
+  await openConversation(conversation.id);
+  toast(`Conversation started with ${user.display_name} on another server.`, 'ok');
 }
 
 async function runSearch() {
@@ -1774,6 +1812,16 @@ async function receiptFor(serial) {
 }
 
 function memberRow(m) {
+  if (m.remote) {
+    const host = m.username.split('@')[1];
+    return h('div', { class: 'member' },
+      avatar(m.username, m.display_name, 'sm', null, false),
+      h('div', { class: 'member-main' },
+        h('strong', {}, `${m.display_name} · ${m.username}`),
+        h('span', { class: 'safety' }, C.safetyNumber(C.unb64(m.sign_public), C.unb64(m.box_public)))),
+      h('span', { class: `log-badge ${m.verified ? 'ok' : 'bad'}`, title: m.verified ? `Keys proven against ${host}'s transparency log` : `Not yet checked against ${host}'s transparency log` },
+        icon(m.verified ? 'tree' : 'alert'), m.verified ? host : '!'));
+  }
   const logged = state.trust.keys.get(m.id)?.at(-1);
   const inLog = logged && logged.box === m.box_public && logged.sign === m.sign_public;
   return h('div', { class: 'member' },
@@ -1813,10 +1861,14 @@ function openMlsDrawer(c, reaudited = false) {
   };
   const leafRow = (l) => {
     const [username, deviceId] = l.identity.split('/');
-    const user = [...state.users.values()].find((u) => u.username === username);
+    const remote = c.members.find((m) => m.remote && m.devices?.includes(deviceId));
+    const user = remote ?? [...state.users.values()].find((u) => !u.remote && u.username === username);
     const bad = stale.find((d) => d.device_id === deviceId);
     const isMe = mine && deviceId === mine.device_id;
-    const inLog = logged(user, deviceId, l.signatureKey);
+    // A remote device was proven against its owner's own log when that server looked it up.
+    const inLog = remote
+      ? { ok: !!remote.verified, text: remote.verified ? `proven by ${remote.username.split('@')[1]}'s log` : 'not yet checked against its home log' }
+      : logged(user, deviceId, l.signatureKey);
     const fp = C.hex(C.unb64(l.signatureKey)).slice(0, 16);
     return h('div', { class: `member${bad ? ' stale' : ''}${inLog && !inLog.ok ? ' unlogged' : ''}` },
       h('span', { class: 'pillar-icon small' }, icon(bad || (inLog && !inLog.ok) ? 'alert' : 'key')),
