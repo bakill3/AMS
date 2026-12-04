@@ -5,18 +5,25 @@
 <p align="center">
   <a href="https://github.com/bakill3/AMS/actions/workflows/ci.yml"><img src="https://github.com/bakill3/AMS/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="LICENSE.md"><img src="https://img.shields.io/badge/license-MIT-2dd4bf" alt="MIT license"></a>
+  <a href="https://github.com/bakill3/AMS/releases/tag/v0.1.0-experimental"><img src="https://img.shields.io/badge/release-v0.1.0--experimental-818cf8" alt="Release v0.1.0-experimental"></a>
+  <img src="https://img.shields.io/badge/status-unaudited-f59e0b" alt="Not independently audited">
 </p>
 
 <p align="center">
-  <b>AMS is an open-source, self-hosted messenger whose security claims you can check yourself.</b><br>
-  Messages are encrypted in the browser with hybrid post-quantum MLS. The server stores ciphertext with no sender on the row.<br>
-  Every public key and every batch of randomness sits in a public log your browser verifies.
+  <b>AMS is a self-hosted, open-source messenger built so you can check its security claims yourself.</b><br>
+  It started in 2024 as an experiment in seeding encryption keys with atmospheric radio noise.<br>
+  Today conversations run on hybrid post-quantum MLS, and every device key sits in a public log your browser verifies.
 </p>
+
+<p align="center"><sub>Experimental and not independently audited: don't rely on it for sensitive conversations yet. Latest: <a href="https://github.com/bakill3/AMS/releases/tag/v0.1.0-experimental">v0.1.0-experimental</a>.</sub></p>
+
+<p align="center"><img src="docs/demo.gif" alt="Demo: an MLS conversation, the cipher view, the key inspector, a contact on another server, a shared document and search by meaning" width="100%"></p>
 
 <p align="center">
   <a href="#quick-start">Quick start</a> ·
+  <a href="#where-it-started">Where it started</a> ·
   <a href="#what-is-implemented">What is implemented</a> ·
-  <a href="#architecture">Architecture</a> ·
+  <a href="#mls-and-the-legacy-v3-protocol">MLS and v3</a> ·
   <a href="#security-model">Security model</a> ·
   <a href="docs/PROTOCOL.md">Protocol</a> ·
   <a href="ROADMAP.md">Roadmap</a>
@@ -24,9 +31,19 @@
 
 <img src="docs/brand/divider.svg" width="100%" alt="">
 
+## Where it started
+
+In April 2024 I wanted to try one idea: generate the keys for a chat app from random.org's atmospheric noise, the static a radio picks up between stations. That first version never really worked, and its "encryption" was a character shift.
+
+The rewrite did it properly. random.org's Signed API signs every batch of noise. The browser checks that signature, mixes the noise with 32 bytes of its own randomness and derives the conversation key from both. Every batch stays in a public [ledger](#screenshots), so anyone can see where the noise came from and that nobody altered it. The ledger cannot prove the noise was unpredictable, and it doesn't have to: the local bytes never leave the browser, so the published noise reveals nothing about any key.
+
+Signed noise still seeds the keys of legacy v3 conversations. MLS groups, the default today, take their randomness from the browser through OpenMLS.
+
+<img src="docs/brand/divider.svg" width="100%" alt="">
+
 ## What is implemented
 
-Everything below is in the code, wired into the app and covered by tests that run in CI. One check is missing there: CI has no random.org key, so the browser's verification of real random.org signatures only runs on a server that has one. [ROADMAP.md](ROADMAP.md) lists what is not built yet.
+Everything listed here is in the code and covered by tests that run in CI, with one gap: CI has no random.org key, so the browser's check of real random.org signatures only runs on a server that has one. [ROADMAP.md](ROADMAP.md) lists what is not built yet.
 
 <table>
   <tr>
@@ -41,9 +58,16 @@ Everything below is in the code, wired into the app and covered by tests that ru
   </tr>
 </table>
 
-Signatures stay Ed25519, so authentication is classical ([docs/PQ-AUTH.md](docs/PQ-AUTH.md) explains why).
+- **Hybrid post-quantum groups.** MLS (RFC 9420) through OpenMLS compiled to WebAssembly. Key exchange combines ML-KEM-768 with X25519, and every message gets a fresh key. Signatures are still Ed25519, so authentication is classical ([docs/PQ-AUTH.md](docs/PQ-AUTH.md) explains why).
+- **Sealed sender, in MLS conversations.** Messages are posted without a session and stored with no sender. The server still sees which group a message belongs to and when it arrived, and on the clear web it sees the poster's IP address unless the post goes through a privacy relay or Tor.
+- **Key transparency.** Every key and device binding goes into an RFC 9162 Merkle log. Browsers check inclusion and consistency proofs and require witness signatures.
+- **Federation.** People on different servers can share a conversation; each server's log vouches for its own users.
+- **Everyday features, encrypted.** Attachments up to 2 GB, voice messages, calls and screen sharing, shared documents, polls, scheduled messages, folders and search, including search by meaning with a model that runs on the device.
 
-**Accounts and devices.** Accounts are zero-knowledge: Argon2id in the browser derives a login key and a vault key, and passkeys with the WebAuthn PRF extension unlock the keys without the password. A new device is added to every group by one of the owner's open sessions and receives the history that session has opened. Contact discovery sends a hash bucket, not the name.
+<details>
+<summary><b>How each part works</b></summary>
+
+**Accounts and devices.** The password never leaves the browser: Argon2id derives a login key and a vault key there. The server stores a hash of the login key and keys it cannot decrypt, but a stolen database still lets someone guess a weak password offline. Passkeys with the WebAuthn PRF extension unlock the keys without the password. A new device is added to every group by one of the owner's open sessions and receives the history that session has opened. Contact discovery sends a hash bucket, not the name.
 
 **Files and backups.** Attachments and voice messages are encrypted before upload; in MLS groups each file gets its own key, carried inside the MLS message. Large files, up to 2 GB, go up in sealed chunks that resume after a dropped connection. Message history can be saved as a backup file, encrypted to the account key and signed by it, and restored after account recovery.
 
@@ -55,25 +79,36 @@ Signatures stay Ed25519, so authentication is classical ([docs/PQ-AUTH.md](docs/
 
 **Communities and calls.** Communities group people and conversations. In a channel only admins post, and since posts are sealed, each member's browser enforces that rule against the MLS credential instead of trusting the server. Voice and video calls, screen sharing and group calls of up to eight devices run on WebRTC, with the offers and answers sent as MLS messages so the server cannot sit in the middle.
 
-**Which suite.** The server publishes a signed, versioned list of allowed, preferred and deprecated MLS ciphersuites. Browsers pin the version so the list can only tighten, publish key packages on the preferred suite, and re-key a group on a deprecated suite before the next message. Three suites are compiled in; the hybrid ML-KEM-768 + X25519 one with AES-128-GCM is the default.
-
-**Inside the ciphertext.** Replies quote the original, six emoji react, the sender can edit or delete a message, text can be forwarded, members can be mentioned, and a timer makes messages disappear from every device. Each of these is one more padded row to the server, which cannot tell a reaction from a message.
-
 **Through a relay.** A sealed post can travel through a privacy relay somebody else runs ([relay/](relay/)). The request is sealed to a server key signed by the transparency log, the answer is sealed to a one-time key the browser put inside, so the relay reads nothing and the server never sees the browser's address. Chosen per browser in Settings.
-
-**The older protocol, still supported.** Conversations created before MLS, or with someone who has no device yet, use the v3 design: one key per epoch, seeded from signed noise and rotated whenever someone joins or leaves. A conversation is pinned to its protocol, and both sides refuse mixed envelopes. v3 has no post-quantum protection, no per-message forward secrecy and no sealed sender. A v3 conversation can be upgraded in place from its key panel once every member has a device; the old messages stay readable and keep their v3 properties.
 
 **Across servers.** A server with `AMS_HOST` set publishes a signed server document and answers signed requests from other servers. Looking up `name@other.server` fetches that user's keys and devices together with the other log's head, inclusion proofs and a consistency proof; the asking server pins the other log's key on first contact and refuses anything the log does not vouch for. An MLS conversation can include people on other servers: the creator's server orders the group, the other servers keep a mirror and forward their members' posts, and a queue delivers commits and messages in order with retries. Only members on the hosting server can add or remove people, and the hosting server has to be up for anyone to send.
 
 **If the password is lost.** A recovery code, created in Settings and shown once, wraps the keys in the browser. Proving it sets a new password and changes nothing else: same keys, same devices, same passkeys, same safety number. The server holds a hash and a ciphertext it cannot open.
 
+**Which suite.** The server signs a versioned list of allowed, preferred and deprecated MLS ciphersuites with its log key. Browsers refuse a version older than one they have seen, publish key packages on the preferred suite, and re-key a group on a deprecated suite before the next message. The server holds that key, so it can still sign a newer list that prefers a weaker suite; the inspector shows which suite each group uses. Three suites are compiled in; the hybrid ML-KEM-768 + X25519 one with AES-128-GCM is the default.
+
+</details>
+
 **Not implemented.** Checking an MLS key package against the transparency log before adding its device to a group (today the inspector flags an unlogged leaf afterwards), moving a conversation to another hosting server, on-device summaries, translation and transcription, reproducible wasm builds and signed releases. AMS has not been independently audited.
+
+## MLS and the legacy v3 protocol
+
+New conversations use MLS. The older v3 design remains for conversations created before MLS and for people who have no device registered yet.
+
+| | MLS (default) | v3 (legacy) |
+|---|---|---|
+| Key exchange | Hybrid ML-KEM-768 + X25519 | X25519 only |
+| Forward secrecy | Per message: each key is used once | Per epoch: the key changes when someone joins or leaves, and every 500 messages or 7 days |
+| Sender on the stored row | None (sealed sender) | Stored |
+| Key randomness | Browser CSPRNG, through OpenMLS | Signed atmospheric noise mixed with browser randomness |
+| Recipient keys and the log | Checked after a device joins; the inspector flags an unlogged one | Checked before encrypting; unlogged keys are refused |
+| Signatures | Ed25519 | Ed25519 |
+
+A conversation is pinned to its protocol, and both sides refuse mixed envelopes. A v3 conversation can be upgraded in place from its key panel once every member has a device; old messages stay readable and keep their v3 properties.
 
 <img src="docs/brand/divider.svg" width="100%" alt="">
 
-## See it
-
-<p align="center"><img src="docs/demo.gif" alt="Demo: an MLS conversation, the cipher view, the key inspector, a contact on another server, a shared document and search by meaning" width="100%"></p>
+## Screenshots
 
 <table>
   <tr>
@@ -116,6 +151,7 @@ Signatures stay Ed25519, so authentication is classical ([docs/PQ-AUTH.md](docs/
 </p>
 
 <sub>Captured from a local install with demo accounts. The ledger screenshot comes from an earlier install that had a random.org key. Neither public page needs an account.</sub>
+
 
 <img src="docs/brand/divider.svg" width="100%" alt="">
 
@@ -193,11 +229,12 @@ tests/                    PHPUnit (unit, integration, adversarial) · Playwright
 | Threat | Status |
 |---|---|
 | Server operator reading messages | Protected. The server only has ciphertext. |
-| Database dump or stolen backup | Protected. Ciphertext, sealed Welcomes, password-encrypted identities. |
+| Database dump or stolen backup | Protected, if the password is strong. The dump holds ciphertext, sealed Welcomes and password-encrypted identities, but a weak password can be guessed offline from the stored hash. |
 | Forged or replayed messages | Protected. MLS authenticates its own framing and refuses replays; v3 envelopes carry a signed counter. |
 | Server swapping in a fake key or device | Detectable. Transparency log with witnesses, device bindings, safety numbers; the inspector flags an unlogged leaf. |
 | Weak or dishonest randomness provider | Protected for v3 keys. Signed batches are verified, unsigned ones never enter the ledger, browser randomness is always mixed in. MLS keys come from the browser CSPRNG. |
 | Recorded traffic read by a future quantum computer | Protected for MLS conversations (ML-KEM-768 + X25519). Not for v3. Authentication is classical in both. |
+| Server pushing a weaker MLS ciphersuite | Partly. Browsers refuse an older signed policy, but the server can sign a newer one that prefers a weaker suite. The inspector shows the suite each group runs on. |
 | Past messages after a stolen key | Protected in MLS (per-message keys). Not in v3. |
 | Server learning who wrote a message | Protected in MLS (sealed sender). Not in v3. The poster's IP is visible on the clear web unless the post goes through a privacy relay or Tor. |
 | Server learning who you look up | Partly. One of 256 hash buckets, not the name. Thin on a small deployment. |
@@ -206,12 +243,6 @@ tests/                    PHPUnit (unit, integration, adversarial) · Playwright
 | Independent audit | None. |
 
 [SECURITY.md](SECURITY.md) has the longer version and how to report a problem.
-
-## Where it came from
-
-I started AMS in 2024 with one idea: use random.org's atmospheric noise (radio static from receivers tuned between stations) to generate encryption keys for a chat app. That first version never really worked, and the "encryption" was a character shift.
-
-Version 2 was a rewrite around the same idea, done properly. random.org's Signed API signs every batch of noise, the browser verifies that signature before mixing the noise into a key, and a public ledger keeps every batch so anyone can check where the randomness came from. End-to-end encryption, a transparency log for keys and a server that only ever handles ciphertext grew around that. The current version adds MLS groups, device identities, sealed sender and the Rust core. The signed noise still seeds v3 keys and the ledger still records every batch; MLS groups draw their randomness from the browser through OpenMLS.
 
 ## Development
 
