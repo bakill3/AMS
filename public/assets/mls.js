@@ -35,16 +35,29 @@ async function loadCore() {
 }
 
 /**
+ * The weakest suites this browser will use, whatever a policy says. Both combine
+ * ML-KEM-768 with X25519. The server signs the policy with a key it holds, so the
+ * signature and version checks below cannot stop it from publishing a newer policy
+ * that goes back to classical key exchange; this floor does.
+ */
+const MINIMUM_SUITES = new Set([
+  'MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519',
+  'MLS_128_MLKEM768X25519_AES256GCM_SHA384_Ed25519',
+]);
+const meetsFloor = (p) => Array.isArray(p?.allowed) && p.allowed.every((s) => MINIMUM_SUITES.has(s));
+
+/**
  * Which ciphersuites this deployment allows. The server publishes the policy signed
  * with its transparency log key, which the audit pins (trust on first use), and a
  * version that may only grow, so neither the server nor anyone in front of it can
- * hand this browser an older, weaker policy once it has seen a newer one. A policy
- * that fails any check is ignored in favour of the last good one, or of the build's
- * own default, which is the strongest suite it knows.
+ * hand this browser an older policy once it has seen a newer one. A policy that fails
+ * any check, including the floor above, is ignored in favour of the last good one, or
+ * of the build's own default, which is the strongest suite it knows.
  */
 async function loadPolicy() {
   let cached = null;
   try { cached = JSON.parse(localStorage.getItem(POLICY_KEY) || 'null'); } catch { /* storage unavailable */ }
+  if (cached && !meetsFloor(cached)) cached = null;
   const fallback = (problem) => {
     policy = cached ? { ...cached, problem } : { allowed: [core.ciphersuiteName()], preferred: core.ciphersuiteName(), deprecated: [], version: 0, problem };
   };
@@ -59,6 +72,7 @@ async function loadPolicy() {
   try { valid = C.verifyDetached(C.unb64(p.signature), signed, C.unb64(p.log_public_key)); } catch { valid = false; }
   if (!valid) return fallback('The ciphersuite policy signature is invalid.');
   if (!Array.isArray(body.allowed) || !body.allowed.length || body.allowed[0] !== body.preferred) return fallback('The ciphersuite policy is malformed.');
+  if (!meetsFloor(body)) return fallback('The ciphersuite policy allows a suite weaker than hybrid ML-KEM-768 + X25519, the minimum this browser accepts.');
   if (cached && body.version < cached.version) return fallback(`The server offered policy version ${body.version}, older than the ${cached.version} already seen.`);
   policy = body;
   try { localStorage.setItem(POLICY_KEY, JSON.stringify(body)); } catch { /* storage unavailable */ }
