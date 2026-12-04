@@ -51,6 +51,13 @@ const A = await session('alice');
 const B = await session('bob');
 await step('alice and bob sign in (zero-knowledge login)', async () => { await login(A.page, 'alice'); await login(B.page, 'bob'); });
 await step('transparency audit passes for alice', () => A.page.waitForSelector('.trust-bar.ok', { timeout: 15000 }));
+await step('the browser refuses key-derivation settings below the floor', async () => {
+  const refused = await A.page.evaluate(async () => {
+    const C = await import('/assets/crypto.js');
+    try { C.deriveKeys('password', new Uint8Array(16), 1, 8192); return false; } catch { return true; }
+  });
+  if (!refused) throw new Error('deriveKeys accepted ops=1, mem=8 KiB');
+});
 
 // C. Seeded messages decrypt and verify
 await step('seeded E2E messages decrypt with verified signatures', async () => {

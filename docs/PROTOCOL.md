@@ -356,8 +356,10 @@ registration_signature Ed25519(account sign key, "ams:device:v1:" ‖ user_id �
 
 The server verifies the signature against the account key in the transparency log and
 appends a `type: "device"` entry to the log (§6) with the same fields. The owner's
-client audits those entries: a device it did not create means the identity key is in
-someone else's hands. A revoked device gets 403 on every MLS endpoint. Revoking
+client audits those entries: it checks that the binding for its own device carries its
+own key, and lists every live binding in Settings. A device the owner does not
+recognise there means the identity key is in someone else's hands; the client does not
+decide that by itself. A revoked device gets 403 on every MLS endpoint. Revoking
 appends a `type: "device-revoked"` entry, so the owner's audit knows which bindings
 are dead, and the id can never be registered again: the binding signature is public,
 so replaying it must not revive the device.
@@ -379,8 +381,9 @@ policy signed by a key other than the log key its audit pinned, one whose signat
 does not verify, and one whose version is lower than the version stored in
 `localStorage` from an earlier visit; in each case it keeps the last good policy, or
 the build default if it has none. A refused policy is shown in the MLS inspector. So a
-server, or anyone in front of it, can tighten the policy for a browser that has seen
-the server before, but cannot loosen it.
+server, or anyone in front of it, cannot roll a browser back to a policy older than one
+it has seen. The server holds the log key, though, so it can sign a newer version that
+is weaker; browsers accept any newer version with a valid signature.
 
 **Key packages.** Each device publishes MLS KeyPackages on the preferred suite, 20 at
 a time, topped up when fewer than 10 remain. A device that finds the preferred suite
@@ -390,7 +393,9 @@ is deleted the next time its device publishes; the device does not count it and 
 so the private half of a stale package is not kept waiting in a browser for months. Claiming a
 package for a user consumes one per device of that user; the claimer ignores a package
 whose suite is not allowed or does not match the group it is adding to (an MLS group
-has one suite for its whole life).
+has one suite for its whole life). It does not yet compare a package's signature key
+with the device binding in the transparency log before adding it; that comparison runs
+afterwards, in the MLS inspector, which flags a leaf the log does not vouch for (§13).
 
 **Re-keying.** A group on a suite the policy no longer allows is moved, by whichever
 member sends next, onto a fresh group on the preferred suite through the same request
@@ -857,6 +862,16 @@ settings, and it is offered only when the server has the models installed.
   because it sits inside the signature.
 - **Web delivery.** The server serves the JavaScript that does the cryptography. Subresource
   Integrity protects against tampering in transit, not against a malicious server.
+- **Key packages are checked against the log after the fact.** A server that hands out
+  a key package it made itself gets a leaf in the group, and with it the messages,
+  until someone notices. The MLS inspector marks such a leaf as not in the
+  transparency log, but nothing blocks the add or warns outside the inspector.
+- **The ciphersuite policy can be weakened by the server.** Browsers refuse rollback
+  to an older policy version, but the policy is signed with the log key the server
+  holds, so a newer version that prefers a classical suite is accepted.
+- **Offline password guessing.** A database copy lets an attacker test passwords
+  against the stored hash at Argon2id cost (64 MiB, 2 passes per guess). Long
+  passphrases or passkeys are the defence.
 - **Metadata.** The server sees who is in which group, when each group receives a
   message, and which account posts commits. In MLS groups it no longer sees who wrote
   an application message (sealed sender, §8), though it can still guess from timing

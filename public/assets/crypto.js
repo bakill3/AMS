@@ -41,6 +41,9 @@ export function concat(...parts) {
 
 /** password → { auth, unlock } via Argon2id; the password itself never leaves the tab. */
 export function deriveKeys(password, salt, ops = KDF_OPS, mem = KDF_MEM) {
+  // The cost comes from the server at sign-in. Below the floor every account is created
+  // with, a hostile server would get an auth key cheap enough to brute-force the password.
+  if (!(ops >= KDF_OPS && mem >= KDF_MEM)) throw new Error('The server asked for key-derivation settings weaker than AMS allows; refusing to derive keys.');
   const out = sodium.crypto_pwhash(64, password, salt, ops, mem, sodium.crypto_pwhash_ALG_ARGON2ID13);
   return { auth: out.slice(0, 32), unlock: out.slice(32, 64) };
 }

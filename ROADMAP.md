@@ -73,6 +73,11 @@ been independently audited.
 
 ## Planned
 
+- Check every MLS key package against the transparency log before its device
+  is added to a group. Today the inspector flags an unlogged leaf after the
+  fact (PROTOCOL.md §13).
+- Stop the server from weakening the ciphersuite policy. Browsers refuse an
+  older version today, but the server can still sign a newer, weaker list.
 - Post-quantum signatures once OpenMLS ships registered code points
   ([docs/PQ-AUTH.md](docs/PQ-AUTH.md)); a policy pushed to clients mid-session
   rather than on the next sign-in.

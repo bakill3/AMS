@@ -11,8 +11,8 @@
             <h1>An append-only log of <span class="grad">every public key.</span></h1>
             <p class="lead">
                 End-to-end encryption is only as good as the public keys you encrypt to. AMS commits every key binding to a
-                Merkle tree (RFC 9162, the Certificate Transparency design) and signs each tree head. Clients refuse keys that
-                are not in the log, prove the log only ever grows, and alarm if it ever lists a key their owner never made.
+                Merkle tree (RFC 9162, the Certificate Transparency design) and signs each tree head. Clients check every device key
+                they look up against the log, prove the log only ever grows, and warn if it lists a key its owner never made.
             </p>
             <div class="stats" id="tlog-stats"></div>
         </div>

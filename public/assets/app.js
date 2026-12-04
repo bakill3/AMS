@@ -397,7 +397,9 @@ function signKeyOf(userId) {
 function decode(env) {
   if (state.decoded.has(env.id)) return state.decoded.get(env.id);
   const c = state.conversations.get(env.conversation_id);
-  const msg = { ...env, payload: null, status: 'ok' };
+  // stored: the row as the server keeps it. Decryption later fills in sender_id from the
+  // MLS credential, and the cipher view must not mistake that for what the server knows.
+  const msg = { ...env, payload: null, status: 'ok', stored: { sender_id: env.sender_id ?? null, device_id: env.device_id ?? null } };
   // A conversation has one protocol. An envelope in the other one is a downgrade
   // attempt by whoever controls the server, never something a member sent. The one
   // exception is history from before a v3 conversation moved onto MLS: those epochs
@@ -861,6 +863,7 @@ async function loadHistory(id, beforeId = null) {
 function renderHeader() {
   const c = current();
   if (!c) return;
+  cipherBannerText(c);
   const info = epochInfo(c);
   const key = epochKey(c, c.current_epoch);
   els.peerAvatar.replaceChildren(convAvatar(c, 'sm'));
@@ -1319,9 +1322,10 @@ function fillBubble(c, m, text, meta, media, cipher) {
     if (m.version === 4) {
       // One opaque MLS PrivateMessage: nonce, sender leaf and signature all sit inside the
       // ciphertext. What the server stored next to it is shown as-is.
-      const stored = m.sender_id == null && m.kind === 'message'
+      const row = m.stored ?? m;
+      const stored = row.sender_id == null && m.kind === 'message'
         ? `stored with no sender · sealed tag ${m.sealed_tag ? C.hex(C.unb64(m.sealed_tag)).slice(0, 16) : '?'}…`
-        : `stored with sender #${m.sender_id ?? '?'}${m.device_id != null ? ` · device row ${m.device_id}` : ''}`;
+        : `stored with sender #${row.sender_id ?? '?'}${row.device_id != null ? ` · device row ${row.device_id}` : ''}`;
       text.append(
         h('span', { class: 'cipher-nonce' }, `MLS ${m.kind === 'message' ? 'PrivateMessage' : m.kind} · ${stored}`),
         h('span', { class: 'cipher-body' }, m.ciphertext),
@@ -1470,6 +1474,13 @@ function syncTypingRow() {
   }
 }
 
+/** The cipher view banner describes the open conversation's protocol. */
+function cipherBannerText(c) {
+  els.cipherBanner.querySelector('span').textContent = c?.protocol === 'mls'
+    ? 'This is everything the server holds: MLS PrivateMessages encrypted with AES-128-GCM under one-time keys, padded, with no sender on the row. It has no key to read any of it.'
+    : 'This is everything the server holds: a nonce, padded XChaCha20-Poly1305 ciphertext and an Ed25519 signature. It has no key to read any of it.';
+}
+
 function setCipher(on, animate = true) {
   state.cipher = on;
   els.cipherToggle.setAttribute('aria-pressed', String(on));
@@ -1478,6 +1489,7 @@ function setCipher(on, animate = true) {
   try { localStorage.setItem('ams.cipher', on ? '1' : '0'); } catch { /* ignore */ }
   const c = current();
   if (!c) return;
+  cipherBannerText(c);
   const box = els.messages;
   const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 140;
   for (const node of box.querySelectorAll('.msg')) {
@@ -2655,7 +2667,7 @@ function hideResults() {
 
 function openModal(title, body) {
   els.modalTitle.textContent = title;
-  els.modalBody.replaceChildren(...body);
+  els.modalBody.replaceChildren(...body.filter((x) => x != null && x !== false));
   els.modal.hidden = false;
   els.modalBody.querySelector('input')?.focus();
 }
@@ -3037,7 +3049,10 @@ function openNewCommunityConversation(k, broadcast) {
 function openDrawer(title, children) {
   state.openCommunity = null;
   els.drawerTitle.textContent = title;
-  els.drawerBody.replaceChildren(...children);
+  // Skip absent sections as h() does; replaceChildren would print them as "null".
+  els.drawerBody.replaceChildren(...children.filter((x) => x != null && x !== false));
+  // A fresh drawer starts at the top; a redraw of the open one keeps the reader's place.
+  if (!els.drawer.classList.contains('open')) els.drawerBody.scrollTop = 0;
   els.drawer.classList.add('open');
   els.drawer.setAttribute('aria-hidden', 'false');
   els.scrim.hidden = false;

@@ -122,6 +122,13 @@ await step('sealed sender: the stored row names no sender, members still see the
   // Bob attributes alice's message from the MLS credential, not from the server.
   const sender = await bob.page.evaluate((s) => [...document.querySelectorAll('#messages .msg.peer')].find((n) => n.textContent.includes(`mls hello ${s}`))?.querySelector('.sender')?.textContent ?? null, suffix);
   if (!sender || !sender.startsWith('Alice')) throw new Error(`bob sees sender ${JSON.stringify(sender)}, expected Alice`);
+  // The cipher view shows the stored row, not the sender bob's browser worked out.
+  await bob.page.click('#cipher-toggle');
+  const label = await bob.page.evaluate((s) => [...document.querySelectorAll('#messages .msg.peer')].find((n) => n.dataset.id && n.querySelector('.cipher-nonce'))?.querySelector('.cipher-nonce')?.textContent ?? null, suffix);
+  const banner = await bob.page.textContent('#cipher-banner');
+  await bob.page.click('#cipher-toggle');
+  if (!label?.includes('stored with no sender')) throw new Error(`cipher view says ${JSON.stringify(label)}`);
+  if (!banner.includes('MLS')) throw new Error(`cipher banner describes the wrong protocol: ${banner}`);
   // Replaying a stored blob with its tag is refused, and a cookie-less post with a bad tag is too.
   const replay = await alice.page.evaluate(async ({ id, row }) => {
     const r = await fetch(`/api/mls/conversations/${id}/sealed`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, credentials: 'omit', body: JSON.stringify({ epoch: row.epoch, message: row.ciphertext, tag: row.sealed_tag }) });
@@ -757,6 +764,12 @@ await step('MLS inspector shows suite, epoch and every leaf', async () => {
   // The drawer re-audits once if a leaf was logged after the last audit; give it that chance.
   await bob.page.waitForFunction(() => document.querySelectorAll('.drawer .member.unlogged').length === 0, null, { timeout: 15000 }).catch(() => {});
   const unlogged = await bob.page.locator('.drawer .member.unlogged').count();
+  // Optional sections that are absent leave nothing behind, not a stray "null".
+  const stray = await bob.page.evaluate(() => [...document.querySelector('#drawer-body').childNodes].some((n) => n.nodeType === 3 && /null|undefined/.test(n.textContent)));
+  if (stray) throw new Error('the inspector printed "null" for an absent section');
+  // The long ciphersuite name must wrap, not widen every card past the drawer's edge.
+  const overflow = await bob.page.evaluate(() => { const b = document.querySelector('#drawer-body'); return b.scrollWidth - b.clientWidth; });
+  if (overflow > 1) throw new Error(`the inspector is ${overflow}px wider than the drawer`);
   await bob.page.screenshot({ path: `${OUT}/mls-inspector.png` });
   await bob.page.keyboard.press('Escape');
   if (leaves < 4 + 3) throw new Error('expected 4 leaves + 3 members, saw ' + leaves);
