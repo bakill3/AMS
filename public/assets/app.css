@@ -714,3 +714,15 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width:
 .msg-hit { width: 100%; border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
 .msg-hit .row-preview { white-space: normal; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .msg-hit mark { background: rgba(94, 234, 212, 0.25); color: inherit; border-radius: 3px; padding: 0 1px; }
+
+/* Threads ----------------------------------------------------------------- */
+.thread-chip { align-self: flex-start; display: inline-flex; align-items: center; gap: 6px; margin-top: 4px; padding: 3px 10px; border-radius: 999px; border: 1px solid var(--line-strong); background: var(--panel-2); color: var(--teal); font: inherit; font-size: 12px; cursor: pointer; }
+.msg.mine .thread-chip { align-self: flex-end; }
+.thread-chip svg { width: 13px; height: 13px; fill: none; stroke: currentColor; stroke-width: 2; }
+.thread-list { display: grid; gap: 10px; }
+.thread-item { display: grid; grid-template-columns: 1fr auto; gap: 2px 8px; padding: 10px 12px; border-radius: var(--radius-sm); border: 1px solid var(--line); background: var(--panel-2); }
+.thread-item.root { border-color: rgba(94, 234, 212, 0.35); }
+.thread-item p { grid-column: 1 / -1; margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14px; }
+.thread-time { color: var(--muted); font-size: 11.5px; }
+.thread-compose { display: grid; gap: 8px; margin-top: 14px; }
+.thread-input { resize: vertical; min-height: 64px; }

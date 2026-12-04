@@ -187,6 +187,11 @@ server stores each as one more padded row and cannot tell a reaction from a mess
 Deleting cannot reach a copy another device already decrypted, and the attachment's
 ciphertext stays on the server until the conversation is deleted.
 
+**Threads** are a view over replies, not a new payload: a message that replies to
+nothing is a root, and every reply whose chain of `reply.id` leads back to it belongs to
+its thread (the chain is followed at most 64 steps). Replying in the thread panel quotes
+the newest message in the thread, so older clients see ordinary quoted replies.
+
 **Search** runs in the browser over messages this device has decrypted: the threads open
 in the tab and the plaintext kept for MLS history (§8), which stays encrypted at rest and
 is decrypted entry by entry in memory while searching. The query is never sent. Typing a

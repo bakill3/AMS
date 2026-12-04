@@ -156,6 +156,22 @@ function absorb(t, msg) {
 }
 
 /** Index a shown message by its payload id and apply anything that was waiting for it. */
+function threadRoot(t, msg) {
+  let at = msg;
+  for (let i = 0; i < 64; i++) {
+    const up = at.payload?.reply?.id;
+    const parent = typeof up === 'string' ? t.byPid.get(up) : null;
+    if (!parent || parent === at) return at;
+    at = parent;
+  }
+  return at;
+}
+
+/** Messages in the thread rooted at `root`, oldest first, the root included. */
+function threadOf(t, root) {
+  return t.messages.filter((m) => !m.control && !m.deleted && (m === root || (m.payload?.reply && threadRoot(t, m) === root)));
+}
+
 function indexMessage(t, msg) {
   const pid = msg.payload?.id;
   if (typeof pid !== 'string') return;
@@ -844,6 +860,7 @@ function renderMessages({ scroll = 'auto' } = {}) {
   const c = current();
   if (!c) return;
   renderPinBar(c);
+  if (state.openThread?.cid === c.id && els.drawer.classList.contains('open') && els.drawerTitle.textContent === 'Thread' && !els.drawerBody.querySelector('#thread-input')?.value) renderThread();
   const t = thread(c.id);
   const box = els.messages;
   const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 140;
@@ -927,6 +944,7 @@ function messageNode(c, m, { cont, gap, seen }) {
     !mine && c.kind === 'group' && !cont ? h('span', { class: 'sender' }, senderName(m)) : null,
     h('div', { class: 'bubble' }, quoteNode(c, m), media, poll ? pollNode(c, m, poll) : null, text, meta),
     reactionsNode(c, m),
+    threadChip(c, m),
     m.pending || m.deleted || (m.status && m.status !== 'ok') ? null : actionsNode(c, m));
   if (seen) node.append(h('span', { class: 'seen' }, icon('checks'), seen));
   return node;
@@ -997,6 +1015,66 @@ function actionsNode(c, m) {
 }
 
 const isPinned = (c, m) => typeof m.payload?.id === 'string' && thread(c.id).pins.get(m.payload.id)?.on === true;
+
+function threadChip(c, m) {
+  if (m.payload?.reply || m.deleted || typeof m.payload?.id !== 'string') return null;
+  const t = thread(c.id);
+  const replies = threadOf(t, m).length - 1;
+  if (replies < 1) return null;
+  return h('button', { class: 'thread-chip', type: 'button', onclick: () => openThread(c, m) },
+    icon('reply'), `${replies} ${replies === 1 ? 'reply' : 'replies'}`);
+}
+
+/** The thread panel: the root, its replies, and a composer that replies in the thread. */
+function openThread(c, root) {
+  state.openThread = { cid: c.id, pid: root.payload.id };
+  renderThread();
+  els.drawerBody.querySelector('#thread-input')?.focus();
+}
+
+function renderThread() {
+  // Rebuilding replaces the panel's nodes; remember focus outside it to restore after.
+  const refocus = els.drawer.contains(document.activeElement) ? null : document.activeElement;
+  const hadInputFocus = document.activeElement?.id === 'thread-input';
+  const open = state.openThread;
+  const c = open && state.conversations.get(open.cid);
+  const t = c && thread(c.id);
+  const root = t?.byPid.get(open.pid);
+  if (!root || root.deleted) { state.openThread = null; return; }
+  const items = threadOf(t, root);
+  const input = h('textarea', { class: 'input thread-input', id: 'thread-input', rows: 2, maxlength: String(MAX_CHARS), placeholder: 'Reply in thread' });
+  const sendIt = async () => {
+    const text = input.value.trim();
+    if (!text) return;
+    input.disabled = true;
+    // Reply to the newest message in the thread, so the chain stays one thread.
+    const last = items[items.length - 1];
+    const who = last.sender_id === me.id ? me.display_name : senderName(last);
+    try {
+      const { message } = await transmit(c, { v: 2, id: C.hex(C.random(8)), ts: Date.now(), text,
+        reply: { id: last.payload.id, who, text: (last.payload.text || '').slice(0, 140) },
+        ...(timerOf(c) ? { expires: Date.now() + timerOf(c) * 1000 } : {}) });
+      addEnvelope(message);
+      if (c.protocol === 'mls') retryUndecoded(c.id);
+      if (state.activeId === c.id) renderMessages();
+      renderList();
+      renderThread();
+      els.drawerBody.querySelector('#thread-input')?.focus();
+    } catch (e) { input.disabled = false; toast(e.message); }
+  };
+  input.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendIt(); } });
+  const row = (m) => h('div', { class: `thread-item${m === root ? ' root' : ''}`, dataset: { pid: m.payload.id } },
+    h('strong', {}, m.sender_id === me.id ? 'You' : senderName(m)),
+    h('span', { class: 'thread-time' }, timeFmt.format(new Date(m.created_at))),
+    h('p', {}, m.payload?.text || (m.payload?.att?.[0] ? `📎 ${m.payload.att[0].name}` : '')));
+  openDrawer('Thread', [
+    h('div', { class: 'thread-list', role: 'log', 'aria-live': 'polite' }, ...items.map(row)),
+    h('div', { class: 'thread-compose' }, input, h('button', { class: 'btn btn-primary', type: 'button', id: 'thread-send', onclick: sendIt }, icon('send'), 'Reply')),
+  ]);
+  // openDrawer focuses its close button; a live refresh must not move focus at all.
+  if (hadInputFocus) els.drawerBody.querySelector('#thread-input')?.focus();
+  else if (refocus) refocus.focus();
+}
 
 /** Send a control payload (pin, vote) and apply it locally at once. */
 async function sendControl(c, control) {

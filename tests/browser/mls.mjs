@@ -296,6 +296,46 @@ await step('polls, pins and on-device search work inside the MLS group, server-b
   } finally {
     alice.page.off('request', spy);
   }
+  // After a reload no thread is open in memory: the hit can only come from the plaintext
+  // this device kept, encrypted at rest, for MLS history.
+  await alice.page.goto(`${BASE}/chat`);
+  await alice.page.waitForSelector('.conversation-list .row', { timeout: 20000 });
+  await alice.page.waitForFunction(() => Object.keys(localStorage).some((k) => k.endsWith('.device')), null, { timeout: 30000 });
+  const loaded = await alice.page.evaluate(() => document.querySelectorAll('#messages .msg').length);
+  if (loaded) throw new Error('expected no conversation open after the reload');
+  const stored = await alice.page.evaluate((n) => Object.values(localStorage).some((v) => v.includes(n)), needle);
+  if (stored) throw new Error('kept plaintext is readable in localStorage');
+  await alice.page.click('#search');
+  await alice.page.fill('#search', needle);
+  await alice.page.waitForSelector(`#search-results .msg-hit:has(mark:text-is("${needle}"))`, { timeout: 15000 });
+  await alice.page.click(`#search-results .msg-hit:has(mark:text-is("${needle}"))`);
+  await alice.page.waitForSelector(`#messages .msg .bubble:has-text("${needle}")`, { timeout: 20000 });
+});
+await step('a reply starts a thread that members open and continue in a side panel', async () => {
+  const root = `thread root ${suffix}`;
+  await alice.page.fill('#composer-input', root);
+  await alice.page.click('#send-btn');
+  const rootMsg = (s) => s.page.locator(`#messages .msg:has(.bubble:text-is("${root}")), #messages .msg:has(.bubble:has-text("${root}"))`).last();
+  await bob.page.waitForSelector(`#messages .bubble:has-text("${root}")`, { timeout: 30000 });
+  await rootMsg(bob).hover();
+  await rootMsg(bob).locator('[data-act="reply"]').click();
+  await bob.page.fill('#composer-input', `first in thread ${suffix}`);
+  await bob.page.click('#send-btn');
+  await carol.page.waitForSelector(`#messages .msg:has(.bubble:has-text("${root}")) .thread-chip:has-text("1 reply")`, { timeout: 30000 });
+  await carol.page.click(`#messages .msg:has(.bubble:has-text("${root}")) .thread-chip`);
+  await carol.page.waitForSelector(`.drawer.open .thread-item.root:has-text("${root}")`, { timeout: 10000 });
+  await carol.page.waitForSelector(`.drawer.open .thread-item:has-text("first in thread ${suffix}")`, { timeout: 10000 });
+  await carol.page.fill('#thread-input', `second in thread ${suffix}`);
+  await carol.page.click('#thread-send');
+  for (const s of [alice, bob, carol]) await s.page.waitForSelector(`#messages .msg:has(.bubble:has-text("${root}")) .thread-chip:has-text("2 replies")`, { timeout: 30000 });
+  // Alice has the panel open when bob's next reply arrives: it updates in place.
+  await alice.page.click(`#messages .msg:has(.bubble:has-text("${root}")) .thread-chip`);
+  await alice.page.waitForSelector(`.drawer.open .thread-item:has-text("second in thread ${suffix}")`, { timeout: 10000 });
+  await bob.page.click(`#messages .msg:has(.bubble:has-text("${root}")) .thread-chip`);
+  await bob.page.fill('#thread-input', `third in thread ${suffix}`);
+  await bob.page.click('#thread-send');
+  await alice.page.waitForSelector(`.drawer.open .thread-item:has-text("third in thread ${suffix}")`, { timeout: 30000 });
+  for (const s of [alice, bob, carol]) { await s.page.keyboard.press('Escape'); await s.page.waitForSelector('.drawer.open', { state: 'detached', timeout: 5000 }).catch(() => {}); }
 });
 await step('settings lists this device', async () => {
   await bob.page.click('#me-button');
