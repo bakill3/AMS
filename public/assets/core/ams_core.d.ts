@@ -41,6 +41,10 @@ export class MlsClient {
      */
     keyPackageCiphersuite(key_package: string): string;
     keyPackageFor(suite: string): string;
+    /**
+     * `{ciphersuite, identity, signatureKey}` of a key package, after checking its signature.
+     */
+    keyPackageInfo(key_package: string): any;
     keyPackage(): string;
     members(group_id: string): any;
     mergePendingCommit(group_id: string): void;
@@ -144,6 +148,7 @@ export interface InitOutput {
     readonly mlsclient_keyPackage: (a: number) => [number, number, number, number];
     readonly mlsclient_keyPackageCiphersuite: (a: number, b: number, c: number) => [number, number, number, number];
     readonly mlsclient_keyPackageFor: (a: number, b: number, c: number) => [number, number, number, number];
+    readonly mlsclient_keyPackageInfo: (a: number, b: number, c: number) => [number, number, number];
     readonly mlsclient_members: (a: number, b: number, c: number) => [number, number, number];
     readonly mlsclient_mergePendingCommit: (a: number, b: number, c: number) => [number, number];
     readonly mlsclient_new: (a: number, b: number) => [number, number, number];

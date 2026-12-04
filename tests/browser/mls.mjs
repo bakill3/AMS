@@ -71,6 +71,28 @@ await step('contact discovery sends a hash bucket, never the name', async () => 
   }
 });
 const groupName = `MLS squad ${suffix}`;
+await step('a key package the server swaps between devices is refused before anyone is added', async () => {
+  // The server rotates the packages so each row carries the next device's package. Every
+  // package is validly signed, but by a device other than the one its row names.
+  const swap = async (route) => {
+    const res = await route.fetch();
+    const body = await res.json();
+    const withPkg = body.devices.filter((d) => d.key_package);
+    if (withPkg.length < 2) throw new Error('expected at least two devices with key packages');
+    const pkgs = withPkg.map((d) => d.key_package);
+    withPkg.forEach((d, i) => { d.key_package = pkgs[(i + 1) % pkgs.length]; });
+    await route.fulfill({ response: res, json: body });
+  };
+  await alice.page.route('**/api/mls/key-packages/claim', swap);
+  const before = await alice.page.evaluate(async () => (await (await fetch('/api/conversations')).json()).conversations.length);
+  const outcome = await alice.page.evaluate(async () => {
+    try { await (await import('/assets/mls.js')).create('group', ['bob', 'carol'], 'should not exist'); return 'created'; } catch (e) { return e.message; }
+  });
+  await alice.page.unroute('**/api/mls/key-packages/claim', swap);
+  if (outcome === 'created' || !/different device|signed by a key other/.test(outcome)) throw new Error('a swapped key package was not refused: ' + outcome);
+  const after = await alice.page.evaluate(async () => (await (await fetch('/api/conversations')).json()).conversations.length);
+  if (after !== before) throw new Error('a conversation was created from swapped key packages');
+});
 await step('alice creates an MLS group with bob and carol', async () => {
   await alice.page.click('#new-group');
   await alice.page.fill('#modal input[placeholder^="Group name"]', groupName);

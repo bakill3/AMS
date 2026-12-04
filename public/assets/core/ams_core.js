@@ -424,6 +424,20 @@ export class MlsClient {
         }
     }
     /**
+     * `{ciphersuite, identity, signatureKey}` of a key package, after checking its signature.
+     * @param {string} key_package
+     * @returns {any}
+     */
+    keyPackageInfo(key_package) {
+        const ptr0 = passStringToWasm0(key_package, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.mlsclient_keyPackageInfo(this.__wbg_ptr, ptr0, len0);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
      * @returns {string}
      */
     keyPackage() {

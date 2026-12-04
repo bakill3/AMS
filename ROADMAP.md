@@ -62,20 +62,22 @@ been independently audited.
 - CI: PHPUnit on PHP 8.2 to 8.4, PHPStan level 8, Rust tests and wasm build on
   a pinned toolchain, Docker smoke test, three Playwright scenarios, dependency
   advisories, CycloneDX SBOM.
+- Key packages checked before a device is added: the package must match a
+  logged, unrevoked device binding signed by the account's identity key.
+- A ciphersuite floor in the client: no policy may allow a suite weaker than
+  hybrid ML-KEM-768 + X25519.
+- Reproducible wasm: `core/build-wasm.sh` runs in a digest-pinned container,
+  and CI fails if the committed module differs from a fresh build.
+- Signed releases: tagged builds carry Sigstore signatures and build provenance
+  ([docs/RELEASES.md](docs/RELEASES.md)).
 
 ## In progress
 
 - Traffic shaping: cover traffic exists; adaptive padding across message
   kinds and receipt timing are not done.
-- Reproducible wasm build. The JavaScript glue reproduces byte for byte; the
-  wasm binary does not yet, so nothing verifies that the committed module
-  matches the Rust source.
 
 ## Planned
 
-- Check every MLS key package against the transparency log before its device
-  is added to a group. Today the inspector flags an unlogged leaf after the
-  fact (PROTOCOL.md §13).
 - Post-quantum signatures once OpenMLS ships registered code points
   ([docs/PQ-AUTH.md](docs/PQ-AUTH.md)); a policy pushed to clients mid-session
   rather than on the next sign-in.
@@ -86,8 +88,7 @@ been independently audited.
 - More on-device AI: summaries, translation, transcription and writing help, on the
   same pinned, self-hosted runtime as search by meaning (PROTOCOL.md §12).
 - Production engineering: horizontal scaling, object storage for attachments,
-  outbox and backpressure, fuzzing and property tests, a written threat model,
-  signed releases.
+  outbox and backpressure, fuzzing and property tests, a written threat model.
 - Independent entropy-ledger witnesses; verified entropy as a supplementary
   source for MLS groups (they currently use the browser CSPRNG only).
 

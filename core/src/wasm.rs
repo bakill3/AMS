@@ -279,6 +279,12 @@ impl MlsClient {
         Ok(self.0.key_package_ciphersuite(key_package)?)
     }
 
+    /// `{ciphersuite, identity, signatureKey}` of a key package, after checking its signature.
+    #[wasm_bindgen(js_name = keyPackageInfo)]
+    pub fn key_package_info(&self, key_package: &str) -> JsResult<JsValue> {
+        js(&self.0.key_package_info(key_package)?)
+    }
+
     #[wasm_bindgen(js_name = addMembers)]
     pub fn add_members(&self, group_id: &str, key_packages: Vec<String>) -> JsResult<JsValue> {
         js(&self.0.add_members(group_id, &key_packages)?)

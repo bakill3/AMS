@@ -399,9 +399,16 @@ is deleted the next time its device publishes; the device does not count it and 
 so the private half of a stale package is not kept waiting in a browser for months. Claiming a
 package for a user consumes one per device of that user; the claimer ignores a package
 whose suite is not allowed or does not match the group it is adding to (an MLS group
-has one suite for its whole life). It does not yet compare a package's signature key
-with the device binding in the transparency log before adding it; that comparison runs
-afterwards, in the MLS inspector, which flags a leaf the log does not vouch for (§13).
+has one suite for its whole life). Before adding anyone the claimer audits the
+transparency log for the claimed users (signed head, consistency with the pinned head,
+witness quorum, inclusion proofs) and refuses the whole add if the audit fails. Each
+package is then validated by OpenMLS, and its credential identity and leaf signature
+key must match a device binding that is in the log, is not revoked, and carries a
+`registration_signature` made by an identity key the log binds to the same account.
+A package that fails any of these is dropped and its device is not added. For devices
+on other servers, the claiming server has already checked the binding against that
+server's log (§9); the browser checks the package against the binding it returns.
+The MLS inspector still runs its own comparison for every leaf.
 
 **Re-keying.** A group on a suite the policy no longer allows is moved, by whichever
 member sends next, onto a fresh group on the preferred suite through the same request
@@ -868,14 +875,14 @@ settings, and it is offered only when the server has the models installed.
   because it sits inside the signature.
 - **Web delivery.** The server serves the JavaScript that does the cryptography. Subresource
   Integrity protects against tampering in transit, not against a malicious server.
-- **Key packages are checked against the log after the fact.** A server that hands out
-  a key package it made itself gets a leaf in the group, and with it the messages,
-  until someone notices. The MLS inspector marks such a leaf as not in the
-  transparency log, but nothing blocks the add or warns outside the inspector.
 - **The ciphersuite floor ships with the code.** Browsers refuse any policy that allows
   a suite weaker than hybrid ML-KEM-768 + X25519, but the floor is part of the
   JavaScript the server serves, so a server that serves modified code can remove it
   (see "Web delivery" above).
+- **Remote device bindings are proven by your server, not your browser.** A device on
+  another server is added if its key package matches the binding your server proved
+  against that server's log. A malicious home server could vouch for a device the
+  remote log never listed; the inspector shows the remote proof status.
 - **Offline password guessing.** A database copy lets an attacker test passwords
   against the stored hash at Argon2id cost (64 MiB, 2 passes per guess). Long
   passphrases or passkeys are the defence.
