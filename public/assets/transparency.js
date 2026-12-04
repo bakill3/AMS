@@ -3,7 +3,7 @@
 const enc = new TextEncoder();
 
 const fromHex = (h) => Uint8Array.from(h.match(/.{2}/g) ?? [], (b) => parseInt(b, 16));
-const toHex = (u8) => Array.from(u8, (b) => b.toString(16).padStart(2, '0')).join('');
+export const toHex = (u8) => Array.from(u8, (b) => b.toString(16).padStart(2, '0')).join('');
 const equal = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
 
 async function sha256(...parts) {

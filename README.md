@@ -26,7 +26,7 @@
 
 ## What is implemented
 
-Everything below is in the code, wired into the app and covered by tests that run in CI. [ROADMAP.md](ROADMAP.md) lists what is not.
+Everything below is in the code, wired into the app and covered by tests that run in CI. One check is missing there: CI has no random.org key, so the browser's verification of real random.org signatures only runs on a server that has one. [ROADMAP.md](ROADMAP.md) lists what is not built yet.
 
 <table>
   <tr>
@@ -41,7 +41,19 @@ Everything below is in the code, wired into the app and covered by tests that ru
   </tr>
 </table>
 
-Signatures stay Ed25519, so authentication is classical ([docs/PQ-AUTH.md](docs/PQ-AUTH.md) explains why). A new device is added to every group by one of the owner's open sessions and receives that session's opened history. Accounts are zero-knowledge: Argon2id in the browser derives a login key and a vault key, and passkeys with the WebAuthn PRF extension unlock the keys without the password. Contact discovery sends a hash bucket, not the name. Attachments and voice messages are encrypted before upload (large files, up to 2 GB, in sealed chunks that resume after a dropped connection). Message history can be saved as a backup file, encrypted to the account key and signed by it, and restored after account recovery (in MLS groups each file gets its own key inside the MLS message), payloads are padded to fixed sizes, and an opt-in setting sends cover traffic the server cannot tell from real messages. Threads, polls, pinned messages, scheduled messages and search all stay inside the encryption: scheduled messages wait in the browser, encrypted, instead of on the server; votes are encrypted messages each device tallies itself, and search runs in the browser over what it has decrypted. Search can also find messages by meaning with a small language model that runs in the browser (WebGPU or WebAssembly), served from the AMS server itself and pinned by hash, so neither the query nor the messages go anywhere. Shared documents let everyone in a conversation edit the same text at once; each edit is an encrypted message and the browsers merge them with a CRDT, so the server never sees the text. Folders are encrypted in the browser before they are synced, so the server cannot see how chats are filed. Communities group people and conversations; in a channel only admins post, and since posts are sealed, each member's browser enforces that rule against the MLS credential instead of trusting the server. Voice and video calls, screen sharing and group calls of up to eight devices run on WebRTC, with the offers and answers sent as MLS messages so the server cannot sit in the middle.
+Signatures stay Ed25519, so authentication is classical ([docs/PQ-AUTH.md](docs/PQ-AUTH.md) explains why).
+
+**Accounts and devices.** Accounts are zero-knowledge: Argon2id in the browser derives a login key and a vault key, and passkeys with the WebAuthn PRF extension unlock the keys without the password. A new device is added to every group by one of the owner's open sessions and receives the history that session has opened. Contact discovery sends a hash bucket, not the name.
+
+**Files and backups.** Attachments and voice messages are encrypted before upload; in MLS groups each file gets its own key, carried inside the MLS message. Large files, up to 2 GB, go up in sealed chunks that resume after a dropped connection. Message history can be saved as a backup file, encrypted to the account key and signed by it, and restored after account recovery.
+
+**Metadata.** Payloads are padded to fixed sizes, and an opt-in setting sends cover traffic the server cannot tell from real messages. Folders are encrypted in the browser before they sync, so the server cannot see how chats are filed.
+
+**Search, polls and scheduling.** Threads, polls, pinned messages, scheduled messages and search all stay inside the encryption. Scheduled messages wait in the browser, encrypted, instead of on the server. Votes are encrypted messages that each device tallies itself. Search runs in the browser over what it has decrypted, and it can also match by meaning with a small language model that runs in the browser on WebGPU or WebAssembly. The AMS server hosts the model files and checks them against pinned SHA-256 hashes when it installs them; the query and the messages stay on the device.
+
+**Shared documents.** Everyone in a conversation can edit the same text at once. Each edit is an encrypted message and the browsers merge them with a CRDT, so the server never sees the text.
+
+**Communities and calls.** Communities group people and conversations. In a channel only admins post, and since posts are sealed, each member's browser enforces that rule against the MLS credential instead of trusting the server. Voice and video calls, screen sharing and group calls of up to eight devices run on WebRTC, with the offers and answers sent as MLS messages so the server cannot sit in the middle.
 
 **Which suite.** The server publishes a signed, versioned list of allowed, preferred and deprecated MLS ciphersuites. Browsers pin the version so the list can only tighten, publish key packages on the preferred suite, and re-key a group on a deprecated suite before the next message. Three suites are compiled in; the hybrid ML-KEM-768 + X25519 one with AES-128-GCM is the default.
 
@@ -55,22 +67,38 @@ Signatures stay Ed25519, so authentication is classical ([docs/PQ-AUTH.md](docs/
 
 **If the password is lost.** A recovery code, created in Settings and shown once, wraps the keys in the browser. Proving it sets a new password and changes nothing else: same keys, same devices, same passkeys, same safety number. The server holds a hash and a ciphertext it cannot open.
 
-**Not implemented.** Moving a conversation to another hosting server, on-device summaries, translation and transcription, reproducible wasm builds and signed releases. AMS has not been independently audited.
+**Not implemented.** Checking an MLS key package against the transparency log before adding its device to a group (today the inspector flags an unlogged leaf afterwards), moving a conversation to another hosting server, on-device summaries, translation and transcription, reproducible wasm builds and signed releases. AMS has not been independently audited.
 
 <img src="docs/brand/divider.svg" width="100%" alt="">
 
 ## See it
 
-<p align="center"><img src="docs/demo.gif" alt="Live demo: end-to-end encrypted chat, the cipher view and a verified random.org receipt" width="100%"></p>
+<p align="center"><img src="docs/demo.gif" alt="Demo: an MLS conversation, the cipher view, the key inspector, a contact on another server, a shared document and search by meaning" width="100%"></p>
 
 <table>
   <tr>
-    <td width="50%"><img src="docs/screenshots/cipher-view.png" alt="Cipher view"></td>
-    <td width="50%"><img src="docs/screenshots/key-drawer.png" alt="Conversation key panel"></td>
+    <td width="50%"><img src="docs/screenshots/chat-group.jpg" alt="An MLS group conversation"></td>
+    <td width="50%"><img src="docs/screenshots/cipher-view.jpg" alt="Cipher view"></td>
   </tr>
   <tr>
-    <td><sub><b>Cipher view.</b> What the server stores for a v3 message: nonce, padded ciphertext, signature. For MLS rows it also shows the sealed tag and no sender.</sub></td>
-    <td><sub><b>Key panel.</b> The key fingerprint, the random.org receipt checked in the browser, safety numbers and each member's transparency-log entry.</sub></td>
+    <td><sub><b>MLS group.</b> Three people in one hybrid post-quantum group. The bar at the bottom left shows the keys checked against the transparency log and its witness.</sub></td>
+    <td><sub><b>Cipher view.</b> What the server holds for each message: an MLS PrivateMessage, padded, stored with no sender.</sub></td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/mls-inspector.jpg" alt="The MLS inspector"></td>
+    <td width="50%"><img src="docs/screenshots/federation.jpg" alt="A contact on another server"></td>
+  </tr>
+  <tr>
+    <td><sub><b>Inspector.</b> The epoch fingerprint, the ciphersuite and the signed policy that allows it, every device leaf with its log entry, and safety numbers.</sub></td>
+    <td><sub><b>Across servers.</b> Jonas has his account on another server. His device key is proven by that server's own transparency log.</sub></td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/document.jpg" alt="A shared document"></td>
+    <td width="50%"><img src="docs/screenshots/search-meaning.jpg" alt="Search by meaning"></td>
+  </tr>
+  <tr>
+    <td><sub><b>Shared document.</b> Each edit is an encrypted message, and the browsers merge them with a CRDT.</sub></td>
+    <td><sub><b>Search by meaning.</b> "what time does his trip end" finds "My train back gets in at 9:40 on Friday". The model runs in the browser.</sub></td>
   </tr>
   <tr>
     <td width="50%"><img src="docs/screenshots/transparency.jpg" alt="The key transparency log"></td>
@@ -87,7 +115,7 @@ Signatures stay Ed25519, so authentication is classical ([docs/PQ-AUTH.md](docs/
   <img src="docs/screenshots/mobile-cipher.png" alt="Cipher view on mobile" width="30%">
 </p>
 
-<sub>The screenshots predate the MLS inspector and sealed sender. Neither public page needs an account.</sub>
+<sub>Captured from a local install with demo accounts. The ledger screenshot comes from an earlier install that had a random.org key. Neither public page needs an account.</sub>
 
 <img src="docs/brand/divider.svg" width="100%" alt="">
 
@@ -139,7 +167,7 @@ The byte-level protocol, including the v3 envelope, the entropy ledger and the t
 <summary><b>Project layout</b></summary>
 
 ```
-core/                     Rust crate (ams-core): OpenMLS and vodozemac behind one API, built to wasm
+core/                     Rust crate (ams-core): OpenMLS behind one API, built to wasm (vodozemac is compiled in, unused by the client)
 public/assets/            Browser client (ES modules, no build step)
   mls.js                  Devices, key packages, Welcomes, sealed sender and group state on top of core/
   crypto.js               v3 protocol, Argon2id, entropy verification
@@ -192,10 +220,11 @@ docker compose --profile test run --rm test                    # PHPUnit against
 vendor/bin/phpstan analyse                                     # static analysis, level 8
 cd core && cargo test                                          # ratchet and group properties
 cd tests/browser && npm install && npx playwright install chromium
-AMS_URL=http://localhost:8080 npm test                         # v3 and MLS browser scenarios
+docker compose --profile peer up -d                            # a second server for the federation scenario
+AMS_URL=http://localhost:8080 AMS_PEER=peer npm test           # v3, MLS and federation browser scenarios
 ```
 
-CI runs PHPUnit on PHP 8.2 to 8.4, PHPStan, the Rust tests and wasm build on a pinned toolchain, the Docker smoke test, both browser scenarios against the full stack, dependency advisories for Composer, Cargo and npm, and publishes a CycloneDX software bill of materials on every run. The browser scenarios cover registration, realtime delivery, attachments and voice messages in MLS groups, a group call that checks no SDP leaves the browser unencrypted, group rotation, passkeys, device revocation, history transfer to a new device, sealed sender, contact discovery, the inspector's log check, a rejected downgrade, the v3 to MLS migration and cover traffic.
+CI runs PHPUnit on PHP 8.2 to 8.4, PHPStan, the Rust tests and wasm build on a pinned toolchain, the Docker smoke test, the three browser scenarios against the full stack and a second server, dependency advisories for Composer, Cargo and npm, and publishes a CycloneDX software bill of materials on every run. The browser scenarios cover registration, realtime delivery, attachments and voice messages in MLS groups, a group call that checks no SDP leaves the browser unencrypted, group rotation, passkeys, device revocation, history transfer to a new device, sealed sender, contact discovery, the inspector's log check, a rejected downgrade, the v3 to MLS migration, cover traffic, and a conversation with someone whose account is on another server.
 
 The wasm module in `public/assets/core` is committed as a build output. A rebuild with the pinned toolchain reproduces the JavaScript glue byte for byte but not yet the wasm binary, so nothing verifies that the distributed module matches the source.
 

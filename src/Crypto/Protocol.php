@@ -77,11 +77,6 @@ final class Protocol
         return "ams:identity:v2:{$username}";
     }
 
-    public static function passkeyContext(string $username): string
-    {
-        return "ams:identity-passkey:v2:{$username}";
-    }
-
     /**
      * Mix atmospheric noise (if any) with fresh local randomness into a conversation key.
      * Even if the noise were known to everyone, the 32 local bytes keep the key secret.

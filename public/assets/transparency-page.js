@@ -1,11 +1,9 @@
 // Public key-transparency viewer: recompute the Merkle root from every leaf and check the signed head.
 import { mountAllNoise } from './noise.js';
-import { leafHash } from './transparency.js';
+import { leafHash, toHex } from './transparency.js';
 import { h, icon, number } from './dom.js';
 
 mountAllNoise();
-
-const toHex = (u8) => Array.from(u8, (b) => b.toString(16).padStart(2, '0')).join('');
 
 async function sha256(...parts) {
   const buf = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
