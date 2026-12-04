@@ -48,6 +48,8 @@ been independently audited.
 - Large files up to 2 GB in MLS conversations: sealed 1 MiB chunks bound to their
   position, uploads that resume after a reload or a dropped connection, and
   downloads decrypted chunk by chunk.
+- Encrypted backup files of MLS history, sealed to the account key and signed by
+  it, restorable after account recovery on a new device.
 - Chat folders: built-in views plus custom folders, encrypted in the browser and
   synced across the account's devices with compare-and-set versions.
 - Communities and channels: a community groups people and conversations, and
@@ -76,7 +78,6 @@ been independently audited.
 - Anonymous delivery queues; relaying of fetches as well as posts.
 - Moving a conversation's hosting server, membership changes from any server,
   and identity portability.
-- Messaging: encrypted backups.
 - On-device AI (summaries, search, translation) through WebGPU, never sending
   content to an external service by default.
 - Production engineering: horizontal scaling, object storage for attachments,

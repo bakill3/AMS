@@ -549,6 +549,59 @@ await step('folders are sealed in the browser, filter the list and follow the ac
   await alice.page.click('#folder-tabs .folder-tab[data-folder="all"]');
   await alice.page.waitForSelector(`#conversation-list .row-name:text-is("${channelName}")`, { timeout: 10000 }).catch(() => {});
 });
+await step('a backup restores history this browser lost, and a forged backup is refused', async () => {
+  const text = `kept by backup ${suffix}`;
+  await alice.page.click(`#conversation-list .row-name:text-is("${groupName}")`);
+  await alice.page.fill('#composer-input', text);
+  await alice.page.click('#send-btn');
+  await alice.page.waitForSelector(`#messages .msg.me .bubble:has-text("${text}")`, { timeout: 30000 });
+  const gid = await alice.page.evaluate(() => Number(location.hash.match(/#c(\d+)/)[1]));
+
+  await alice.page.click('#me-button');
+  const [download] = await Promise.all([alice.page.waitForEvent('download', { timeout: 30000 }), alice.page.click('#backup-download')]);
+  const file = join(tmpdir(), `alice-${suffix}.amsbackup`);
+  await download.saveAs(file);
+  const bytes = readFileSync(file);
+  if (!bytes.subarray(0, 13).equals(Buffer.from('AMS-BACKUP-1\n'))) throw new Error('not a backup file');
+  if (bytes.includes(Buffer.from(text))) throw new Error('the backup holds the message in the clear');
+  await alice.page.keyboard.press('Escape');
+
+  // Lose what this browser kept: the MLS group state stays, the read history goes.
+  const dropped = await alice.page.evaluate(() => {
+    const keys = Object.keys(localStorage).filter((k) => /^ams\.mls\.\d+\.m\.\d+$/.test(k));
+    for (const k of keys) localStorage.removeItem(k);
+    return keys.length;
+  });
+  if (!dropped) throw new Error('nothing was kept to lose');
+  await alice.page.goto(`${BASE}/chat`);
+  await alice.page.waitForSelector('.conversation-list .row', { timeout: 20000 });
+  await alice.page.click(`#conversation-list .row-name:text-is("${groupName}")`);
+  await alice.page.waitForSelector('#messages .msg', { timeout: 20000 });
+  if (await alice.page.locator(`#messages .bubble:has-text("${text}")`).count()) throw new Error('history survived without the backup');
+
+  // A backup sealed to alice's key but signed by someone else must not be imported.
+  const forged = join(tmpdir(), `forged-${suffix}.amsbackup`);
+  const forgedBytes = await alice.page.evaluate(async ([gid, fake]) => {
+    const C = await import('/assets/crypto.js');
+    const me = JSON.parse(document.querySelector('#app').dataset.me);
+    const json = C.utf8(JSON.stringify({ v: 1, user: me.username, created: Date.now(), messages: { 999999: { c: gid, p: { v: 2, id: 'ff', ts: Date.now(), text: fake }, s: me.username } } }));
+    const packed = new Uint8Array(await new Response(new Blob([json]).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer());
+    const other = window.sodium.crypto_sign_keypair();
+    const sig = C.signDetached(C.concat(C.utf8('ams:backup:v1:'), packed), other.privateKey);
+    const sealed = C.sealKey(C.concat(sig, packed), C.unb64(me.box_public));
+    return [...C.concat(C.utf8('AMS-BACKUP-1\n'), sealed)];
+  }, [gid, `forged ${suffix}`]);
+  writeFileSync(forged, Buffer.from(forgedBytes));
+  await alice.page.click('#me-button');
+  await alice.page.setInputFiles('#backup-file', forged);
+  await alice.page.waitForSelector('.toast:has-text("not made by your account")', { timeout: 15000 });
+
+  await alice.page.setInputFiles('#backup-file', file);
+  await alice.page.waitForSelector('.toast:has-text("Restored")', { timeout: 30000 });
+  await alice.page.keyboard.press('Escape');
+  await alice.page.waitForSelector(`#messages .msg.me .bubble:has-text("${text}")`, { timeout: 30000 });
+  if (await alice.page.locator(`#messages .bubble:has-text("forged ${suffix}")`).count()) throw new Error('the forged history was imported');
+});
 await step('settings lists this device', async () => {
   await bob.page.click('#me-button');
   await bob.page.waitForSelector('.drawer .member strong:has-text("(this one)")', { timeout: 15000 });

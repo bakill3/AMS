@@ -10,6 +10,7 @@ import * as Relay from './relay.js';
 import * as Calls from './calls.js';
 import * as Scheduled from './scheduled.js';
 import * as Transfers from './transfers.js';
+import * as Backup from './backup.js';
 import * as Folders from './folders.js';
 import { api, apiBytes, setCsrf } from './api.js';
 import {
@@ -2084,6 +2085,64 @@ async function welcomeOwnDevice(device) {
   renderList();
 }
 
+/* -------------------------------------------------------------------------- */
+/* Backups                                                                     */
+/* -------------------------------------------------------------------------- */
+
+function backupBox() {
+  const pick = h('input', { type: 'file', id: 'backup-file', accept: '.amsbackup,application/octet-stream', hidden: true });
+  pick.addEventListener('change', async () => {
+    const file = pick.files[0];
+    pick.value = '';
+    if (!file) return;
+    try {
+      const { restored, skipped } = await restoreBackup(file);
+      toast(`Restored ${restored} message${restored === 1 ? '' : 's'}${skipped ? `; ${skipped} from chats you are no longer in, or that expired, were left out` : ''}.`, 'ok');
+    } catch (e) { toast(e.message); }
+  });
+  return h('div', {},
+    h('p', { class: 'fine' }, 'Messages in MLS groups are kept only on your devices. A backup file holds what this browser has read, encrypted to your account key and signed by it. If you lose every device, recover your account with a recovery code, then restore the file.'),
+    h('div', { class: 'row-actions' },
+      h('button', { class: 'btn btn-ghost', type: 'button', id: 'backup-download', onclick: async (e) => {
+        const btn = e.currentTarget;
+        btn.disabled = true;
+        try {
+          const { blob, count } = await Backup.create(me, state.identity);
+          const url = URL.createObjectURL(blob);
+          const a = h('a', { href: url, download: `ams-backup-${me.username}-${new Date().toISOString().slice(0, 10)}.amsbackup` });
+          document.body.append(a);
+          a.click();
+          a.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 60_000);
+          toast(`Backup of ${count} message${count === 1 ? '' : 's'} saved.`, 'ok');
+        } catch (err) { toast(err.message); } finally { btn.disabled = false; }
+      } }, icon('download'), 'Download backup'),
+      h('button', { class: 'btn btn-ghost', type: 'button', id: 'backup-restore', onclick: () => pick.click() }, icon('rotate'), 'Restore'),
+      pick));
+}
+
+/**
+ * Put a backup's messages back into this device's kept history. Only messages of MLS
+ * conversations this account is still in are restored, and none that have expired.
+ */
+async function restoreBackup(file) {
+  const data = await Backup.open(file, me, state.identity);
+  const touched = new Set();
+  let restored = 0;
+  let skipped = 0;
+  for (const [key, m] of Object.entries(data.messages)) {
+    const id = Number(key);
+    const c = state.conversations.get(m?.c);
+    if (!Number.isInteger(id) || !c || c.protocol !== 'mls' || !m.p || typeof m.p !== 'object' || expired(m.p)) { skipped++; continue; }
+    if (Mls.recall(id)) continue;
+    Mls.remember(id, m.p, m.c, typeof m.s === 'string' ? m.s : null);
+    restored++;
+    touched.add(m.c);
+  }
+  for (const id of touched) retryUndecoded(id);
+  return { restored, skipped };
+}
+
 // History another of my devices sealed to our account key.
 async function applySync() {
   if (!state.mls) return;
@@ -2997,6 +3056,8 @@ async function openSettings() {
     h('p', { class: 'fine' }, 'With the WebAuthn PRF extension, a passkey both signs you in and unlocks your end-to-end keys - no password needed.'),
     h('div', { class: 'section-title' }, 'Recovery'),
     recoveryBox,
+    h('div', { class: 'section-title' }, 'Backup'),
+    backupBox(),
     h('div', { class: 'section-title' }, 'Devices'),
     deviceList,
     h('p', { class: 'fine' }, 'Each device holds its own MLS signature key, bound to your account key and recorded in the transparency log. A device you do not recognise means someone holds your identity key: revoke it and change your password.'),

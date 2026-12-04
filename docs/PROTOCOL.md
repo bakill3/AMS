@@ -447,6 +447,24 @@ identity key, stores the plaintexts under its own snapshot key and renders them.
 device fetches pending Welcomes and sync blobs as soon as its event stream opens, so
 nothing published before it connected is lost.
 
+**Backups.** A user can download the history a browser has opened as a file:
+
+```
+file = "AMS-BACKUP-1\n" ‖ crypto_box_seal(sig₆₄ ‖ gzip(json), account X25519 key)
+sig  = Ed25519("ams:backup:v1:" ‖ gzip(json), account signing key)
+```
+
+`json` holds the username and, per message id, the conversation, payload and
+sender. The seal keeps the file unreadable without the account key. A sealed box does
+not authenticate its sender, so restore also checks the signature: a file not signed
+by this account is refused, and nobody can plant forged history. Restoring puts the
+messages back into the kept history (under the device's own snapshot key) for MLS
+conversations the account is still in, skipping messages that have expired. The file
+never goes to the server. Because the account key survives account recovery, a user
+who loses every device recovers the account with a recovery code and restores the
+file. Backups do not include scheduled messages, which stay in the browser that
+queued them.
+
 **Sealed sender.** An application message in an MLS group is posted without a
 session: no cookie, no CSRF token, no `device_id`. The row the server stores has
 `sender_id` and `device_id` null, so the server knows which group a message belongs
@@ -778,7 +796,8 @@ including one that has since been revoked, as with every key derived from the id
   records what the standards and libraries offer today and why we wait.
 - **A device is a browser profile.** Clearing site data loses the device. History
   reaches a new device only from a session that is open when it registers; a device
-  added while every other session is closed starts from the epoch it joined.
+  added while every other session is closed starts from the epoch it joined, unless the
+  user restores a backup file.
 - **Counters detect, they do not prevent.** A server that drops a message can still do
   so; the recipient only learns that it happened. A server cannot forge a counter
   because it sits inside the signature.

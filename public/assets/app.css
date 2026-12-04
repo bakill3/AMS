@@ -757,3 +757,6 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width:
 /* Large file transfers */
 .tray-progress { display: inline-block; width: 90px; height: 6px; border-radius: 3px; background: rgba(148, 163, 184, 0.2); overflow: hidden; }
 .tray-progress-fill { display: block; width: 0; height: 100%; background: var(--grad); transition: width 0.2s; }
+
+/* Backups */
+.row-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }

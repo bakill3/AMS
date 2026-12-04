@@ -37,6 +37,7 @@ safety depends on it; use [Signal](https://signal.org) for that.
 | A call partner learning your IP address | ⚠️ opt-in | Calls connect browser to browser. The "Hide my address in calls" setting forces the server's TURN relay, if it runs one. |
 | The server reading scheduled messages early | ✅ | They wait in the browser, encrypted under a key derived from the identity, and are sent only when due. A message is not sent while no tab of the account is open. |
 | A channel member posting as if they were an admin | ✅ | Channel posts are sealed, so the server cannot check who wrote them. Every browser drops a post whose MLS credential does not belong to an owner or admin of the community. |
+| A forged backup planting fake history | ✅ | Backup files are signed with the account's Ed25519 key inside the sealed box; restore refuses a file this account did not sign. |
 | The server tampering with a large file | ✅ | Each 1 MiB chunk is sealed with its index and the chunk count in the associated data; a swapped, reordered, dropped or truncated chunk fails to open. |
 | The server reading how a user files their chats | ✅ | Folders are encrypted in the browser under a key derived from the identity and padded to 256-byte blocks; the server stores an opaque blob and a version. |
 | Metadata (who talks to whom, when) | ❌ | Membership is visible to the server. Timing is blurred only when a user turns on cover traffic. |
