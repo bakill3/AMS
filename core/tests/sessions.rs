@@ -206,6 +206,27 @@ fn mls_rejects_commit_from_a_non_member() {
 }
 
 #[test]
+fn key_package_info_reports_the_signed_identity_and_key() {
+    let alice = MlsClient::new("alice/dev-a").unwrap();
+    let bob = MlsClient::new("bob/dev-b").unwrap();
+    let kp = bob.key_package().unwrap();
+    let info = alice.key_package_info(&kp).unwrap();
+    assert_eq!(info.identity, "bob/dev-b");
+    assert_eq!(info.signature_key, bob.signature_public_key());
+    assert_eq!(info.ciphersuite, ams_core::mls::CIPHERSUITE_NAME);
+
+    // Any flipped byte must make the package unreadable or its signature invalid.
+    use base64::Engine as _;
+    let raw = base64::engine::general_purpose::STANDARD.decode(&kp).unwrap();
+    for i in [raw.len() / 3, raw.len() / 2, raw.len() - 10] {
+        let mut bad = raw.clone();
+        bad[i] ^= 0x01;
+        let bad = base64::engine::general_purpose::STANDARD.encode(bad);
+        assert!(alice.key_package_info(&bad).is_err(), "a package altered at byte {i} was accepted");
+    }
+}
+
+#[test]
 fn mls_groups_can_be_created_on_any_supported_ciphersuite() {
     use ams_core::mls::{ciphersuite_by_name, SUPPORTED_CIPHERSUITES};
     for (name, suite) in SUPPORTED_CIPHERSUITES {

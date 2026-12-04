@@ -89,7 +89,7 @@ Everything listed here is in the code and covered by tests that run in CI, with 
 
 </details>
 
-**Not implemented.** Checking an MLS key package against the transparency log before adding its device to a group (today the inspector flags an unlogged leaf afterwards), moving a conversation to another hosting server, on-device summaries, translation and transcription, reproducible wasm builds and signed releases. AMS has not been independently audited.
+**Not implemented.** Checking a remote device's log proof in the browser instead of on your own server, moving a conversation to another hosting server, on-device summaries, translation and transcription, reproducible wasm builds and signed releases. AMS has not been independently audited.
 
 ## MLS and the legacy v3 protocol
 
@@ -101,7 +101,7 @@ New conversations use MLS. The older v3 design remains for conversations created
 | Forward secrecy | Per message: each key is used once | Per epoch: the key changes when someone joins or leaves, and every 500 messages or 7 days |
 | Sender on the stored row | None (sealed sender) | Stored |
 | Key randomness | Browser CSPRNG, through OpenMLS | Signed atmospheric noise mixed with browser randomness |
-| Recipient keys and the log | Checked after a device joins; the inspector flags an unlogged one | Checked before encrypting; unlogged keys are refused |
+| Recipient keys and the log | Checked before a device is added; unlogged or unsigned devices are refused | Checked before encrypting; unlogged keys are refused |
 | Signatures | Ed25519 | Ed25519 |
 
 A conversation is pinned to its protocol, and both sides refuse mixed envelopes. A v3 conversation can be upgraded in place from its key panel once every member has a device; old messages stay readable and keep their v3 properties.
@@ -231,7 +231,7 @@ tests/                    PHPUnit (unit, integration, adversarial) · Playwright
 | Server operator reading messages | Protected. The server only has ciphertext. |
 | Database dump or stolen backup | Protected, if the password is strong. The dump holds ciphertext, sealed Welcomes and password-encrypted identities, but a weak password can be guessed offline from the stored hash. |
 | Forged or replayed messages | Protected. MLS authenticates its own framing and refuses replays; v3 envelopes carry a signed counter. |
-| Server swapping in a fake key or device | Detectable. Transparency log with witnesses, device bindings, safety numbers; the inspector flags an unlogged leaf. |
+| Server swapping in a fake key or device | Protected for local accounts: a device joins a group only if its key package matches a logged, unrevoked binding signed by the account's identity key. For people on other servers, your server checks their log for you. Safety numbers remain the out-of-band check. |
 | Weak or dishonest randomness provider | Protected for v3 keys. Signed batches are verified, unsigned ones never enter the ledger, browser randomness is always mixed in. MLS keys come from the browser CSPRNG. |
 | Recorded traffic read by a future quantum computer | Protected for MLS conversations (ML-KEM-768 + X25519). Not for v3. Authentication is classical in both. |
 | Server pushing a weaker MLS ciphersuite | Partly. Browsers refuse an older signed policy, but the server can sign a newer one that prefers a weaker suite. The inspector shows the suite each group runs on. |

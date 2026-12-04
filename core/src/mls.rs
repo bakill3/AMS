@@ -109,6 +109,15 @@ pub struct Member {
     pub signature_key: String,
 }
 
+/// What a KeyPackage claims, read after OpenMLS has checked its signature.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeyPackageInfo {
+    pub ciphersuite: String,
+    pub identity: String,
+    pub signature_key: String,
+}
+
 impl MlsClient {
     /// `identity` is whatever the application uses to name this device, for
     /// example `"alice/laptop"`; it ends up inside the basic credential.
@@ -173,6 +182,20 @@ impl MlsClient {
         let MlsMessageBodyIn::KeyPackage(kp) = msg.extract() else { return Err(Error::Input("not a key package".into())) };
         let kp = kp.validate(self.provider.crypto(), ProtocolVersion::Mls10).map_err(mls)?;
         Ok(format!("{:?}", kp.ciphersuite()))
+    }
+
+    /// The suite, credential identity and leaf signature key of a serialised KeyPackage.
+    /// The package is validated first (its signature is made with that signature key), so
+    /// the caller can compare these with a device binding before adding the device.
+    pub fn key_package_info(&self, key_package: &str) -> Result<KeyPackageInfo> {
+        let msg = MlsMessageIn::tls_deserialize_exact(unb64(key_package)?).map_err(mls)?;
+        let MlsMessageBodyIn::KeyPackage(kp) = msg.extract() else { return Err(Error::Input("not a key package".into())) };
+        let kp = kp.validate(self.provider.crypto(), ProtocolVersion::Mls10).map_err(mls)?;
+        let leaf = kp.leaf_node();
+        let identity = BasicCredential::try_from(leaf.credential().clone())
+            .map(|c| String::from_utf8_lossy(c.identity()).into_owned())
+            .map_err(|_| Error::Input("not a basic credential".into()))?;
+        Ok(KeyPackageInfo { ciphersuite: format!("{:?}", kp.ciphersuite()), identity, signature_key: b64(leaf.signature_key().as_slice()) })
     }
 
     /// Add members by their KeyPackages. Returns `{commit, welcome}`; the caller
