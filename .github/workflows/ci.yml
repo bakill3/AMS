@@ -131,23 +131,30 @@ jobs:
           workspaces: core
       - run: cargo test
       - run: cargo build --release --target wasm32-unknown-unknown
-      # The committed wasm must be what core/ builds. Same toolchain and wasm-bindgen as
-      # the lockfile; a mismatch means someone committed a binary the source does not
-      # explain. Reported as a warning until the build has proven reproducible on Linux.
-      - name: Reproducible wasm check
-        continue-on-error: true
+  wasm:
+    name: Reproducible wasm (must match the committed module)
+    runs-on: ubuntu-latest
+    # Same image as core/build-wasm.sh documents; pinned by digest.
+    container: rust:1.100.0-slim-bookworm@sha256:bb875b0f8ce726053e259034848c471840e96bfe591fd52556178ae9a05e6126
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build from core/ and compare byte for byte
         run: |
-          set -e
-          curl -fsSL https://github.com/rustwasm/wasm-bindgen/releases/download/0.2.130/wasm-bindgen-0.2.130-x86_64-unknown-linux-musl.tar.gz | tar xz
-          ./wasm-bindgen-0.2.130-x86_64-unknown-linux-musl/wasm-bindgen --target web --out-dir /tmp/wasm-check --out-name ams_core target/wasm32-unknown-unknown/release/ams_core.wasm
+          sh core/build-wasm.sh /tmp/wasm
+          status=0
           for f in ams_core_bg.wasm ams_core.js ams_core.d.ts ams_core_bg.wasm.d.ts; do
-            if cmp -s "/tmp/wasm-check/$f" "../public/assets/core/$f"; then
-              echo "reproduced $f ($(sha256sum "/tmp/wasm-check/$f" | cut -c1-16))"
-            else
-              echo "::warning title=wasm::$f built from core/ differs from the committed file ($(stat -c %s "/tmp/wasm-check/$f") vs $(stat -c %s "../public/assets/core/$f") bytes)"
-              exit 1
-            fi
+            sum=$(sha256sum "/tmp/wasm/$f" | cut -d" " -f1)
+            echo "::notice title=wasm $f::built sha256 $sum"
+            cmp -s "/tmp/wasm/$f" "public/assets/core/$f" || { echo "::error title=wasm::$f built from core/ differs from the committed file"; status=1; }
           done
+          exit $status
+      - name: Keep the build for inspection
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wasm-build
+          path: /tmp/wasm/ams_core*
+          retention-days: 14
 
   browser:
     name: Browser scenarios (Playwright)
