@@ -1,0 +1,142 @@
+import { chromium } from 'playwright';
+import { mkdirSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+// A conversation across two AMS servers, driven in two real browsers. alice signs in on
+// AMS_URL, bob on AMS_PEER_URL, and the two servers relay MLS ciphertext between them.
+// AMS_PEER is the peer's federation host (the part after @ in bob's address).
+const BASE = process.env.AMS_URL || 'http://localhost:8080';
+const PEER_URL = process.env.AMS_PEER_URL || 'http://localhost:8083';
+const PEER = process.env.AMS_PEER || new URL(PEER_URL).host;
+const OUT = process.env.AMS_SHOTS || join(dirname(fileURLToPath(import.meta.url)), 'out');
+mkdirSync(OUT, { recursive: true });
+const browser = await chromium.launch({ executablePath: process.env.AMS_CHROME || undefined });
+const results = []; const errors = [];
+const ok = (n) => { results.push(`PASS ${n}`); console.log(`PASS ${n}`); };
+const fail = (n, e) => { const line = `FAIL ${n}: ${e?.message ?? e}`; results.push(line); console.log(line); if (process.env.GITHUB_ACTIONS) console.log(`::error title=federation::${line.split(String.fromCharCode(10)).join(' | ').slice(0, 900)}`); };
+const step = async (n, fn) => { try { await fn(); ok(n); } catch (e) { fail(n, e); } };
+async function session(label, base) {
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 820 }, colorScheme: 'dark' });
+  const page = await ctx.newPage();
+  page.on('pageerror', (e) => errors.push(`${label}: ${e.message}`));
+  page.on('console', (m) => { if (m.type() === 'error' || m.type() === 'warning') { errors.push(`${label} console.${m.type()}: ${m.text()}`); console.log(`[${label}] ${m.text()}`); } });
+  return { ctx, page, label, base };
+}
+async function login(s, user) {
+  await s.page.goto(`${s.base}/login`);
+  await s.page.fill('input[name=username]', user);
+  await s.page.fill('input[name=password]', 'atmospheric');
+  await Promise.all([s.page.waitForURL('**/chat**', { timeout: 30000 }), s.page.click('#auth-submit')]);
+  await s.page.waitForSelector('.conversation-list .row', { timeout: 20000 });
+  await s.page.waitForFunction(() => Object.keys(localStorage).some((k) => k.endsWith('.device')), undefined, { timeout: 30000, polling: 250 });
+}
+const dumpThread = (s) => s.page.evaluate(() => [...document.querySelectorAll('#messages .msg')].map((n) => n.className + ' | ' + n.textContent.trim().slice(0, 120)));
+const suffix = Math.random().toString(16).slice(2, 8);
+const address = `bob@${PEER}`;
+
+const alice = await session('alice', BASE);
+const bob = await session('bob', PEER_URL);
+await step('alice signs in on her server, bob on his', async () => { await Promise.all([login(alice, 'alice'), login(bob, 'bob')]); });
+
+await step('alice finds bob on the other server and starts a conversation', async () => {
+  // Bob's device has to be in his server's log before alice can add it.
+  const ready = await alice.page.evaluate(async (a) => {
+    for (let i = 0; i < 30; i++) {
+      const r = await fetch(`/api/federation/lookup?address=${encodeURIComponent(a)}`);
+      const body = await r.json().catch(() => ({}));
+      if (r.ok && body.devices?.length) return null;
+      await new Promise((ok) => setTimeout(ok, 1000));
+      if (i === 29) return { status: r.status, body };
+    }
+    return null;
+  }, address);
+  if (ready) throw new Error('bob never showed a device: ' + JSON.stringify(ready).slice(0, 400));
+  await alice.page.fill('#search', address);
+  // Local results can show first; only the answer from bob's server has the remote row.
+  const remoteRow = '#search-results:has(.section-label:text-is("On another server")) .row-name:text-is("Bob Tanaka")';
+  await alice.page.waitForSelector(remoteRow, { timeout: 20000 });
+  await alice.page.click(remoteRow);
+  try {
+    await alice.page.waitForSelector('#remote-message:not([disabled])', { timeout: 15000 });
+  } catch (e) {
+    console.log('ALICE DRAWER', JSON.stringify(await alice.page.evaluate(() => ({ drawer: document.querySelector('.drawer')?.innerText, results: document.querySelector('#search-results')?.innerText, toasts: [...document.querySelectorAll('.toast')].map((t) => t.textContent), hash: location.hash }))));
+    await alice.page.screenshot({ path: `${OUT}/federation-lookup-fail.png` });
+    throw e;
+  }
+  await alice.page.click('#remote-message');
+  await alice.page.waitForFunction(() => /#c\d+/.test(location.hash), undefined, { timeout: 30000 });
+  const c = await alice.page.evaluate(() => Number(location.hash.match(/#c(\d+)/)[1]));
+  const info = await alice.page.evaluate(async (id) => (await (await fetch(`/api/conversations/${id}`)).json()).conversation, c);
+  if (info.protocol !== 'mls') throw new Error('not MLS: ' + JSON.stringify(info).slice(0, 300));
+  if (info.origin_host !== null) throw new Error('alice\'s server should host it, got origin ' + info.origin_host);
+  if (!info.remote_members.some((m) => m.address === address && m.verified)) throw new Error('bob is not a verified remote member: ' + JSON.stringify(info.remote_members));
+});
+
+let mirrorId = null;
+await step('bob\'s server mirrors it and bob joins from the welcome', async () => {
+  const mirrors = async () => (await bob.page.evaluate(async () => (await (await fetch('/api/conversations')).json()).conversations))
+    .filter((c) => c.origin_host && c.remote_members?.some((m) => m.address.startsWith('alice@')))
+    .sort((a, b) => b.id - a.id);
+  let list = [];
+  for (let i = 0; i < 30 && !(list = await mirrors()).length; i++) await bob.page.waitForTimeout(1000);
+  if (!list.length) throw new Error('no mirrored conversation on bob\'s server');
+  mirrorId = list[0].id;
+  // The stream announces it, so it shows up in the list without a reload.
+  await bob.page.waitForSelector(`#conversation-list .row[data-id="${mirrorId}"]`, { timeout: 30000 });
+  await bob.page.click(`#conversation-list .row[data-id="${mirrorId}"]`);
+  try {
+    await bob.page.waitForFunction(() => document.querySelector('#peer-name')?.textContent.includes('Alice') && !document.querySelector('#composer-input')?.disabled, undefined, { timeout: 30000, polling: 250 });
+  } catch (e) {
+    const state = await bob.page.evaluate(() => ({ hash: location.hash, peer: document.querySelector('#peer-name')?.textContent, status: document.querySelector('#peer-status')?.textContent, disabled: document.querySelector('#composer-input')?.disabled, placeholder: document.querySelector('#composer-input')?.placeholder, toasts: [...document.querySelectorAll('.toast')].map((t) => t.textContent) }));
+    console.log('BOB STATE', JSON.stringify(state));
+    throw e;
+  }
+});
+
+await step('alice writes; bob decrypts it on his server', async () => {
+  const text = `across servers ${suffix}`;
+  await alice.page.fill('#composer-input', text);
+  await alice.page.click('#send-btn');
+  await alice.page.waitForSelector(`#messages .msg.me .bubble:has-text("${text}")`, { timeout: 15000 });
+  try {
+    await bob.page.waitForSelector(`#messages .msg.peer .bubble:has-text("${text}")`, { timeout: 45000 });
+  } catch (e) { console.log('BOB THREAD', JSON.stringify(await dumpThread(bob), null, 1)); throw e; }
+});
+
+await step('bob answers; alice decrypts it and sees who wrote it', async () => {
+  const text = `answer from ${PEER} ${suffix}`;
+  await bob.page.fill('#composer-input', text);
+  await bob.page.click('#send-btn');
+  await bob.page.waitForSelector(`#messages .msg.me .bubble:has-text("${text}")`, { timeout: 30000 });
+  try {
+    await alice.page.waitForSelector(`#messages .msg.peer .bubble:has-text("${text}")`, { timeout: 45000 });
+  } catch (e) { console.log('ALICE THREAD', JSON.stringify(await dumpThread(alice), null, 1)); throw e; }
+});
+
+await step('both servers hold ciphertext only', async () => {
+  const c = await alice.page.evaluate(() => Number(location.hash.match(/#c(\d+)/)[1]));
+  const origin = await alice.page.evaluate(async (id) => (await (await fetch(`/api/conversations/${id}/messages`)).json()).messages, c);
+  const mirror = await bob.page.evaluate(async (id) => (await (await fetch(`/api/conversations/${id}/messages`)).json()).messages, mirrorId);
+  const dump = JSON.stringify([origin, mirror]);
+  if (dump.includes('across servers') || dump.includes('answer from')) throw new Error('plaintext reached a server');
+  const count = (rows) => rows.filter((r) => r.kind === 'message').length;
+  if (count(origin) < 2 || count(mirror) < 2) throw new Error(`message rows: origin ${count(origin)}, mirror ${count(mirror)}`);
+});
+
+await step('the member list shows bob as a member on another server', async () => {
+  await alice.page.click('#key-chip');
+  await alice.page.waitForSelector(`.drawer .member strong:has-text("${address}")`, { timeout: 15000 });
+  const badge = await alice.page.locator(`.drawer .member:has(strong:has-text("${address}")) .log-badge`).getAttribute('class');
+  if (!badge.includes('ok')) throw new Error('bob is not shown as proven against his log: ' + badge);
+  await alice.page.screenshot({ path: `${OUT}/federation-members.png` });
+  await alice.page.keyboard.press('Escape');
+});
+
+await alice.page.screenshot({ path: `${OUT}/federation-alice.png` });
+await bob.page.screenshot({ path: `${OUT}/federation-bob.png` });
+await browser.close();
+console.log('\n' + results.join('\n'));
+const relevant = errors.filter((e) => !/favicon|Download the React/.test(e));
+if (relevant.length) { console.log('\nBrowser errors:'); relevant.slice(0, 20).forEach((e) => console.log('  ' + e)); }
+process.exit(results.some((r) => r.startsWith('FAIL')) ? 1 : 0);

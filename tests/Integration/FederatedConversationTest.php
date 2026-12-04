@@ -1,0 +1,352 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Deost\Ams\Tests\Integration;
+
+use Deost\Ams\Federation\FederatedConversations;
+use Deost\Ams\Federation\Federation;
+use Deost\Ams\Federation\Outbox;
+use Deost\Ams\Federation\Peers;
+use Deost\Ams\Federation\Transport;
+use Deost\Ams\Http\HttpError;
+use Deost\Ams\Http\Request;
+use Deost\Ams\Mls\DeliveryService;
+
+/**
+ * A conversation between alice on a.test and bob on b.test. Both servers share one
+ * database (and so one transparency log), but each keeps its own conversation row:
+ * a.test hosts the origin, b.test a mirror. The transport hands each signed request
+ * straight to the other server's code, the way it would arrive over HTTPS.
+ *
+ * The MLS payloads are random bytes: servers never parse them, so the test checks
+ * what the servers do with them (ordering, fan-out, who may say what), not MLS.
+ */
+final class FederatedConversationTest extends IntegrationTestCase
+{
+    /** @var array<string, array{federation: Federation, federated: FederatedConversations, mls: DeliveryService}> */
+    private array $servers = [];
+
+    /** When false, the transport behaves as if the peer were down. */
+    private bool $online = true;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        $app = $this->appWithDatabase();
+        $app->redis()->del('ams:fed:doc:a.test', 'ams:fed:doc:b.test');
+        $app->pdo()->exec("DELETE FROM federation_peers WHERE host IN ('a.test', 'b.test')");
+        $app->pdo()->exec('DELETE FROM federation_outbox');
+    }
+
+    /** @return array{federation: Federation, federated: FederatedConversations, mls: DeliveryService} */
+    private function server(string $host): array
+    {
+        if (!isset($this->servers[$host])) {
+            $app = $this->appWithDatabase();
+            $federation = new Federation($host, $app->transparency(), $app->suitePolicy(), $app->users(), $app->devices(), new Peers($app->pdo()), $this->transport(), $app->redis(), true);
+            $federated = new FederatedConversations($federation, $app->conversations(), $app->messages(), $app->devices(), $app->users(), new Outbox($app->pdo()), $app->events());
+            $mls = new DeliveryService($app->devices(), $app->users(), $app->conversations(), $app->messages(), $app->transparency(), $app->events(), $app->chat(), $federated);
+            $this->servers[$host] = ['federation' => $federation, 'federated' => $federated, 'mls' => $mls];
+        }
+
+        return $this->servers[$host];
+    }
+
+    private function transport(): Transport
+    {
+        return new class($this) implements Transport {
+            public function __construct(private readonly FederatedConversationTest $test)
+            {
+            }
+
+            public function request(string $method, string $url, array $headers = [], string $body = ''): array
+            {
+                return $this->test->deliver($method, $url, $headers, $body);
+            }
+        };
+    }
+
+    /**
+     * Route a request the way the HTTP kernel would for the federation endpoints.
+     *
+     * @param array<string, string> $headers
+     * @return array{status: int, body: string}
+     */
+    public function deliver(string $method, string $url, array $headers, string $body): array
+    {
+        if (!$this->online) {
+            throw new \Deost\Ams\Federation\FederationException('connection refused');
+        }
+        $parts = parse_url($url);
+        $host = (string) ($parts['host'] ?? '');
+        $path = (string) ($parts['path'] ?? '/');
+        $query = [];
+        parse_str((string) ($parts['query'] ?? ''), $query);
+        $server = ['REQUEST_URI' => $path . (isset($parts['query']) ? '?' . $parts['query'] : ''), 'HTTP_HOST' => $host];
+        foreach ($headers as $name => $value) {
+            $server['HTTP_' . strtoupper(str_replace('-', '_', $name))] = $value;
+        }
+        $target = $this->server($host);
+        $request = new Request($method, $path, $query, [], $server, $body);
+        $json = json_decode($body, true);
+        $json = is_array($json) ? $json : [];
+        try {
+            if ($path === '/.well-known/ams') {
+                $out = $target['federation']->document();
+            } elseif (preg_match('#^/api/federation/users/([^/]+)$#', $path, $m) === 1) {
+                $target['federation']->authenticate($request);
+                $out = $target['federation']->describeUser(rawurldecode($m[1]), (int) ($query['since'] ?? 0));
+            } elseif ($path === '/api/federation/key-packages') {
+                $target['federation']->authenticate($request);
+                $out = $target['federated']->receiveKeyPackageClaim($json['usernames'] ?? []);
+            } elseif ($path === '/api/federation/conversations') {
+                $out = $target['federated']->receiveConversation($target['federation']->authenticate($request), $json);
+            } elseif (preg_match('#^/api/federation/conversations/(\d+)/events$#', $path, $m) === 1) {
+                $out = $target['federated']->receiveEvent($target['federation']->authenticate($request), (int) $m[1], $json);
+            } elseif (preg_match('#^/api/federation/conversations/(\d+)/messages$#', $path, $m) === 1) {
+                $out = $target['federated']->receiveForward($target['federation']->authenticate($request), (int) $m[1], $json);
+            } else {
+                return ['status' => 404, 'body' => '{}'];
+            }
+        } catch (HttpError $e) {
+            return ['status' => $e->status, 'body' => json_encode(['error' => $e->getMessage()], JSON_THROW_ON_ERROR)];
+        }
+
+        return ['status' => 200, 'body' => json_encode($out, JSON_THROW_ON_ERROR)];
+    }
+
+    /** @return array{id: int, device_id: string, row: int} */
+    private function addDevice(array $user, bool $withPackages = true): array
+    {
+        $deviceId = bin2hex(random_bytes(16));
+        $mlsPublic = sodium_crypto_sign_publickey(sodium_crypto_sign_keypair());
+        $sig = sodium_crypto_sign_detached(DeliveryService::bindingMessage($user['id'], $deviceId, base64_encode($mlsPublic)), $user['sign_secret']);
+        $mls = $this->appWithDatabase()->mls();
+        $device = $mls->registerDevice($user['id'], $deviceId, 'laptop', base64_encode($mlsPublic), base64_encode($sig));
+        if ($withPackages) {
+            $mls->publishKeyPackages($user['id'], $deviceId, [base64_encode(random_bytes(300)), base64_encode(random_bytes(300))]);
+        }
+
+        return ['id' => $user['id'], 'device_id' => $deviceId, 'row' => $device['id']];
+    }
+
+    private static function blob(int $bytes = 120): string
+    {
+        return base64_encode(random_bytes($bytes));
+    }
+
+    /**
+     * alice@a.test opens a direct conversation with bob@b.test.
+     *
+     * @return array{alice: array<string, mixed>, bob: array<string, mixed>, aDev: array{id: int, device_id: string, row: int}, bDev: array{id: int, device_id: string, row: int}, origin: int, mirror: int}
+     */
+    private function openConversation(): array
+    {
+        $alice = $this->makeUser('alice');
+        $bob = $this->makeUser('bob');
+        $aDev = $this->addDevice($alice);
+        $bDev = $this->addDevice($bob);
+        $a = $this->server('a.test');
+        $address = "{$bob['username']}@b.test";
+
+        // Key packages are claimed through bob's server, for devices his log binds.
+        $claim = $a['mls']->claimKeyPackages($alice['id'], [$address]);
+        self::assertSame(["{$address}/{$bDev['device_id']}"], array_column($claim['devices'], 'id'));
+        self::assertNotNull($claim['devices'][0]['key_package']);
+
+        $created = $a['mls']->create($alice['id'], $aDev['device_id'], 'direct', [$address], null, bin2hex(random_bytes(16)), self::blob(), ["{$address}/{$bDev['device_id']}" => self::blob(200)]);
+        $origin = (int) $created['conversation']['id'];
+        $mirror = $this->appWithDatabase()->conversations()->findByOrigin('a.test', $origin);
+        self::assertNotNull($mirror, 'the announcement reached b.test');
+
+        return ['alice' => $alice, 'bob' => $bob, 'aDev' => $aDev, 'bDev' => $bDev, 'origin' => $origin, 'mirror' => $mirror];
+    }
+
+    public function testAConversationIsMirroredWithItsWelcomeAndMembers(): void
+    {
+        $s = $this->openConversation();
+        $app = $this->appWithDatabase();
+        $repo = $app->conversations();
+
+        // The origin lists bob as a remote member it verified, with the device it welcomed.
+        $remote = $repo->remoteMembers($s['origin']);
+        self::assertSame(["{$s['bob']['username']}@b.test"], array_column($remote, 'address'));
+        self::assertTrue($remote[0]['verified']);
+        self::assertSame(base64_encode($s['bob']['box_public']), $remote[0]['box_public']);
+        self::assertSame([$s['bDev']['device_id']], array_column($repo->remoteDevices($s['origin']), 'device_id'));
+        self::assertSame([$s['alice']['id']], $repo->memberIds($s['origin']));
+
+        // The mirror has bob as the local member, alice as remote, and bob's Welcome.
+        self::assertSame([$s['bob']['id']], $repo->memberIds($s['mirror']));
+        $mirrored = $repo->remoteMembers($s['mirror']);
+        self::assertSame(["{$s['alice']['username']}@a.test"], array_column($mirrored, 'address'));
+        self::assertFalse($mirrored[0]['verified'], 'keys told by the origin are not trusted yet');
+        $welcomes = $this->server('b.test')['mls']->welcomes($s['bob']['id'], $s['bDev']['device_id']);
+        self::assertCount(1, $welcomes);
+        self::assertSame($s['mirror'], (int) $welcomes[0]['conversation_id']);
+
+        // Opening it proves alice's keys against her own server's log.
+        $this->server('b.test')['federated']->verifyPending($s['mirror']);
+        self::assertTrue($repo->remoteMembers($s['mirror'])[0]['verified']);
+
+        // Bob sees it in his inbox, marked as hosted on a.test.
+        $seen = $app->chat()->conversation($s['bob']['id'], $s['mirror']);
+        self::assertSame('a.test', $seen['origin_host']);
+        self::assertSame(["{$s['alice']['username']}@a.test"], array_column($seen['remote_members'], 'address'));
+        self::assertSame(0, $app->pdo()->query('SELECT COUNT(*) FROM federation_outbox')->fetchColumn() + 0, 'nothing left queued');
+    }
+
+    public function testMessagesTravelBothWaysThroughTheOrigin(): void
+    {
+        $s = $this->openConversation();
+        $a = $this->server('a.test');
+        $b = $this->server('b.test');
+        $messages = $this->appWithDatabase()->messages();
+
+        // Bob writes on the mirror; the origin orders it and both keep a copy.
+        $fromBob = self::blob();
+        $sent = $b['mls']->send($s['bob']['id'], $s['bDev']['device_id'], $s['mirror'], 1, $fromBob);
+        self::assertSame($s['bob']['id'], $sent['message']['sender_id']);
+        $atOrigin = $messages->latest($s['origin'], 10);
+        $originRow = array_values(array_filter($atOrigin, static fn ($r) => $r['kind'] === 'message'))[0];
+        self::assertSame("{$s['bob']['username']}@b.test", $originRow['sender_address']);
+        self::assertNull($originRow['sender_id']);
+        self::assertSame($fromBob, base64_encode($originRow['ciphertext']));
+        self::assertSame((int) $originRow['id'], (int) $messages->find((int) $sent['message']['id'])['origin_message_id']);
+
+        // Alice answers on the origin; it is fanned out to the mirror.
+        $fromAlice = self::blob();
+        $answer = $a['mls']->send($s['alice']['id'], $s['aDev']['device_id'], $s['origin'], 1, $fromAlice);
+        $mirrored = $messages->findByOrigin($s['mirror'], (int) $answer['message']['id']);
+        self::assertNotNull($mirrored);
+        self::assertSame("{$s['alice']['username']}@a.test", $mirrored['sender_address']);
+        self::assertSame($fromAlice, base64_encode($mirrored['ciphertext']));
+
+        // A second delivery of the same event is absorbed, not duplicated.
+        $event = ['kind' => 'message', 'id' => (int) $answer['message']['id'], 'epoch' => 1, 'sender' => "{$s['alice']['username']}@a.test", 'blob' => $fromAlice];
+        $b['federated']->receiveEvent('a.test', $s['origin'], $event);
+        $count = $this->appWithDatabase()->pdo()->prepare('SELECT COUNT(*) FROM messages WHERE conversation_id = ? AND origin_message_id = ?');
+        $count->execute([$s['mirror'], (int) $answer['message']['id']]);
+        self::assertSame(1, (int) $count->fetchColumn());
+
+        // A stale epoch is refused at the origin and the refusal reaches bob.
+        $this->assertHttpError(409, fn () => $b['mls']->send($s['bob']['id'], $s['bDev']['device_id'], $s['mirror'], 0, self::blob()));
+    }
+
+    public function testCommitsFromTheMirrorAreOrderedAtTheOriginAndMembershipStaysThere(): void
+    {
+        $s = $this->openConversation();
+        $a = $this->server('a.test');
+        $b = $this->server('b.test');
+        $repo = $this->appWithDatabase()->conversations();
+
+        // Bob re-keys (a self-update). Both rows move to epoch 2.
+        $result = $b['mls']->commit($s['bob']['id'], $s['bDev']['device_id'], $s['mirror'], 1, self::blob(), [], [], []);
+        self::assertSame(2, (int) $result['conversation']['current_epoch']);
+        self::assertSame(2, (int) $repo->find($s['origin'])['current_epoch']);
+
+        // A commit that would race from the old epoch loses at the origin.
+        $this->assertHttpError(409, fn () => $b['mls']->commit($s['bob']['id'], $s['bDev']['device_id'], $s['mirror'], 1, self::blob(), [], [], []));
+
+        // Adding or removing people is decided on the origin server only.
+        $carol = $this->makeUser('carol');
+        $this->assertHttpError(403, fn () => $b['mls']->commit($s['bob']['id'], $s['bDev']['device_id'], $s['mirror'], 2, self::blob(), [], [$carol['username']], []));
+
+        // Alice re-keys on the origin; the mirror follows.
+        $a['mls']->commit($s['alice']['id'], $s['aDev']['device_id'], $s['origin'], 2, self::blob(), [], [], []);
+        self::assertSame(3, (int) $repo->find($s['mirror'])['current_epoch']);
+    }
+
+    public function testARevokedRemoteDeviceBlocksSendingUntilACommitDropsIt(): void
+    {
+        $s = $this->openConversation();
+        $a = $this->server('a.test');
+        $b = $this->server('b.test');
+        $repo = $this->appWithDatabase()->conversations();
+        $bobDevice = "{$s['bob']['username']}@b.test/{$s['bDev']['device_id']}";
+
+        $b['mls']->revokeDevice($s['bob']['id'], $s['bDev']['device_id']);
+        self::assertSame(1, (int) $repo->find($s['origin'])['rotation_required'], 'b.test told the origin');
+        self::assertTrue($repo->remoteDevices($s['origin'])[0]['revoked']);
+        $this->assertHttpError(409, fn () => $a['mls']->send($s['alice']['id'], $s['aDev']['device_id'], $s['origin'], 1, self::blob()));
+        self::assertSame([$bobDevice], array_column($this->appWithDatabase()->chat()->conversation($s['alice']['id'], $s['origin'])['stale_devices'], 'id'));
+
+        // A device that is not revoked cannot be dropped from another server.
+        $this->assertHttpError(422, fn () => $a['mls']->commit($s['alice']['id'], $s['aDev']['device_id'], $s['origin'], 1, self::blob(), [], [], [], ['someone@b.test/' . bin2hex(random_bytes(16))]));
+
+        $a['mls']->commit($s['alice']['id'], $s['aDev']['device_id'], $s['origin'], 1, self::blob(), [], [], [], [$bobDevice]);
+        self::assertSame(0, (int) $repo->find($s['origin'])['rotation_required']);
+        self::assertSame([], $repo->remoteDevices($s['origin']));
+        self::assertSame(2, (int) $repo->find($s['mirror'])['current_epoch']);
+        self::assertSame([], $repo->devicesIn($s['mirror']), 'the mirror dropped the leaf too');
+        $a['mls']->send($s['alice']['id'], $s['aDev']['device_id'], $s['origin'], 2, self::blob());
+    }
+
+    public function testDeliveriesWaitInOrderWhileThePeerIsDown(): void
+    {
+        $s = $this->openConversation();
+        $a = $this->server('a.test');
+        $messages = $this->appWithDatabase()->messages();
+
+        $this->online = false;
+        $first = $a['mls']->send($s['alice']['id'], $s['aDev']['device_id'], $s['origin'], 1, self::blob());
+        $second = $a['mls']->send($s['alice']['id'], $s['aDev']['device_id'], $s['origin'], 1, self::blob());
+        self::assertSame(2, $a['federated']->pendingDeliveries());
+        self::assertNull($messages->findByOrigin($s['mirror'], (int) $first['message']['id']));
+
+        // Back online, but the first row is not due yet: nothing may overtake it.
+        $this->online = true;
+        self::assertSame(['sent' => 0, 'failed' => 0, 'dropped' => 0], $a['federated']->deliverOutbox());
+        $this->appWithDatabase()->pdo()->exec('UPDATE federation_outbox SET next_attempt_at = NOW(3)');
+        self::assertSame(2, $a['federated']->deliverOutbox()['sent']);
+        $one = $messages->findByOrigin($s['mirror'], (int) $first['message']['id']);
+        $two = $messages->findByOrigin($s['mirror'], (int) $second['message']['id']);
+        self::assertNotNull($one);
+        self::assertNotNull($two);
+        self::assertLessThan((int) $two['id'], (int) $one['id'], 'delivered in the order they were sent');
+    }
+
+    public function testServersMaySpeakOnlyForTheirOwnMembersAndConversations(): void
+    {
+        $s = $this->openConversation();
+        $a = $this->server('a.test')['federated'];
+
+        // b.test cannot post as someone who does not live on b.test.
+        $this->assertHttpError(403, fn () => $a->receiveForward('b.test', $s['origin'], ['kind' => 'message', 'epoch' => 1, 'sender' => "{$s['alice']['username']}@a.test", 'blob' => self::blob()]));
+        $this->assertHttpError(403, fn () => $a->receiveForward('b.test', $s['origin'], ['kind' => 'message', 'epoch' => 1, 'sender' => 'mallory@b.test', 'blob' => self::blob()]));
+        // A server with no member in the conversation does not learn it exists.
+        $this->assertHttpError(404, fn () => $a->receiveForward('c.test', $s['origin'], ['kind' => 'message', 'epoch' => 1, 'sender' => 'eve@c.test', 'blob' => self::blob()]));
+        // A sealed post needs a tag made with the group's delivery key.
+        $this->assertHttpError(403, fn () => $a->receiveForward('b.test', $s['origin'], ['kind' => 'message', 'sealed' => true, 'mirror_id' => $s['mirror'], 'epoch' => 1, 'blob' => self::blob(), 'tag' => base64_encode(random_bytes(32))]));
+        // Only a device's own home server can report it revoked.
+        $this->assertHttpError(403, fn () => $a->receiveForward('b.test', $s['origin'], ['kind' => 'device-revoked', 'address' => "{$s['alice']['username']}@a.test", 'device_id' => $s['aDev']['device_id']]));
+        // Events for a conversation come from its origin only.
+        $this->assertHttpError(404, fn () => $this->server('b.test')['federated']->receiveEvent('c.test', $s['origin'], ['kind' => 'message', 'id' => 99, 'epoch' => 1, 'blob' => self::blob()]));
+    }
+
+    public function testSealedSenderPostsCrossServersWithoutNamingTheSender(): void
+    {
+        $s = $this->openConversation();
+        $a = $this->server('a.test');
+        $b = $this->server('b.test');
+        $key = random_bytes(32);
+
+        // Bob registers the delivery key on the mirror; the origin learns it too.
+        $b['mls']->registerDeliveryKey($s['bob']['id'], $s['mirror'], 1, base64_encode($key));
+        self::assertSame($key, $this->appWithDatabase()->conversations()->deliveryKey($s['origin'], 1));
+
+        $blob = self::blob();
+        $tag = base64_encode(sodium_crypto_auth(DeliveryService::sealedMessage($s['mirror'], 1, $blob), $key));
+        $sent = $b['mls']->sendSealed($s['mirror'], 1, $blob, $tag);
+        self::assertNull($sent['message']['sender_id']);
+        $originRows = array_values(array_filter($this->appWithDatabase()->messages()->latest($s['origin'], 10), static fn ($r) => $r['kind'] === 'message'));
+        self::assertCount(1, $originRows);
+        self::assertNull($originRows[0]['sender_address'], 'the origin cannot tell who sent it');
+        self::assertNull($originRows[0]['sender_id']);
+
+        // The same post again is a replay.
+        $this->assertHttpError(409, fn () => $b['mls']->sendSealed($s['mirror'], 1, $blob, $tag));
+        unset($a);
+    }
+}

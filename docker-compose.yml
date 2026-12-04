@@ -52,19 +52,46 @@ services:
 
   # Async Server-Sent Events: one PHP process, thousands of connections.
   # A second AMS identity on the same database, so the browser scenarios can look a
-  # user up across servers (name@peer) and verify the answer against a transparency
-  # log reached over the network. Not needed outside tests.
+  # user up across servers (name@peer), verify the answer against a transparency log
+  # reached over the network, and hold a conversation across the two. Published on
+  # loopback only, for the browser that signs in there. Not needed outside tests.
   peer:
     image: ams:latest
     environment:
       <<: *app-env
       AMS_HOST: peer
+    ports:
+      - "127.0.0.1:${PEER_PORT:-8083}:80"
     volumes:
       - storage:/var/www/html/storage
     depends_on:
       db:
         condition: service_healthy
       redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # Server-to-server deliveries (conversations with members on other servers) leave
+  # through a queue in the database; this worker sends them, in order, and retries.
+  federation:
+    image: ams:latest
+    command: ["php", "bin/ams", "federation:deliver", "--every=2"]
+    environment:
+      <<: *app-env
+    depends_on:
+      web:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # The same worker for the peer's identity.
+  peer-federation:
+    image: ams:latest
+    command: ["php", "bin/ams", "federation:deliver", "--every=2"]
+    environment:
+      <<: *app-env
+      AMS_HOST: peer
+    depends_on:
+      web:
         condition: service_healthy
     restart: unless-stopped
 

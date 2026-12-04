@@ -515,9 +515,62 @@ Only then does the client get an answer, together with the peer's tree size and 
 that a browser can later compare notes with that log's own witnesses. The asking server
 remembers the head, so the peer's log can only ever extend what it showed before.
 
-What a peer learns from a lookup: which server asked, about whom, and when. What is
-not yet federated: conversations. Two users on different servers can verify each other's
-keys and devices today; messages between servers are the next step.
+What a peer learns from a lookup: which server asked, about whom, and when.
+
+**Conversations across servers.** An MLS conversation may include `name@host` members.
+The server of whoever creates it is its *origin*: it orders commits and application
+messages for the group exactly as it does for a local group. Every other server with a
+member keeps a *mirror*, a conversation row that points back at the origin
+(`origin_host`, `origin_id`). Servers only move opaque MLS messages, Welcomes and
+commits; keys stay in the browsers. All traffic below is signed server-to-server
+traffic as described above.
+
+- *Adding a remote member.* The creator's browser asks its own server to claim key
+  packages for `name@host`. The server looks the user up (verified against their log)
+  and posts `POST /api/federation/key-packages {usernames}` to their server, which
+  claims one package per device. Only devices the remote log vouches for, with the
+  signature key it vouches for, reach the browser, keyed `name@host/device_id`. The
+  browser builds the group and addresses each Welcome to that key.
+- *Announcing.* The origin stores the conversation and the remote members with the keys
+  it verified, then queues `POST /api/federation/conversations` for each member's
+  server with the group id, the member list (addresses and public keys), the first
+  commit and the Welcomes for that server's devices. The mirror creates its row, stores
+  the Welcomes for its own devices and announces the conversation to them. It records
+  the other members unverified and checks their keys against their own logs when a
+  local member opens the conversation; the browser shows which members are proven.
+- *Sending from a mirror.* A member's message goes to their own server, which forwards
+  it to the origin (`POST /api/federation/conversations/{origin_id}/messages`) and waits
+  for the answer. The origin checks the epoch and the rotation flag as for a local post,
+  stores the row with the sender's address, publishes it to its own members and queues
+  it for every other mirror. The forwarding server stores the row under the id the
+  origin assigned, so a retry is never stored twice. If the origin is unreachable, the
+  send fails; nothing is queued in the member's name.
+- *Sealed sender.* A delivery key registered on any server is relayed to the origin and
+  from there to every mirror. A sealed post to a mirror is forwarded without a sender,
+  with its tag; the origin verifies the tag under the same delivery key before storing
+  the row, so a mirror cannot inject messages in a group it is merely relaying.
+- *Commits.* Only members on the origin may add or remove people. Members elsewhere may
+  commit a self-update, add their own devices, and drop leaves that their own server or
+  the leaf's home server reported revoked. The origin advances the epoch, stores the
+  commit and queues it to every mirror with the new epoch, the membership change and
+  any Welcomes; a mirror applies a commit only if it is at the epoch the commit starts
+  from.
+- *Revocation.* When a device is revoked, its server tells the origin of every
+  conversation the device sits in, and the origin tells every mirror. Each side flags
+  the conversation, and sending is refused until a commit drops the leaf, as for a
+  local revoked device.
+- *Delivery.* Origin-to-mirror traffic leaves through a queue (`federation_outbox`) that
+  `php bin/ams federation:deliver --every=N` works through, in order per destination:
+  a failed delivery holds back the ones after it for that host and is retried with a
+  growing delay. A request also tries to deliver right away. A mirror answers a
+  repeated delivery idempotently, by the origin's message id.
+
+What a server learns about a conversation it mirrors or hosts: which servers and
+addresses are in it, when each row was posted, and its size, padded to the buckets of
+§8. It does not learn the content, and for sealed posts the origin does not learn who
+on the forwarding server sent it. The origin is a single point of ordering and failure
+for the group: if it is down, members elsewhere can read what they already have but
+cannot send.
 
 ## 10. Known limitations
 

@@ -51,11 +51,11 @@ Signatures stay Ed25519, so authentication is classical ([docs/PQ-AUTH.md](docs/
 
 **The older protocol, still supported.** Conversations created before MLS, or with someone who has no device yet, use the v3 design: one key per epoch, seeded from signed noise and rotated whenever someone joins or leaves. A conversation is pinned to its protocol, and both sides refuse mixed envelopes. v3 has no post-quantum protection, no per-message forward secrecy and no sealed sender. A v3 conversation can be upgraded in place from its key panel once every member has a device; the old messages stay readable and keep their v3 properties.
 
-**Across servers.** A server with `AMS_HOST` set publishes a signed server document and answers signed requests from other servers. Looking up `name@other.server` fetches that user's keys and devices together with the other log's head, inclusion proofs and a consistency proof; the asking server pins the other log's key on first contact and refuses anything the log does not vouch for. Conversations between servers are not implemented yet.
+**Across servers.** A server with `AMS_HOST` set publishes a signed server document and answers signed requests from other servers. Looking up `name@other.server` fetches that user's keys and devices together with the other log's head, inclusion proofs and a consistency proof; the asking server pins the other log's key on first contact and refuses anything the log does not vouch for. An MLS conversation can include people on other servers: the creator's server orders the group, the other servers keep a mirror and forward their members' posts, and a queue delivers commits and messages in order with retries. Only members on the hosting server can add or remove people, and the hosting server has to be up for anyone to send.
 
 **If the password is lost.** A recovery code, created in Settings and shown once, wraps the keys in the browser. Proving it sets a new password and changes nothing else: same keys, same devices, same passkeys, same safety number. The server holds a hash and a ciphertext it cannot open.
 
-**Not implemented.** Cross-server conversations, pins, search, voice messages, calls, on-device AI, reproducible wasm builds and signed releases. AMS has not been independently audited.
+**Not implemented.** Moving a conversation to another hosting server, pins, search, voice messages, calls, on-device AI, reproducible wasm builds and signed releases. AMS has not been independently audited.
 
 <img src="docs/brand/divider.svg" width="100%" alt="">
 

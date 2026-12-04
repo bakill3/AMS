@@ -37,13 +37,18 @@ been independently audited.
   signed server-to-server requests with pinned keys, and `name@host` lookups
   verified against the remote transparency log (head, inclusion and
   consistency proofs) before a client sees them.
+- Conversations across servers: the creator's server orders the MLS group, other
+  servers mirror it and forward their members' posts, key packages are claimed
+  through the member's server and checked against their log, and an ordered,
+  retrying outbox carries commits, messages, Welcomes, delivery keys and device
+  revocations between servers.
 - Privacy relay for sealed-sender posts: a one-file relay anyone can run,
   requests and answers sealed with libsodium boxes, the server's gate key signed
   by the transparency log, relays allow-listed in the page's CSP.
 - Zero-knowledge accounts, passkeys with WebAuthn PRF, encrypted attachments,
   fixed-size padding, cover traffic (opt in, per browser).
 - CI: PHPUnit on PHP 8.2 to 8.4, PHPStan level 8, Rust tests and wasm build on
-  a pinned toolchain, Docker smoke test, two Playwright scenarios, dependency
+  a pinned toolchain, Docker smoke test, three Playwright scenarios, dependency
   advisories, CycloneDX SBOM.
 
 ## In progress
@@ -61,8 +66,8 @@ been independently audited.
   rather than on the next sign-in.
 - Device sync without an open session.
 - Anonymous delivery queues; relaying of fetches as well as posts.
-- Cross-server conversations (store-and-forward of MLS messages and Welcomes
-  between servers) and identity portability.
+- Moving a conversation's hosting server, membership changes from any server,
+  and identity portability.
 - Messaging features: pins, search over local history, voice messages, calls.
 - On-device AI (summaries, search, translation) through WebGPU, never sending
   content to an external service by default.

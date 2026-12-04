@@ -160,11 +160,12 @@ jobs:
       - name: Install Playwright
         working-directory: tests/browser
         run: npm install && npx playwright install --with-deps chromium
-      - name: Epoch-key flow (v3) and MLS flow
+      - name: Epoch-key flow (v3), MLS flow and a conversation across two servers
         working-directory: tests/browser
         env:
           AMS_URL: http://localhost:8080
           AMS_PEER: peer
+          AMS_PEER_URL: http://localhost:8083
         run: npm test
       - uses: actions/upload-artifact@v4
         if: always()
