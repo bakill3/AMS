@@ -7,55 +7,71 @@ namespace Deost\Ams\Federation;
 use PDO;
 
 /**
- * Server-to-server deliveries waiting to go out. Rows are delivered per destination in
- * the order they were queued, so a message never overtakes the commit or welcome it
- * depends on. A failed row holds up the rows behind it for the same host and is
- * retried with a growing delay; after MAX_ATTEMPTS it is dropped and logged.
+ * Server-to-server deliveries waiting to go out.
+ *
+ * Rows are ordered per stream, one stream per destination and conversation, so a
+ * message never overtakes the commit or Welcome it depends on, while a conversation
+ * stuck on one peer does not hold up the others. A failed row parks its stream with a
+ * growing delay; after MAX_ATTEMPTS it is dropped and logged.
+ *
+ * Several workers may run against one database: a worker claims a stream's head row
+ * by pushing its next attempt a lease ahead, so two workers never send it at once.
  */
 final class Outbox
 {
     public const MAX_ATTEMPTS = 40;
 
+    /** How long a claimed row stays invisible to other workers, in seconds. */
+    public const LEASE_SECONDS = 30;
+
     public function __construct(private readonly PDO $pdo)
     {
     }
 
-    /** @param array<string, mixed> $body */
-    public function enqueue(string $fromHost, string $toHost, string $path, array $body): void
+    /**
+     * @param string $stream ordering key: deliveries on one stream go out in order
+     * @param array<string, mixed> $body
+     */
+    public function enqueue(string $fromHost, string $toHost, string $stream, string $path, array $body): void
     {
-        $this->pdo->prepare('INSERT INTO federation_outbox (from_host, host, path, body) VALUES (?, ?, ?, ?)')
-            ->execute([$fromHost, $toHost, $path, json_encode($body, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES)]);
+        $this->pdo->prepare('INSERT INTO federation_outbox (from_host, host, stream, path, body) VALUES (?, ?, ?, ?, ?)')
+            ->execute([$fromHost, $toHost, $toHost . '|' . $stream, $path, json_encode($body, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES)]);
     }
 
     /**
-     * Due rows for one sending identity, oldest first.
+     * Claim the head row of up to $limit streams that are due, oldest first. A stream
+     * whose head is not due (waiting out a retry, or leased by another worker) is
+     * skipped as a whole, which is what keeps its order.
      *
-     * @return list<array{id: int, host: string, path: string, body: array<string, mixed>, attempts: int}>
+     * @return list<array{id: int, host: string, stream: string, path: string, body: array<string, mixed>, attempts: int}>
      */
-    public function due(string $fromHost, int $limit = 100): array
+    public function claim(string $fromHost, int $limit = 100): array
     {
-        $stmt = $this->pdo->prepare('SELECT id, host, path, body, attempts FROM federation_outbox WHERE from_host = ? AND next_attempt_at <= NOW(3) ORDER BY id LIMIT ' . max(1, $limit));
-        $stmt->execute([$fromHost]);
+        $heads = $this->pdo->prepare(
+            'SELECT o.id FROM federation_outbox o
+             JOIN (SELECT stream, MIN(id) AS head FROM federation_outbox WHERE from_host = ? GROUP BY stream) h ON h.head = o.id
+             WHERE o.next_attempt_at <= NOW(3) ORDER BY o.id LIMIT ' . max(1, $limit)
+        );
+        $heads->execute([$fromHost]);
+        $lease = $this->pdo->prepare('UPDATE federation_outbox SET next_attempt_at = NOW(3) + INTERVAL ' . self::LEASE_SECONDS . ' SECOND WHERE id = ? AND next_attempt_at <= NOW(3)');
+        $load = $this->pdo->prepare('SELECT id, host, stream, path, body, attempts FROM federation_outbox WHERE id = ?');
         $out = [];
-        foreach ($stmt->fetchAll() as $row) {
+        foreach ($heads->fetchAll(PDO::FETCH_COLUMN) as $id) {
+            // Only the worker whose update matched owns the row this round.
+            $lease->execute([(int) $id]);
+            if ($lease->rowCount() !== 1) {
+                continue;
+            }
+            $load->execute([(int) $id]);
+            $row = $load->fetch();
+            if ($row === false) {
+                continue;
+            }
             $body = json_decode((string) $row['body'], true);
-            $out[] = ['id' => (int) $row['id'], 'host' => (string) $row['host'], 'path' => (string) $row['path'], 'body' => is_array($body) ? $body : [], 'attempts' => (int) $row['attempts']];
+            $out[] = ['id' => (int) $row['id'], 'host' => (string) $row['host'], 'stream' => (string) $row['stream'], 'path' => (string) $row['path'], 'body' => is_array($body) ? $body : [], 'attempts' => (int) $row['attempts']];
         }
 
         return $out;
-    }
-
-    /**
-     * Hosts that have a row queued but not yet due, so a pass can keep their order.
-     *
-     * @return list<string>
-     */
-    public function blockedHosts(string $fromHost): array
-    {
-        $stmt = $this->pdo->prepare('SELECT DISTINCT host FROM federation_outbox WHERE from_host = ? AND next_attempt_at > NOW(3)');
-        $stmt->execute([$fromHost]);
-
-        return array_values(array_map(static fn ($h) => (string) $h, $stmt->fetchAll(PDO::FETCH_COLUMN)));
     }
 
     public function delete(int $id): void

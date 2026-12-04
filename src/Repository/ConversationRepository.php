@@ -591,11 +591,11 @@ final class ConversationRepository
     /**
      * Members who live on other servers, with the keys recorded for them.
      *
-     * @return list<array{address: string, host: string, username: string, display_name: string, box_public: string, sign_public: string, joined_epoch: int, verified: bool}>
+     * @return list<array{address: string, host: string, username: string, display_name: string, box_public: string, sign_public: string, joined_epoch: int, verified: bool, verify_error: ?string, verify_attempted_at: ?string}>
      */
     public function remoteMembers(int $conversationId): array
     {
-        $stmt = $this->pdo->prepare('SELECT address, host, username, display_name, box_public, sign_public, joined_epoch, verified_at FROM conversation_remote_members WHERE conversation_id = ? ORDER BY created_at, address');
+        $stmt = $this->pdo->prepare('SELECT address, host, username, display_name, box_public, sign_public, joined_epoch, verified_at, verify_error, verify_attempted_at FROM conversation_remote_members WHERE conversation_id = ? ORDER BY created_at, address');
         $stmt->execute([$conversationId]);
 
         return array_values(array_map(static fn (array $r) => [
@@ -607,6 +607,8 @@ final class ConversationRepository
             'sign_public' => base64_encode($r['sign_public']),
             'joined_epoch' => (int) $r['joined_epoch'],
             'verified' => $r['verified_at'] !== null,
+            'verify_error' => $r['verify_error'] === null ? null : (string) $r['verify_error'],
+            'verify_attempted_at' => $r['verify_attempted_at'] === null ? null : (string) $r['verify_attempted_at'],
         ], $stmt->fetchAll()));
     }
 
@@ -637,7 +639,14 @@ final class ConversationRepository
 
     public function markRemoteVerified(int $conversationId, string $address): void
     {
-        $this->pdo->prepare('UPDATE conversation_remote_members SET verified_at = NOW(3) WHERE conversation_id = ? AND address = ?')->execute([$conversationId, $address]);
+        $this->pdo->prepare('UPDATE conversation_remote_members SET verified_at = NOW(3), verify_error = NULL, verify_attempted_at = NOW(3) WHERE conversation_id = ? AND address = ?')->execute([$conversationId, $address]);
+    }
+
+    /** Record why a remote member could not be proven; they stay unverified. */
+    public function markRemoteUnverified(int $conversationId, string $address, string $reason): void
+    {
+        $this->pdo->prepare('UPDATE conversation_remote_members SET verify_error = ?, verify_attempted_at = NOW(3) WHERE conversation_id = ? AND address = ? AND verified_at IS NULL')
+            ->execute([mb_substr($reason, 0, 255), $conversationId, $address]);
     }
 
     /** @return list<string> every other server with a member in this conversation */

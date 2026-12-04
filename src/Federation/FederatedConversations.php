@@ -245,7 +245,7 @@ final class FederatedConversations
             'commit' => ['id' => (int) $commit['id'], 'blob' => base64_encode($commit['ciphertext'])],
         ];
         foreach ($this->conversations->remoteHosts($conversationId) as $host) {
-            $this->outbox->enqueue($this->host(), $host, '/api/federation/conversations', $body + ['welcomes' => self::welcomesFor($host, $remoteWelcomes)]);
+            $this->outbox->enqueue($this->host(), $host, "c:{$conversationId}", '/api/federation/conversations', $body + ['welcomes' => self::welcomesFor($host, $remoteWelcomes)]);
         }
     }
 
@@ -332,7 +332,7 @@ final class FederatedConversations
         ] + $extra;
         foreach (array_values(array_unique($hosts)) as $host) {
             if ($host !== $exceptHost) {
-                $this->outbox->enqueue($this->host(), $host, "/api/federation/conversations/{$conversationId}/events", $body + ['welcomes' => self::welcomesFor($host, $welcomes)]);
+                $this->outbox->enqueue($this->host(), $host, "c:{$conversationId}", "/api/federation/conversations/{$conversationId}/events", $body + ['welcomes' => self::welcomesFor($host, $welcomes)]);
             }
         }
     }
@@ -342,7 +342,7 @@ final class FederatedConversations
     {
         foreach ($this->conversations->remoteHosts($conversationId) as $host) {
             if ($host !== $exceptHost) {
-                $this->outbox->enqueue($this->host(), $host, "/api/federation/conversations/{$conversationId}/events", ['kind' => 'delivery-key', 'epoch' => $epoch, 'key' => base64_encode($key)]);
+                $this->outbox->enqueue($this->host(), $host, "c:{$conversationId}", "/api/federation/conversations/{$conversationId}/events", ['kind' => 'delivery-key', 'epoch' => $epoch, 'key' => base64_encode($key)]);
             }
         }
     }
@@ -365,11 +365,11 @@ final class FederatedConversations
                 continue;
             }
             if ($conversation['origin_host'] !== null) {
-                $this->outbox->enqueue($this->host(), (string) $conversation['origin_host'], "/api/federation/conversations/{$conversation['origin_id']}/messages", $body);
+                $this->outbox->enqueue($this->host(), (string) $conversation['origin_host'], "c:{$conversation['origin_id']}", "/api/federation/conversations/{$conversation['origin_id']}/messages", $body);
                 continue;
             }
             foreach ($this->conversations->remoteHosts($conversationId) as $host) {
-                $this->outbox->enqueue($this->host(), $host, "/api/federation/conversations/{$conversationId}/events", $body);
+                $this->outbox->enqueue($this->host(), $host, "c:{$conversationId}", "/api/federation/conversations/{$conversationId}/events", $body);
             }
         }
     }
@@ -684,23 +684,32 @@ final class FederatedConversations
             return;
         }
         foreach ($this->conversations->remoteMembers($conversationId) as $m) {
-            if ($m['verified']) {
+            // A server that is down or misbehaving is asked again at most once a minute.
+            if ($m['verified'] || ($m['verify_attempted_at'] !== null && strtotime($m['verify_attempted_at'] . ' UTC') > time() - 60)) {
                 continue;
             }
             try {
                 $found = $this->federation->lookup($m['address']);
-            } catch (FederationException) {
+            } catch (FederationException $e) {
+                $this->conversations->markRemoteUnverified($conversationId, $m['address'], $e->getMessage());
                 continue;
             }
             if ($found['user']['box_public'] === $m['box_public'] && $found['user']['sign_public'] === $m['sign_public']) {
                 $this->conversations->markRemoteVerified($conversationId, $m['address']);
+            } else {
+                // The origin told us keys the member's own log does not hold. The browser
+                // shows the member as unproven and with this reason; it never uses the
+                // origin's keys as if they were checked.
+                $this->conversations->markRemoteUnverified($conversationId, $m['address'], "The keys this conversation was announced with do not match what {$m['host']}'s log holds for {$m['address']}.");
             }
         }
     }
 
     /**
-     * Deliver what is queued for this server. A failed row parks its host until it is
-     * due again, so nothing behind it overtakes it.
+     * Deliver what is queued for this server: the head of each due stream, then the
+     * next head, until nothing is due or $limit rows went out. A failed row parks only
+     * its own stream, so nothing behind it overtakes it and other conversations to the
+     * same peer keep moving.
      *
      * @return array{sent: int, failed: int, dropped: int}
      */
@@ -710,39 +719,47 @@ final class FederatedConversations
         if (!$this->enabled()) {
             return $stats;
         }
-        $parked = array_fill_keys($this->outbox->blockedHosts($this->host()), true);
-        foreach ($this->outbox->due($this->host(), $limit) as $row) {
-            if (isset($parked[$row['host']])) {
-                continue;
-            }
-            try {
-                $res = $this->federation->post($row['host'], $row['path'], $row['body']);
-                // 409: the peer is behind (a commit still on its way). 5xx and 429: try later.
-                if ($res['status'] === 409 || $res['status'] === 429 || $res['status'] >= 500) {
-                    throw new FederationException("HTTP {$res['status']}: " . mb_substr($res['body'], 0, 200));
-                }
-                if ($res['status'] >= 400) {
-                    error_log("federation outbox: {$row['host']}{$row['path']} refused with HTTP {$res['status']}: " . mb_substr($res['body'], 0, 300));
-                    $stats['dropped']++;
-                } else {
-                    $stats['sent']++;
-                }
-                $this->outbox->delete($row['id']);
-            } catch (FederationException $e) {
-                $attempts = $row['attempts'] + 1;
-                if ($attempts >= Outbox::MAX_ATTEMPTS) {
-                    error_log("federation outbox: giving up on {$row['host']}{$row['path']}: {$e->getMessage()}");
-                    $this->outbox->delete($row['id']);
-                    $stats['dropped']++;
-                } else {
-                    $this->outbox->failed($row['id'], $attempts, $e->getMessage());
-                    $stats['failed']++;
-                }
-                $parked[$row['host']] = true;
+        $budget = $limit;
+        while ($budget > 0 && ($batch = $this->outbox->claim($this->host(), $budget)) !== []) {
+            $budget -= count($batch);
+            foreach ($batch as $row) {
+                $this->deliverRow($row, $stats);
             }
         }
 
         return $stats;
+    }
+
+    /**
+     * @param array{id: int, host: string, stream: string, path: string, body: array<string, mixed>, attempts: int} $row
+     * @param array{sent: int, failed: int, dropped: int} $stats
+     */
+    private function deliverRow(array $row, array &$stats): void
+    {
+        try {
+            $res = $this->federation->post($row['host'], $row['path'], $row['body']);
+            // 409: the peer is behind (a commit still on its way). 5xx and 429: try later.
+            if ($res['status'] === 409 || $res['status'] === 429 || $res['status'] >= 500) {
+                throw new FederationException("HTTP {$res['status']}: " . mb_substr($res['body'], 0, 200));
+            }
+            if ($res['status'] >= 400) {
+                error_log("federation outbox: {$row['host']}{$row['path']} refused with HTTP {$res['status']}: " . mb_substr($res['body'], 0, 300));
+                $stats['dropped']++;
+            } else {
+                $stats['sent']++;
+            }
+            $this->outbox->delete($row['id']);
+        } catch (FederationException $e) {
+            $attempts = $row['attempts'] + 1;
+            if ($attempts >= Outbox::MAX_ATTEMPTS) {
+                error_log("federation outbox: giving up on {$row['host']}{$row['path']}: {$e->getMessage()}");
+                $this->outbox->delete($row['id']);
+                $stats['dropped']++;
+            } else {
+                $this->outbox->failed($row['id'], $attempts, $e->getMessage());
+                $stats['failed']++;
+            }
+        }
     }
 
     /** Best effort, right after a request queued something; the worker retries the rest. */
@@ -907,7 +924,7 @@ final class FederatedConversations
             if ($atOrigin && $conversation !== null && $conversation['origin_host'] === null) {
                 foreach ($this->conversations->remoteHosts($conversationId) as $other) {
                     if ($other !== $host) {
-                        $this->outbox->enqueue($this->host(), $other, "/api/federation/conversations/{$conversationId}/events", ['kind' => 'device-revoked', 'address' => $address, 'device_id' => $deviceId]);
+                        $this->outbox->enqueue($this->host(), $other, "c:{$conversationId}", "/api/federation/conversations/{$conversationId}/events", ['kind' => 'device-revoked', 'address' => $address, 'device_id' => $deviceId]);
                     }
                 }
             }

@@ -340,3 +340,11 @@ CREATE TABLE IF NOT EXISTS federation_outbox (
     PRIMARY KEY (id),
     KEY idx_outbox_host (from_host, host, id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- Outbox rows are ordered per stream (one per destination and conversation), so a
+-- conversation stuck on one peer does not hold back the others.
+ALTER TABLE federation_outbox ADD COLUMN IF NOT EXISTS stream VARCHAR(300) NOT NULL DEFAULT '' AFTER host;
+ALTER TABLE federation_outbox ADD KEY IF NOT EXISTS idx_outbox_stream (from_host, stream, id);
+-- Why a remote member's keys could not be proven against their own log, if they could not.
+ALTER TABLE conversation_remote_members ADD COLUMN IF NOT EXISTS verify_error VARCHAR(255) NULL AFTER verified_at;
+ALTER TABLE conversation_remote_members ADD COLUMN IF NOT EXISTS verify_attempted_at DATETIME(3) NULL AFTER verify_error;

@@ -349,4 +349,82 @@ final class FederatedConversationTest extends IntegrationTestCase
         $this->assertHttpError(409, fn () => $b['mls']->sendSealed($s['mirror'], 1, $blob, $tag));
         unset($a);
     }
+
+    public function testAMirrorDoesNotTrustKeysTheOriginMadeUp(): void
+    {
+        $alice = $this->makeUser('alice');
+        $bob = $this->makeUser('bob');
+        $this->addDevice($bob);
+        $b = $this->server('b.test')['federated'];
+        $this->server('a.test'); // pin a.test so b.test can look alice up
+
+        // A malicious a.test announces a conversation naming alice with keys of its own.
+        $forged = ['box_public' => base64_encode(random_bytes(32)), 'sign_public' => base64_encode(random_bytes(32))];
+        $mirror = $b->receiveConversation('a.test', [
+            'origin_id' => random_int(900000, 2000000000), 'kind' => 'direct', 'group_id' => bin2hex(random_bytes(16)), 'epoch' => 1, 'created_by' => "{$alice['username']}@a.test",
+            'members' => [
+                ['address' => "{$alice['username']}@a.test", 'display_name' => 'Alice', 'joined_epoch' => 1] + $forged,
+                ['address' => "{$bob['username']}@b.test", 'display_name' => 'Bob', 'box_public' => base64_encode($bob['box_public']), 'sign_public' => base64_encode($bob['sign_public']), 'joined_epoch' => 1],
+            ],
+            'commit' => ['id' => 1, 'blob' => self::blob()],
+        ])['id'];
+
+        $b->verifyPending($mirror);
+        $member = $this->appWithDatabase()->conversations()->remoteMembers($mirror)[0];
+        self::assertFalse($member['verified'], "keys that alice's own log does not hold stay unproven");
+        self::assertStringContainsString('do not match', (string) $member['verify_error']);
+        // Bob's browser is told, through the conversation it opens.
+        $seen = $this->appWithDatabase()->chat()->conversation($bob['id'], $mirror);
+        self::assertFalse($seen['remote_members'][0]['verified']);
+        self::assertNotNull($seen['remote_members'][0]['verify_error']);
+    }
+
+    public function testAStuckConversationDoesNotHoldUpOthersToTheSamePeer(): void
+    {
+        $first = $this->openConversation();
+        $second = $this->openConversation();
+        $a = $this->server('a.test');
+        $pdo = $this->appWithDatabase()->pdo();
+
+        $this->online = false;
+        $a['mls']->send($first['alice']['id'], $first['aDev']['device_id'], $first['origin'], 1, self::blob());
+        $this->online = true;
+        // The first conversation's row is waiting out a retry; the second has news now.
+        $sent = $a['mls']->send($second['alice']['id'], $second['aDev']['device_id'], $second['origin'], 1, self::blob());
+        self::assertNotNull($this->appWithDatabase()->messages()->findByOrigin($second['mirror'], (int) $sent['message']['id']), 'the second conversation was not held up');
+        self::assertSame(1, (int) $pdo->query('SELECT COUNT(*) FROM federation_outbox')->fetchColumn(), 'only the stuck row is left');
+    }
+
+    public function testTwoWorkersNeverSendTheSameRow(): void
+    {
+        $s = $this->openConversation();
+        $a = $this->server('a.test');
+        $outbox = new Outbox($this->appWithDatabase()->pdo());
+
+        $this->online = false;
+        $a['mls']->send($s['alice']['id'], $s['aDev']['device_id'], $s['origin'], 1, self::blob());
+        $this->appWithDatabase()->pdo()->exec('UPDATE federation_outbox SET next_attempt_at = NOW(3)');
+
+        $one = $outbox->claim('a.test');
+        $two = $outbox->claim('a.test');
+        self::assertCount(1, $one);
+        self::assertSame([], $two, 'a claimed row is leased away from the second worker');
+    }
+
+    public function testAReplayedForwardIsRefused(): void
+    {
+        $s = $this->openConversation();
+        $b = $this->server('b.test');
+        $path = "/api/federation/conversations/{$s['origin']}/messages";
+        $body = json_encode(['kind' => 'message', 'epoch' => 1, 'sender' => "{$s['bob']['username']}@b.test", 'blob' => self::blob()], JSON_THROW_ON_ERROR);
+        $headers = $b['federation']->sign('POST', $path, $body) + ['Content-Type' => 'application/json'];
+
+        self::assertSame(200, $this->deliver('POST', "http://a.test{$path}", $headers, $body)['status']);
+        // The same signed request again, as someone on the network might resend it.
+        self::assertSame(401, $this->deliver('POST', "http://a.test{$path}", $headers, $body)['status']);
+        // And with the body changed under the old signature.
+        $tampered = str_replace('"epoch":1', '"epoch":2', $body);
+        $fresh = $b['federation']->sign('POST', $path, $body) + ['Content-Type' => 'application/json'];
+        self::assertSame(401, $this->deliver('POST', "http://a.test{$path}", $fresh, $tampered)['status']);
+    }
 }

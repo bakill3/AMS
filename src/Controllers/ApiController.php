@@ -117,7 +117,16 @@ final class ApiController extends Controller
     /** @param array<string, string> $params */
     public function conversation(Request $request, array $params): Response
     {
-        return Response::json(['conversation' => $this->app->chat()->conversation($this->userId(), $this->intParam($params, 'id'))]);
+        $id = $this->intParam($params, 'id');
+        $conversation = $this->app->chat()->conversation($this->userId(), $id);
+        // Opening a conversation with members elsewhere proves their keys against their
+        // own logs, once; the answer then carries the result.
+        if (($conversation['remote_members'] ?? []) !== [] && array_filter($conversation['remote_members'], static fn (array $m) => !$m['verified']) !== [] && $this->app->federation()->enabled()) {
+            $this->app->federatedConversations()->verifyPending($id);
+            $conversation = $this->app->chat()->conversation($this->userId(), $id);
+        }
+
+        return Response::json(['conversation' => $conversation]);
     }
 
     public function createConversation(Request $request): Response

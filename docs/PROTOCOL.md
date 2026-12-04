@@ -537,7 +537,9 @@ traffic as described above.
   commit and the Welcomes for that server's devices. The mirror creates its row, stores
   the Welcomes for its own devices and announces the conversation to them. It records
   the other members unverified and checks their keys against their own logs when a
-  local member opens the conversation; the browser shows which members are proven.
+  local member opens the conversation, at most once a minute per member. A member
+  whose log holds other keys than the origin announced, or whose server cannot be
+  reached, stays unverified with the reason; the browser shows it next to the member.
 - *Sending from a mirror.* A member's message goes to their own server, which forwards
   it to the origin (`POST /api/federation/conversations/{origin_id}/messages`) and waits
   for the answer. The origin checks the epoch and the rotation flag as for a local post,
@@ -560,10 +562,13 @@ traffic as described above.
   the conversation, and sending is refused until a commit drops the leaf, as for a
   local revoked device.
 - *Delivery.* Origin-to-mirror traffic leaves through a queue (`federation_outbox`) that
-  `php bin/ams federation:deliver --every=N` works through, in order per destination:
-  a failed delivery holds back the ones after it for that host and is retried with a
-  growing delay. A request also tries to deliver right away. A mirror answers a
-  repeated delivery idempotently, by the origin's message id.
+  `php bin/ams federation:deliver --every=N` works through. Rows are ordered per
+  destination and conversation: a failed delivery holds back the ones after it in that
+  conversation, and is retried with a growing delay, while other conversations to the
+  same server keep moving. Several workers may share a queue; each claims a row with a
+  short lease before sending it, so no row goes out twice at once. A request also tries
+  to deliver right away. A mirror answers a repeated delivery idempotently, by the
+  origin's message id, and the signed-request nonce refuses a replayed request outright.
 
 What a server learns about a conversation it mirrors or hosts: which servers and
 addresses are in it, when each row was posted, and its size, padded to the buckets of

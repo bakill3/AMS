@@ -450,7 +450,7 @@ function withRemoteMembers(c) {
   const local = c.members.filter((m) => !m.remote);
   const remote = c.remote_members.map((r) => ({
     id: r.address, username: r.address, display_name: r.display_name, box_public: r.box_public, sign_public: r.sign_public,
-    role: 'member', joined_epoch: r.joined_epoch, last_read: 0, remote: true, verified: r.verified, devices: r.devices,
+    role: 'member', joined_epoch: r.joined_epoch, last_read: 0, remote: true, verified: r.verified, verifyError: r.verify_error ?? null, devices: r.devices,
   }));
   return { ...c, members: [...local, ...remote] };
 }
@@ -1818,8 +1818,9 @@ function memberRow(m) {
       avatar(m.username, m.display_name, 'sm', null, false),
       h('div', { class: 'member-main' },
         h('strong', {}, `${m.display_name} · ${m.username}`),
-        h('span', { class: 'safety' }, C.safetyNumber(C.unb64(m.sign_public), C.unb64(m.box_public)))),
-      h('span', { class: `log-badge ${m.verified ? 'ok' : 'bad'}`, title: m.verified ? `Keys proven against ${host}'s transparency log` : `Not yet checked against ${host}'s transparency log` },
+        h('span', { class: 'safety' }, C.safetyNumber(C.unb64(m.sign_public), C.unb64(m.box_public))),
+        !m.verified && m.verifyError ? h('span', { class: 'fine warn' }, m.verifyError) : null),
+      h('span', { class: `log-badge ${m.verified ? 'ok' : 'bad'}`, title: m.verified ? `Keys proven against ${host}'s transparency log` : (m.verifyError ?? `Not yet checked against ${host}'s transparency log`) },
         icon(m.verified ? 'tree' : 'alert'), m.verified ? host : '!'));
   }
   const logged = state.trust.keys.get(m.id)?.at(-1);
