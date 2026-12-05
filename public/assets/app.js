@@ -1582,8 +1582,11 @@ async function send(retried = false) {
     if (conv && msg) conv.last_message = message;
     if (c.protocol === 'mls') {
       retryUndecoded(c.id);
-      // The server could not mark this read for us: it does not know we sent it.
-      if (state.activeId === c.id && !document.hidden) markRead(c.id);
+      // The server cannot mark our own sealed row read: it does not know we sent it. A
+      // signed-in "read up to N" milliseconds after row N would tell it, so the marker
+      // waits a random 3 to 20 s, like a recipient opening the message. markRead skips
+      // it if the user has moved on; opening the conversation again marks it then.
+      setTimeout(() => markRead(c.id), 3000 + Math.random() * 17000);
     }
     Cover.onActivity();
   } catch (e) {
