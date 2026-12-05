@@ -17,13 +17,13 @@ final class FederationController extends Controller
     /** Claim key packages for local users on behalf of a remote member. */
     public function keyPackages(Request $request): Response
     {
-        $this->app->federation()->authenticate($request);
+        $host = $this->app->federation()->authenticate($request);
         $usernames = $request->input('usernames');
         if (!is_array($usernames) || $usernames === [] || count($usernames) > 50) {
             throw new HttpError(422, 'Expected up to 50 usernames.');
         }
 
-        return Response::json($this->app->federatedConversations()->receiveKeyPackageClaim(array_values(array_filter($usernames, 'is_string'))));
+        return Response::json($this->app->federatedConversations()->receiveKeyPackageClaim($host, array_values(array_filter($usernames, 'is_string'))));
     }
 
     /** The origin of a conversation announces it to this server. */

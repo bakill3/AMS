@@ -28,6 +28,7 @@ use Deost\Ams\Federation\PeerAddress;
 use Deost\Ams\Federation\Peers;
 use Deost\Ams\Http\Kernel;
 use Deost\Ams\Mls\DeliveryService;
+use Deost\Ams\Mls\KeyPackageThrottle;
 use Deost\Ams\Mls\RelayGate;
 use Deost\Ams\Mls\SuitePolicy;
 use Deost\Ams\Realtime\EventBus;
@@ -247,7 +248,13 @@ final class App
             $this->chat(),
             Env::get('AMS_HOST') !== null ? $this->federatedConversations() : null,
             $this->communities(),
+            $this->keyPackageThrottle(),
         ));
+    }
+
+    public function keyPackageThrottle(): KeyPackageThrottle
+    {
+        return $this->once(KeyPackageThrottle::class, fn () => new KeyPackageThrottle($this->rateLimiter()));
     }
 
     public function sealedBlobs(): SealedBlobs
@@ -281,6 +288,7 @@ final class App
             new Outbox($this->pdo()),
             $this->events(),
             $this->outboxDelivery(),
+            $this->keyPackageThrottle(),
         ));
     }
 

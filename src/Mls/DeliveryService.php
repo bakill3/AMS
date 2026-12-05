@@ -39,6 +39,7 @@ final class DeliveryService
         private readonly ChatService $chat,
         private readonly ?FederatedConversations $federated = null,
         private readonly ?CommunityService $communities = null,
+        private readonly ?KeyPackageThrottle $claims = null,
     ) {
     }
 
@@ -131,6 +132,16 @@ final class DeliveryService
         if (($local !== [] && $users === []) || ($local === [] && $remote === [])) {
             throw new HttpError(404, 'Some of those people do not exist.');
         }
+        $others = [];
+        foreach ($users as $u) {
+            if ((int) $u['id'] !== $userId) {
+                $others[] = 'u' . (int) $u['id'];
+            }
+        }
+        foreach ($remote as $address) {
+            $others[] = (string) $address;
+        }
+        $this->claims?->local($userId, $others);
         $devices = $users === [] ? [] : $this->devices->forUsers(array_column($users, 'id'));
         $claimed = $this->devices->claimKeyPackages(array_column($devices, 'id'), $userId);
 

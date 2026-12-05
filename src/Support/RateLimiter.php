@@ -24,12 +24,12 @@ final class RateLimiter
         return (int) $this->redis->get('ams:rl:' . $key);
     }
 
-    /** Record a hit; the window starts with the first one. */
-    public function hit(string $key, int $windowSeconds): int
+    /** Record a hit (or `$by` of them); the window starts with the first one. */
+    public function hit(string $key, int $windowSeconds, int $by = 1): int
     {
         $redisKey = 'ams:rl:' . $key;
-        $hits = (int) $this->redis->incr($redisKey);
-        if ($hits === 1) {
+        $hits = (int) $this->redis->incrBy($redisKey, $by);
+        if ($hits === $by) {
             $this->redis->expire($redisKey, $windowSeconds);
         }
 

@@ -35,7 +35,7 @@ this document, with a test where one is noted.
 | 7 | The server decides which MLS group a conversation uses | Medium | Server | Open |
 | 8 | A peer could mark third-party devices revoked everywhere | Medium | Peer | Fixed |
 | 9 | Forged sealed posts could use up a group's rate limit | Medium | Anyone | Fixed |
-| 10 | Key-package claims are not rate limited | Low | Account, peer | Open |
+| 10 | Key-package claims were not rate limited | Low | Account, peer | Fixed |
 | 11 | First-contact peer lookups fetched any host | Low | Anyone | Fixed |
 | 12 | Any member account can claim an epoch's delivery key first | Low | Member | Open |
 | 13 | Rate limits trusted the leftmost `X-Forwarded-For` entry | Low | Anyone | Fixed |
@@ -119,8 +119,22 @@ Integration test added.
 
 ### 10 to 13 (open, low)
 
-- **10.** Key-package claims have no rate limit, locally or over federation, so
-  packages can be drained until a device tops them up.
+
+### 10. Key-package claims were not rate limited (fixed)
+
+A claim takes one package from every device of each person it names, and a device
+tops its pool up (to 20 when it falls under 10) only while one of its tabs is open.
+Nothing limited claims, locally or from peers, so one account or one peer server could
+empty everyone's pools and keep them out of new groups until they came back online.
+
+Fix (`src/Mls/KeyPackageThrottle.php`): per hour, an account may claim one person 20
+times (a full pool) and name 500 people in total; a peer server may claim one local
+person 40 times and name 2,000 people in total. The limits belong to the claimant, so
+they cannot be used to lock a person out of anyone else's groups. Claiming one's own
+devices is not limited, because open tabs do it once per group when the account adds a
+device. A refused claim takes nothing. Integration tests cover both servers.
+This bounds draining; it does not stop many accounts or many peers from working
+together, and there is still no last-resort package.
 
 ### 11. First-contact peer lookups fetched any host (fixed)
 

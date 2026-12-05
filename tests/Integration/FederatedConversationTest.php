@@ -13,6 +13,7 @@ use Deost\Ams\Federation\Transport;
 use Deost\Ams\Http\HttpError;
 use Deost\Ams\Http\Request;
 use Deost\Ams\Mls\DeliveryService;
+use Deost\Ams\Mls\KeyPackageThrottle;
 
 /**
  * A conversation between alice on a.test and bob on b.test. Both servers share one
@@ -35,7 +36,7 @@ final class FederatedConversationTest extends IntegrationTestCase
     {
         parent::setUp();
         $app = $this->appWithDatabase();
-        $app->redis()->del('ams:fed:doc:a.test', 'ams:fed:doc:b.test', 'ams:rl:fed-doc:a.test', 'ams:rl:fed-doc:b.test', 'ams:rl:fed-first:0.0.0.0');
+        $app->redis()->del('ams:fed:doc:a.test', 'ams:fed:doc:b.test', 'ams:rl:fed-doc:a.test', 'ams:rl:fed-doc:b.test', 'ams:rl:fed-first:0.0.0.0', 'ams:rl:kp:ha.test:all', 'ams:rl:kp:hb.test:all');
         $app->pdo()->exec("DELETE FROM federation_peers WHERE host IN ('a.test', 'b.test')");
         $app->pdo()->exec('DELETE FROM federation_outbox');
     }
@@ -47,8 +48,8 @@ final class FederatedConversationTest extends IntegrationTestCase
             $app = $this->appWithDatabase();
             $federation = new Federation($host, $app->transparency(), $app->suitePolicy(), $app->users(), $app->devices(), new Peers($app->pdo()), $this->transport(), $app->redis(), true);
             $delivery = new OutboxDelivery($federation, new Outbox($app->pdo()));
-            $federated = new FederatedConversations($federation, $app->conversations(), $app->messages(), $app->devices(), $app->users(), new Outbox($app->pdo()), $app->events(), $delivery);
-            $mls = new DeliveryService($app->devices(), $app->users(), $app->conversations(), $app->messages(), $app->transparency(), $app->events(), $app->chat(), $federated);
+            $federated = new FederatedConversations($federation, $app->conversations(), $app->messages(), $app->devices(), $app->users(), new Outbox($app->pdo()), $app->events(), $delivery, $app->keyPackageThrottle());
+            $mls = new DeliveryService($app->devices(), $app->users(), $app->conversations(), $app->messages(), $app->transparency(), $app->events(), $app->chat(), $federated, null, $app->keyPackageThrottle());
             $this->servers[$host] = ['federation' => $federation, 'federated' => $federated, 'delivery' => $delivery, 'mls' => $mls];
         }
 
@@ -100,8 +101,7 @@ final class FederatedConversationTest extends IntegrationTestCase
                 $target['federation']->authenticate($request);
                 $out = $target['federation']->describeUser(rawurldecode($m[1]), (int) ($query['since'] ?? 0));
             } elseif ($path === '/api/federation/key-packages') {
-                $target['federation']->authenticate($request);
-                $out = $target['federated']->receiveKeyPackageClaim($json['usernames'] ?? []);
+                $out = $target['federated']->receiveKeyPackageClaim($target['federation']->authenticate($request), $json['usernames'] ?? []);
             } elseif ($path === '/api/federation/conversations') {
                 $out = $target['federated']->receiveConversation($target['federation']->authenticate($request), $json);
             } elseif (preg_match('#^/api/federation/conversations/(\d+)/events$#', $path, $m) === 1) {
@@ -426,6 +426,37 @@ final class FederatedConversationTest extends IntegrationTestCase
         $two = $outbox->claim('a.test');
         self::assertCount(1, $one);
         self::assertSame([], $two, 'a claimed row is leased away from the second worker');
+    }
+
+    public function testKeyPackageClaimsAreLimitedOnBothServers(): void
+    {
+        $bob = $this->makeUser('bob');
+        $bDev = $this->addDevice($bob);
+        $this->appWithDatabase()->mls()->publishKeyPackages($bob['id'], $bDev['device_id'], array_map(static fn () => self::blob(300), range(1, 48)));
+        $unclaimed = fn (): int => (int) $this->appWithDatabase()->pdo()->query("SELECT COUNT(*) FROM key_packages WHERE device_id = {$bDev['row']} AND claimed_at IS NULL")->fetchColumn();
+        $a = $this->server('a.test');
+        $b = $this->server('b.test');
+        $address = "{$bob['username']}@b.test";
+
+        // At the claimant's server: one account names one remote person a few times only.
+        $alice = $this->makeUser('alice');
+        for ($i = 0; $i < KeyPackageThrottle::PER_PERSON; $i++) {
+            $a['mls']->claimKeyPackages($alice['id'], [$address]);
+        }
+        $this->assertHttpError(429, fn () => $a['mls']->claimKeyPackages($alice['id'], [$address]), 'the claimant server stops its own account');
+
+        // At bob's server: a peer speaks for all its users, so it gets a wider limit per
+        // person, and then it is refused there whichever of its accounts asks.
+        for ($i = KeyPackageThrottle::PER_PERSON; $i < KeyPackageThrottle::PER_PEER_PERSON; $i++) {
+            $b['federated']->receiveKeyPackageClaim('a.test', [$bob['username']]);
+        }
+        $this->assertHttpError(429, fn () => $b['federated']->receiveKeyPackageClaim('a.test', [$bob['username']]), 'the peer is over its limit for bob');
+        $carol = $this->makeUser('carol');
+        $this->assertHttpError(502, fn () => $a['mls']->claimKeyPackages($carol['id'], [$address]), 'another account of the same peer is refused by bob\'s server');
+
+        // The refused claims took nothing, and another peer is not affected.
+        self::assertSame(50 - KeyPackageThrottle::PER_PEER_PERSON, $unclaimed());
+        self::assertNotNull($b['federated']->receiveKeyPackageClaim('c.test', [$bob['username']])['devices'][0]['key_package'] ?? null);
     }
 
     public function testAReplayedForwardIsRefused(): void

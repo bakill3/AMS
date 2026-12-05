@@ -6,6 +6,7 @@ namespace Deost\Ams\Federation;
 
 use Deost\Ams\Http\HttpError;
 use Deost\Ams\Mls\DeliveryService;
+use Deost\Ams\Mls\KeyPackageThrottle;
 use Deost\Ams\Realtime\EventBus;
 use Deost\Ams\Repository\ConversationRepository;
 use Deost\Ams\Repository\DeviceRepository;
@@ -41,6 +42,7 @@ final class FederatedConversations
         private readonly Outbox $outbox,
         private readonly EventBus $events,
         private readonly OutboxDelivery $delivery,
+        private readonly ?KeyPackageThrottle $claims = null,
     ) {
     }
 
@@ -453,12 +455,13 @@ final class FederatedConversations
      * @param list<string> $usernames
      * @return array{devices: list<array<string, mixed>>}
      */
-    public function receiveKeyPackageClaim(array $usernames): array
+    public function receiveKeyPackageClaim(string $host, array $usernames): array
     {
         $names = [];
         foreach ($this->users->findManyByUsername(array_map(static fn ($u) => strtolower(trim($u)), array_slice($usernames, 0, 50))) as $u) {
             $names[(int) $u['id']] = (string) $u['username'];
         }
+        $this->claims?->remote($host, array_map(static fn (int $id): string => "u{$id}", array_keys($names)));
         $devices = $names === [] ? [] : $this->devices->forUsers(array_keys($names));
         $claimed = $this->devices->claimKeyPackages(array_column($devices, 'id'), null);
         $out = [];
