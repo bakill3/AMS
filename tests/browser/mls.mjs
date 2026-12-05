@@ -189,6 +189,7 @@ await step('sealed sender: the stored row names no sender, members still see the
   if (!sender || !sender.startsWith('Alice')) throw new Error(`bob sees sender ${JSON.stringify(sender)}, expected Alice`);
   // The cipher view shows the stored row, not the sender bob's browser worked out.
   await bob.page.click('#cipher-toggle');
+  await bob.page.waitForTimeout(900); // the toggle scrambles visible text for 700 ms
   const label = await bob.page.evaluate((s) => [...document.querySelectorAll('#messages .msg.peer')].find((n) => n.dataset.id && n.querySelector('.cipher-nonce'))?.querySelector('.cipher-nonce')?.textContent ?? null, suffix);
   const banner = await bob.page.textContent('#cipher-banner');
   await bob.page.click('#cipher-toggle');
