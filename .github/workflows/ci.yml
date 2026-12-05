@@ -147,7 +147,8 @@ jobs:
     runs-on: ubuntu-latest
     defaults:
       run:
-        working-directory: core/fuzz
+        # cargo-fuzz runs from the crate root and finds its targets in core/fuzz.
+        working-directory: core
     steps:
       - uses: actions/checkout@v4
       # libFuzzer instrumentation needs nightly. This job does not build anything that ships.
@@ -160,9 +161,15 @@ jobs:
         run: |
           for t in $(cargo fuzz list); do
             echo "::group::$t"
-            cargo fuzz run "$t" -- -max_total_time=60 -rss_limit_mb=2048
+            cargo fuzz run "$t" -- -max_total_time=60 -rss_limit_mb=2048 2>&1 | tee -a fuzz.log
             echo "::endgroup::"
           done
+      # Job logs need a token to read; an annotation does not.
+      - name: Report the end of the fuzz output
+        if: failure()
+        run: |
+          test -f fuzz.log || exit 0
+          echo "::error title=fuzz::$(tail -n 40 fuzz.log | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"
       - name: Keep any crashing inputs
         if: failure()
         uses: actions/upload-artifact@v4
