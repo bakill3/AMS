@@ -22,6 +22,7 @@ use Deost\Ams\Entropy\RandomOrgSource;
 use Deost\Ams\Federation\CurlTransport as FederationTransport;
 use Deost\Ams\Federation\FederatedConversations;
 use Deost\Ams\Federation\Outbox;
+use Deost\Ams\Federation\OutboxDelivery;
 use Deost\Ams\Federation\Federation;
 use Deost\Ams\Federation\Peers;
 use Deost\Ams\Http\Kernel;
@@ -274,7 +275,13 @@ final class App
             $this->users(),
             new Outbox($this->pdo()),
             $this->events(),
+            $this->outboxDelivery(),
         ));
+    }
+
+    public function outboxDelivery(): OutboxDelivery
+    {
+        return $this->once(OutboxDelivery::class, fn () => new OutboxDelivery($this->federation(), new Outbox($this->pdo())));
     }
 
     public function passkeyRepository(): PasskeyRepository
