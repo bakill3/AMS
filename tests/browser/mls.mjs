@@ -139,10 +139,11 @@ await step('a device the server slips into a claim for someone else is refused',
 await step('alice creates an MLS group with bob and carol', async () => {
   await alice.page.click('#new-group');
   await alice.page.fill('#modal input[placeholder^="Group name"]', groupName);
-  for (const [u, name] of [['bob', 'Bob Tanaka'], ['carol', 'Carol Okafor']]) {
+  for (const u of ['bob', 'carol']) {
+    // By handle, not display name: a person on another server can have the same name.
     await alice.page.fill('#modal input[placeholder^="Search people"]', u);
-    await alice.page.waitForSelector(`#modal .picker-results .row-name:text-is("${name}")`, { timeout: 15000 });
-    await alice.page.click(`#modal .picker-results .row-name:text-is("${name}")`);
+    await alice.page.waitForSelector(`#modal .picker-results .row-sub:text-is("@${u}")`, { timeout: 15000 });
+    await alice.page.click(`#modal .picker-results .row-sub:text-is("@${u}")`);
   }
   await alice.page.click('#modal button.btn-primary:has-text("Create encrypted group")');
   await alice.page.waitForSelector(`#peer-name:text-is("${groupName}")`, { timeout: 30000 });
@@ -535,10 +536,11 @@ await step('alice starts a community and adds bob and carol', async () => {
   await alice.page.click('#community-create');
   await alice.page.waitForSelector(`#drawer-title:text-is("${communityName}")`, { timeout: 15000 });
   await alice.page.click('#community-add');
-  for (const [u, name] of [['bob', 'Bob Tanaka'], ['carol', 'Carol Okafor']]) {
+  for (const u of ['bob', 'carol']) {
+    // By handle, not display name: a person on another server can have the same name.
     await alice.page.fill('#modal input[placeholder^="Search people"]', u);
-    await alice.page.waitForSelector(`#modal .picker-results .row-name:text-is("${name}")`, { timeout: 15000 });
-    await alice.page.click(`#modal .picker-results .row-name:text-is("${name}")`);
+    await alice.page.waitForSelector(`#modal .picker-results .row-sub:text-is("@${u}")`, { timeout: 15000 });
+    await alice.page.click(`#modal .picker-results .row-sub:text-is("@${u}")`);
   }
   await alice.page.click('#modal button.btn-primary:has-text("Add to community")');
   await alice.page.waitForSelector('.drawer .member[data-username="carol"]', { timeout: 15000 });
@@ -998,6 +1000,10 @@ await step('cover traffic adds stored rows that nobody sees as messages', async 
     return max;
   });
   const shown = (page) => page.evaluate(() => document.querySelectorAll('#messages .msg').length);
+  // A sealed post's own read marker goes out 3 to 20 s after the post (app.js markOwnRead)
+  // and clears that post from the badge. Bob posted shortly before this step, so wait the
+  // markers out before taking the baseline, or one lands inside the window.
+  await bob.page.waitForTimeout(21000);
   const before = await newest(alice.page);
   const bobShown = await shown(bob.page);
   // Unread badges must not move: seeded messages Bob never opened stay unread, cover rows add nothing.
@@ -1208,7 +1214,9 @@ await step('a timer makes messages vanish from every device; mentions and forwar
   if (!(await onAlice.locator('.mention.me').count())) throw new Error('alice is not highlighted as mentioned');
   const preview = await alice.page.textContent(`#conversation-list .row:has(.row-name:text-is("${groupName}")) .row-preview`);
   if (!preview.startsWith('@ ')) throw new Error(`alice's preview does not flag the mention: ${preview}`);
-  const rowId = await alice.page.evaluate(async (id) => (await (await fetch(`/api/conversations/${id}/messages`)).json()).messages.at(-1).id, groupConvId);
+  // The vanishing message's own row: the newest row in the group can be a cover row.
+  const rowId = Number(await onAlice.getAttribute('data-id'));
+  if (!rowId) throw new Error('the vanishing message has no row id');
   // Forward the hello message into some other conversation, if alice has one.
   const hello = alice.page.locator(`#messages .msg:has-text("mls hello ${suffix}")`).first();
   await hello.hover();
