@@ -533,13 +533,18 @@ tag          = HMAC-SHA-256(delivery_key, "ams:sealed:v1:" â€– conversation_id â
 ```
 
 The first member to send in an epoch registers the key through
-`POST /api/mls/conversations/{id}/delivery-key` (authenticated, so only a member can,
-and a value that differs from one already stored is refused: every member derives the
-same bytes). A sealed post carries `epoch`, `message` and `tag`; the server recomputes
-the tag with the stored key and refuses a mismatch (403), an epoch other than the
+`POST /api/mls/conversations/{id}/delivery-key` (authenticated, so only a member can).
+Every member derives the same bytes, but the server cannot tell them from a wrong value,
+so an epoch holds up to four candidate keys: each account may add one new candidate
+per epoch and each peer server two, and registering a key already held is free. A
+sealed post carries `epoch`, `message` and `tag`; the server recomputes the tag under
+each candidate and refuses a post that matches none (403), an epoch other than the
 current one (409) or an epoch with no key yet (404). The tag is unique per
 conversation, so the same blob cannot be delivered twice. Rate limits for the sealed
 endpoint are per group and per address, since there is no account to charge.
+
+A sealed post refused with 403 is first retried once after registering the client's
+own key, in case another member registered a wrong one first.
 
 A client that gets 409, or 403 on a sealed post, reloads the conversation and any pending
 commits and seals again once. The 403 case covers a device that loaded the conversation

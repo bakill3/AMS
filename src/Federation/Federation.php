@@ -9,6 +9,7 @@ use Deost\Ams\Http\Request;
 use Deost\Ams\Mls\SuitePolicy;
 use Deost\Ams\Repository\DeviceRepository;
 use Deost\Ams\Repository\UserRepository;
+use Deost\Ams\Support\RateLimiter;
 use Deost\Ams\Transparency\MerkleTree;
 use Deost\Ams\Transparency\TransparencyLog;
 
@@ -29,6 +30,22 @@ final class Federation
     public const DOC_CONTEXT = 'ams:server-doc:v1:';
     public const S2S_CONTEXT = 'ams:s2s:v1:';
     public const CLOCK_SKEW_SECONDS = 300;
+    /**
+     * A known peer's document is cached for ten minutes, so an honest peer costs about one
+     * fetch per window. These bound how often a stranger can make this server fetch one:
+     * per named host whoever asks, and per address for hosts not yet pinned.
+     */
+    public const DOC_FETCHES_PER_HOST = 20;
+    public const FIRST_CONTACTS_PER_ADDRESS = 30;
+    public const FETCH_WINDOW = 600;
+    /**
+     * User lookups one peer may make per minute. A lookup returns keys and device labels,
+     * so without a limit a peer could walk the user list. Each account on a peer may look
+     * up 30 addresses a minute at its own server, so this allows a few busy accounts.
+     */
+    public const USER_LOOKUPS_PER_PEER = 120;
+
+    private readonly RateLimiter $limiter;
 
     public function __construct(
         private readonly ?string $host,
@@ -41,6 +58,7 @@ final class Federation
         private readonly \Redis $redis,
         private readonly bool $allowPlainHttp = false,
     ) {
+        $this->limiter = new RateLimiter($redis);
     }
 
     public function enabled(): bool
@@ -141,6 +159,9 @@ final class Federation
         $known = $this->peers->find($host);
         if ($known !== null && $this->redis->exists("ams:fed:doc:{$host}") === 1) {
             return $known;
+        }
+        if (!$this->limiter->attempt("fed-doc:{$host}", self::DOC_FETCHES_PER_HOST, self::FETCH_WINDOW)) {
+            throw new FederationException("{$host} was looked up too often; try again in a few minutes.");
         }
         $res = $this->transport->request('GET', $this->origin($host) . '/.well-known/ams');
         if ($res['status'] !== 200) {
@@ -313,6 +334,11 @@ final class Federation
             if ($host === $this->host) {
                 throw new FederationException('A server does not federate with itself.');
             }
+            // Before a host is pinned, the request is from nobody this server knows.
+            if ($this->peers->find($host) === null
+                && !$this->limiter->attempt('fed-first:' . $request->ip(), self::FIRST_CONTACTS_PER_ADDRESS, self::FETCH_WINDOW)) {
+                throw new HttpError(429, 'Too many first contacts from this address; try again in a few minutes.');
+            }
             $peer = $this->peer($host);
         } catch (FederationException $e) {
             throw new HttpError(401, $e->getMessage());
@@ -332,11 +358,15 @@ final class Federation
     /**
      * What this server tells a peer about one of its users: keys, active devices, the
      * head, the entries that bind those keys, and a consistency proof from `since`.
+     * `$peer` is the authenticated host asking; its lookups are counted, misses included.
      *
      * @return array<string, mixed>
      */
-    public function describeUser(string $username, int $since): array
+    public function describeUser(string $username, int $since, ?string $peer = null): array
     {
+        if ($peer !== null && !$this->limiter->attempt("fed-user:{$peer}", self::USER_LOOKUPS_PER_PEER, 60)) {
+            throw new HttpError(429, 'Too many user lookups from this server; try again in a minute.');
+        }
         $user = $this->users->findByUsername($username) ?? throw new HttpError(404, 'No such user here.');
         $head = $this->log->head();
         if ($since < 0 || $since > $head['tree_size']) {

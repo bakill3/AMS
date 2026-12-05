@@ -171,8 +171,22 @@ ALTER TABLE messages MODIFY sender_id INT UNSIGNED NULL;
 ALTER TABLE messages ADD COLUMN IF NOT EXISTS sealed_tag BINARY(32) NULL AFTER signature;
 ALTER TABLE messages ADD UNIQUE KEY IF NOT EXISTS uq_messages_sealed (conversation_id, sealed_tag);
 -- Derived by members from the MLS exporter for that epoch and registered by the first one
--- to reach it. Verifies sealed tags; says nothing about message keys.
+-- to reach it. Verifies sealed tags; says nothing about message keys. Superseded by
+-- conversation_delivery_keys below; kept so older rows can be copied there.
 ALTER TABLE conversation_epochs ADD COLUMN IF NOT EXISTS delivery_key BINARY(32) NULL AFTER key_source;
+
+-- Candidate delivery keys for an epoch. Honest members all derive the same bytes, so
+-- normally there is one; a member who registers something else adds a candidate instead
+-- of blocking everyone's sealed posts. Who registered which key is not stored.
+CREATE TABLE IF NOT EXISTS conversation_delivery_keys (
+    conversation_id INT UNSIGNED NOT NULL,
+    epoch           INT UNSIGNED NOT NULL,
+    delivery_key    BINARY(32)   NOT NULL,
+    PRIMARY KEY (conversation_id, epoch, delivery_key),
+    CONSTRAINT fk_delivery_keys_epoch FOREIGN KEY (conversation_id, epoch) REFERENCES conversation_epochs (conversation_id, epoch) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+INSERT IGNORE INTO conversation_delivery_keys (conversation_id, epoch, delivery_key)
+    SELECT conversation_id, epoch, delivery_key FROM conversation_epochs WHERE delivery_key IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS devices (
     id                     INT UNSIGNED NOT NULL AUTO_INCREMENT,

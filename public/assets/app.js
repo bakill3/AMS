@@ -594,6 +594,7 @@ async function startDirect(user) {
     try {
       const { conversation } = await Mls.create('direct', [user.username], null);
       upsert(conversation);
+      sealAfterCommit(conversation);
       renderList();
       await openConversation(conversation.id);
       toast('Conversation started with MLS: every message gets its own key.', 'ok');
@@ -620,6 +621,7 @@ async function createGroup(title, users) {
     try {
       const { conversation } = await Mls.create('group', users.map((u) => u.username), title);
       upsert(conversation);
+      sealAfterCommit(conversation);
       renderList();
       await openConversation(conversation.id);
       toast('Group started with MLS (RFC 9420).', 'ok');
@@ -650,10 +652,12 @@ async function rotate(c, addUsers = []) {
       ({ conversation } = await Mls.commitMembership(c, { removeDevices: c.stale_devices }));
       upsert(conversation);
       conversation = state.conversations.get(c.id); // as checked against the group pin
+      sealAfterCommit(conversation);
     }
     if (addUsers.length || !c.stale_devices?.length) {
       ({ conversation } = await Mls.commitMembership(conversation, { add: addUsers.map((u) => u.username) }));
       upsert(conversation);
+      sealAfterCommit(conversation);
     }
     if (state.activeId === c.id) renderHeader();
     renderList();
@@ -1518,6 +1522,17 @@ async function ensureSealed(c) {
   return c;
 }
 
+// After our own commit, register the new epoch's delivery key at once. The commit already
+// told the server who made it, so this tells it nothing new, and the epoch's first sealed
+// post then needs no session-carrying request right before it (internal review #6).
+function sealAfterCommit(conversation) {
+  if (conversation?.protocol !== 'mls' || conversation.sealed) return;
+  Promise.resolve().then(() => Mls.registerDeliveryKey(conversation)).then(() => {
+    const c = state.conversations.get(conversation.id);
+    if (c && c.current_epoch === conversation.current_epoch) c.sealed = true;
+  }).catch(() => {});
+}
+
 async function send(retried = false) {
   let c = current();
   const text = els.input.value.trim();
@@ -1631,7 +1646,13 @@ async function transmit(c, payload) {
     const { message: blob, tag } = Mls.seal(c, payload);
     const kept = { p: payload, s: me.username };
     state.sentMls.set(tag, kept);
-    const { message } = await Mls.postSealed(c, blob, tag);
+    // A 403 means no key the server holds for this epoch is ours: another member
+    // registered a wrong one first. Add ours and post the same ciphertext once more.
+    const { message } = await Mls.postSealed(c, blob, tag).catch(async (e) => {
+      if (e?.status !== 403) throw e;
+      await Mls.registerDeliveryKey(c);
+      return Mls.postSealed(c, blob, tag);
+    });
     state.sentMls.set(message.id, kept);
     Mls.remember(message.id, payload, c.id, me.username);
     rendered.add(message.id);
@@ -2134,7 +2155,7 @@ async function welcomeOwnDevice(device) {
   const mlsGroups = [...state.conversations.values()].filter((c) => c.protocol === 'mls' && Mls.haveGroup(c));
   if (!mlsGroups.length) return;
   if (!ownDeviceAnswers.has(device.id)) {
-    ownDeviceAnswers.set(device.id, Mls.isLocalDevice(device.device_id) || confirm(`A new device signed in to your account: "${device.label}" (${device.device_id.slice(0, 8)}).\n\nAdd it to your conversations and give it what this browser has read? Only say yes if you just signed in or opened AMS somewhere else. If not, revoke it in Settings and change your password.`));
+    ownDeviceAnswers.set(device.id, Mls.isLocalDevice(device.device_id) || confirm(`A new device signed in to your account: "${device.label}" (${device.device_id.slice(0, 8)}).\n\nAdd it to your conversations and give it what this browser has read? Only say yes if you just signed in or opened AMS somewhere else. If not, revoke it in Settings and set a new password with your recovery code.`));
   }
   if (!ownDeviceAnswers.get(device.id)) return;
   for (const c of mlsGroups) {
@@ -2144,6 +2165,7 @@ async function welcomeOwnDevice(device) {
     try {
       const { conversation } = await Mls.addOwnDevice(fresh, device.id);
       upsert(conversation);
+      sealAfterCommit(conversation);
       const history = Mls.exportHistory(c.id);
       if (Object.keys(history).length) {
         const mine = Mls.deviceInfo();
@@ -2386,6 +2408,7 @@ async function startRemote({ user, address }) {
   if (!state.mls) throw new Error('Conversations across servers need MLS, which this browser has not set up.');
   const { conversation } = await Mls.create('direct', [address], null);
   upsert(conversation);
+  sealAfterCommit(conversation);
   renderList();
   await openConversation(conversation.id);
   toast(`Conversation started with ${user.display_name} on another server.`, 'ok');
@@ -3052,6 +3075,7 @@ function openNewCommunityConversation(k, broadcast) {
       await vetRecipients(users);
       const { conversation } = await Mls.create('group', picked, name, { id: k.id, broadcast });
       upsert(conversation);
+      sealAfterCommit(conversation);
       closeModal();
       closeDrawer();
       renderList();
