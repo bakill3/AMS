@@ -26,6 +26,7 @@ const POLICY_KEY = 'ams.mls.policy';
 export const available = () => client !== null;
 export const deviceInfo = () => device;
 export const policyInfo = () => policy;
+export const deviceStore = () => store; // where this tab keeps its device state
 
 async function loadCore() {
   if (core) return core;

@@ -474,26 +474,51 @@ function withRemoteMembers(c) {
 // is dropped, so nothing is decrypted or sent with it, and the problem is shown.
 const groupPinsKey = () => `ams.mls.${me.id}.pins`;
 const groupRefusals = new Map();
+const groupView = {
+  holds: (g) => Mls.haveGroup({ group_id: g }),
+  membersOf: (g) => { try { return Mls.membersOf({ group_id: g }); } catch { return null; } },
+};
+// Kept next to the device state (sessionStorage in a tab that does not own the device).
+const pinStore = () => Mls.deviceStore() ?? localStorage;
+function loadPins(mine) {
+  try { return GroupPins.parse(pinStore().getItem(groupPinsKey()), mine.device_id); } catch { return GroupPins.empty(mine.device_id); }
+}
 function checkGroupPin(c) {
   const mine = state.mls ? Mls.deviceInfo() : null;
   if (c.protocol !== 'mls' || !c.group_id || !mine) return c;
-  let pins;
-  try { pins = GroupPins.parse(localStorage.getItem(groupPinsKey()), mine.device_id); } catch { pins = GroupPins.empty(mine.device_id); }
-  const verdict = GroupPins.judge(pins, c.id, c.group_id, {
-    holds: (g) => Mls.haveGroup({ group_id: g }),
-    membersOf: (g) => { try { return Mls.membersOf({ group_id: g }); } catch { return null; } },
-  });
+  const pins = loadPins(mine);
+  const verdict = GroupPins.judge(pins, c.id, c.group_id, groupView);
   if (verdict.ok) {
-    if (verdict.changed) { try { localStorage.setItem(groupPinsKey(), JSON.stringify(pins)); } catch { /* checked again next load */ } }
+    if (verdict.changed) { try { pinStore().setItem(groupPinsKey(), JSON.stringify(pins)); } catch { /* checked again next load */ } }
     groupRefusals.delete(c.id);
     return { ...c, groupProblem: null };
   }
   if (groupRefusals.get(c.id) !== verdict.problem) {
     groupRefusals.set(c.id, verdict.problem);
     console.warn('AMS: refused MLS group', c.id, c.group_id, verdict.problem);
-    toast(`${nameOf(c)}: ${verdict.problem}`);
+    let name = 'A conversation';
+    try { name = nameOf(c); } catch { /* members not loaded yet */ }
+    toast(`${name}: ${verdict.problem}`);
   }
   return { ...c, group_id: null, groupProblem: verdict.problem };
+}
+
+// Join pending Welcomes and pin each new group to the conversation it was delivered
+// for, before any conversation record can name it for another one. A conflict is only
+// logged here; the record check in upsert() refuses it and tells the user.
+async function drainWelcomes() {
+  const joined = await Mls.drainWelcomes();
+  const mine = Mls.deviceInfo();
+  if (!mine || !joined.length) return joined;
+  const pins = loadPins(mine);
+  let changed = false;
+  for (const { conversation_id: cid, group_id: gid } of joined) {
+    const verdict = GroupPins.judge(pins, cid, gid, groupView);
+    if (verdict.ok) changed ||= verdict.changed;
+    else console.warn('AMS: joined an MLS group whose conversation does not match its pin', cid, gid, verdict.problem);
+  }
+  if (changed) { try { pinStore().setItem(groupPinsKey(), JSON.stringify(pins)); } catch { /* pinned on the next record check */ } }
+  return joined;
 }
 
 // A group this device just created for a conversation (re-keying) is pinned directly.
@@ -501,8 +526,7 @@ function pinOwnGroup(conversationId, groupId) {
   const mine = Mls.deviceInfo();
   if (!mine || !groupId) return;
   try {
-    const pins = GroupPins.parse(localStorage.getItem(groupPinsKey()), mine.device_id);
-    localStorage.setItem(groupPinsKey(), JSON.stringify(GroupPins.pin(pins, conversationId, groupId)));
+    pinStore().setItem(groupPinsKey(), JSON.stringify(GroupPins.pin(loadPins(mine), conversationId, groupId)));
   } catch { /* storage unavailable: judged as a migration on the next load */ }
 }
 
@@ -1594,7 +1618,7 @@ async function transmit(c, payload) {
     if (state.mls && !Mls.haveGroup(c)) {
       // Whoever drains a Welcome owns the follow-up: the realtime handler will find
       // nothing left, so refresh here, or the header keeps showing "no group".
-      for (const { conversation_id: id } of await Mls.drainWelcomes().catch(() => [])) {
+      for (const { conversation_id: id } of await drainWelcomes().catch(() => [])) {
         refreshConversation(id).then(() => retryUndecoded(id)).catch(() => {});
       }
       if (state.activeId === c.id) renderHeader();
@@ -2006,13 +2030,13 @@ function connect() {
   });
   on('conversation.created', async ({ conversation_id: id }) => {
     // An MLS conversation arrives with a Welcome for this device; join before showing it.
-    if (state.mls) await Mls.drainWelcomes().catch(() => []);
+    if (state.mls) await drainWelcomes().catch(() => []);
     await refreshConversation(id);
     retryUndecoded(id);
   });
   on('mls.welcome', async () => {
     if (!state.mls) return;
-    const joined = await Mls.drainWelcomes().catch(() => []);
+    const joined = await drainWelcomes().catch(() => []);
     for (const { conversation_id: id } of joined) {
       await refreshConversation(id);
       retryUndecoded(id);
@@ -2071,7 +2095,7 @@ function connect() {
 
 async function catchUpDevices() {
   if (!state.mls) return;
-  const joined = await Mls.drainWelcomes().catch(() => []);
+  const joined = await drainWelcomes().catch(() => []);
   for (const { conversation_id: id } of joined) {
     await refreshConversation(id);
     retryUndecoded(id);
@@ -3665,7 +3689,7 @@ function wire() {
   Transfers.init(me, state.identity);
   try { state.folder = localStorage.getItem(`ams.folder.${me.id}`) || 'all'; } catch { /* storage unavailable */ }
   Folders.init(state.identity, renderList).catch((e) => console.warn('folders unavailable', e));
-  if (state.mls) await Mls.drainWelcomes().catch(() => []);
+  if (state.mls) await drainWelcomes().catch(() => []);
   if (state.mls) await applySync().catch(() => {});
   await Promise.all([loadConversations().catch((e) => toast(e.message)), loadCommunities().catch(() => {}), refreshEntropy(), refreshPresence()]);
   connect();
