@@ -59,7 +59,8 @@ final class CurlTransport implements Transport
             CURLOPT_PROXY => '',
             CURLOPT_NOPROXY => '*',
             // Connect to the checked address; TLS still verifies the certificate for the name.
-            CURLOPT_RESOLVE => [trim($host, '[]') . ":{$port}:{$pinned}"],
+            // A literal address needs no lookup; it was checked above as it is.
+            CURLOPT_RESOLVE => filter_var(trim($host, '[]'), FILTER_VALIDATE_IP) !== false ? [] : ["{$host}:{$port}:{$pinned}"],
             CURLOPT_USERAGENT => 'AMS/2.0 federation (+https://github.com/bakill3/AMS)',
         ]);
         $out = curl_exec($handle);
