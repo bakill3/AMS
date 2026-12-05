@@ -95,8 +95,24 @@ that is already stored.
 ### 6. Own read marker revealed the author (fixed)
 
 Right after posting sealed row N, the client marked "read up to N" with its session.
-It now waits a random 3 to 20 seconds. Still open: typing notices and the first
-delivery-key registration of an epoch carry the session (SECURITY.md says so).
+It now waits a random 3 to 20 seconds.
+
+Two other session-carrying requests sat next to sealed posts.
+
+- The delivery key of an epoch was registered by whoever sent first, right before the
+  post. Moving the registration to the sealed path is not safe: a key is checked by
+  nothing but membership, so an unauthenticated registration would let anyone fill the
+  epoch's candidates (finding 12). Instead the member who makes a commit now registers
+  the new epoch's key right after it (`sealAfterCommit` in `public/assets/app.js`). The
+  commit already names its author to the server, so this tells it nothing new. The
+  sender still registers before posting when the committer's registration did not
+  arrive (closed tab, failed request, a commit made by an older client) or when a wrong
+  key was registered first; then that registration still links the sender to the post.
+- Typing notices are sent with the session and relayed to members with the user id.
+  Not fixed: members need to know who is typing, so a sealed version would have to be
+  an MLS message the server relays without storing, which does not exist yet. A
+  notice followed within seconds by a sealed post still points at its author.
+  SECURITY.md says so.
 
 ### 7. The server binds conversations to groups (open)
 
