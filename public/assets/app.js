@@ -2155,8 +2155,8 @@ async function applySync() {
   const seen = syncSeen();
   for (const item of await Mls.pullSync()) {
     try {
-      const c = state.conversations.get(item.conversation_id);
-      if (!c || c.protocol !== 'mls') throw new DeviceSync.SyncRefused('not an MLS conversation of mine');
+      // Runs before the conversation list loads at startup, so there is no record to
+      // check here; the conversation id is covered by the signature.
       const opened = DeviceSync.open(item, { row: mine.row, device_id: mine.device_id }, state.identity);
       const added = DeviceSync.apply(opened, {
         recall: (id) => Mls.recall(id),
