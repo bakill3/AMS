@@ -38,6 +38,12 @@ final class Federation
     public const DOC_FETCHES_PER_HOST = 20;
     public const FIRST_CONTACTS_PER_ADDRESS = 30;
     public const FETCH_WINDOW = 600;
+    /**
+     * User lookups one peer may make per minute. A lookup returns keys and device labels,
+     * so without a limit a peer could walk the user list. Each account on a peer may look
+     * up 30 addresses a minute at its own server, so this allows a few busy accounts.
+     */
+    public const USER_LOOKUPS_PER_PEER = 120;
 
     private readonly RateLimiter $limiter;
 
@@ -352,11 +358,15 @@ final class Federation
     /**
      * What this server tells a peer about one of its users: keys, active devices, the
      * head, the entries that bind those keys, and a consistency proof from `since`.
+     * `$peer` is the authenticated host asking; its lookups are counted, misses included.
      *
      * @return array<string, mixed>
      */
-    public function describeUser(string $username, int $since): array
+    public function describeUser(string $username, int $since, ?string $peer = null): array
     {
+        if ($peer !== null && !$this->limiter->attempt("fed-user:{$peer}", self::USER_LOOKUPS_PER_PEER, 60)) {
+            throw new HttpError(429, 'Too many user lookups from this server; try again in a minute.');
+        }
         $user = $this->users->findByUsername($username) ?? throw new HttpError(404, 'No such user here.');
         $head = $this->log->head();
         if ($since < 0 || $since > $head['tree_size']) {

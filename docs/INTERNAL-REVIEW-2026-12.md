@@ -178,9 +178,13 @@ connects from. Unit tests cover spoofed, chained, IPv6 and malformed entries.
 
 ### Informational
 
-Peers can fetch any user's device labels without a rate limit. The development
-`docker-compose.yml` enables plain-HTTP federation, so first-contact key pinning there
-can be intercepted.
+Peers could fetch any user's device labels without a rate limit. Fixed: user lookups
+are limited to 120 a minute per peer, misses included (integration test). Labels are
+still served to peers, which show them to their users next to a person's devices.
+
+The development `docker-compose.yml` enables plain-HTTP federation, so first-contact
+key pinning there can be intercepted. It now says so next to the setting, and that the
+setting must be off for any deployment that federates with real servers.
 
 ### Not confirmed
 

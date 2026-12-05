@@ -71,8 +71,8 @@ final class FederationTest extends IntegrationTestCase
             if ($path === '/.well-known/ams') {
                 $out = $target->document();
             } elseif (preg_match('#^/api/federation/users/([^/]+)$#', $path, $m) === 1) {
-                $target->authenticate(new Request($method, $path, $query, [], $server, $body));
-                $out = $target->describeUser(rawurldecode($m[1]), (int) ($query['since'] ?? 0));
+                $peer = $target->authenticate(new Request($method, $path, $query, [], $server, $body));
+                $out = $target->describeUser(rawurldecode($m[1]), (int) ($query['since'] ?? 0), $peer);
             } else {
                 return ['status' => 404, 'body' => '{}'];
             }
@@ -227,5 +227,20 @@ final class FederationTest extends IntegrationTestCase
                 // expected
             }
         }
+    }
+
+    public function testAPeerCannotListUsersAndTheirDeviceLabelsWithoutLimit(): void
+    {
+        $alice = $this->makeUser('alice');
+        $this->addDevice($alice);
+        $b = $this->server('b.test');
+        $this->appWithDatabase()->redis()->del('ams:rl:fed-user:c.test', 'ams:rl:fed-user:d.test');
+
+        for ($i = 0; $i < Federation::USER_LOOKUPS_PER_PEER; $i++) {
+            self::assertSame('phone', $b->describeUser($alice['username'], 0, 'c.test')['devices'][0]['label']);
+        }
+        $this->assertHttpError(429, fn () => $b->describeUser($alice['username'], 0, 'c.test'), 'the next lookup from the same peer');
+        $this->assertHttpError(429, fn () => $b->describeUser('nobody_at_all', 0, 'c.test'), 'misses count too, or names could be probed');
+        self::assertSame($alice['username'], $b->describeUser($alice['username'], 0, 'd.test')['user']['username'], 'another peer is not affected');
     }
 }
