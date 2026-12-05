@@ -33,7 +33,7 @@ export class SyncRefused extends Error {
 const legacyLayout = (inner) => {
   try { return typeof JSON.parse(new TextDecoder().decode(inner))?.conversation_id === 'number'; } catch { return false; }
 };
-const sameDevice =(a, b) => !!a && !!b && a.row === b.row && a.device_id === b.device_id;
+const sameDevice = (a, b) => !!a && !!b && a.row === b.row && a.device_id === b.device_id;
 
 /**
  * Seal and sign one conversation's kept history for another device of this account.
