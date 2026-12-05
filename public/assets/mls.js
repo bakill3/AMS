@@ -353,7 +353,7 @@ export async function migrate(c) {
     });
     client.mergePendingCommit(groupId);
     persist();
-    return result;
+    return { ...result, made_group: groupId }; // the caller pins it to the conversation
   } catch (e) {
     try { client.clearPendingCommit(groupId); } catch { /* nothing pending */ }
     throw e;

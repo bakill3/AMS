@@ -12,6 +12,7 @@ import * as Scheduled from './scheduled.js';
 import * as Transfers from './transfers.js';
 import * as Backup from './backup.js';
 import * as DeviceSync from './device-sync.js';
+import * as GroupPins from './group-pins.js';
 import * as Crdt from './crdt.js';
 import * as Folders from './folders.js';
 import * as Model from './thread-model.js';
@@ -468,8 +469,45 @@ function withRemoteMembers(c) {
   return { ...c, members: [...local, ...remote] };
 }
 
+// The MLS group a conversation runs on is pinned on this device (group-pins.js). A
+// record that names another group without a verified re-keying is refused: its group id
+// is dropped, so nothing is decrypted or sent with it, and the problem is shown.
+const groupPinsKey = () => `ams.mls.${me.id}.pins`;
+const groupRefusals = new Map();
+function checkGroupPin(c) {
+  const mine = state.mls ? Mls.deviceInfo() : null;
+  if (c.protocol !== 'mls' || !c.group_id || !mine) return c;
+  let pins;
+  try { pins = GroupPins.parse(localStorage.getItem(groupPinsKey()), mine.device_id); } catch { pins = GroupPins.empty(mine.device_id); }
+  const verdict = GroupPins.judge(pins, c.id, c.group_id, {
+    holds: (g) => Mls.haveGroup({ group_id: g }),
+    membersOf: (g) => { try { return Mls.membersOf({ group_id: g }); } catch { return null; } },
+  });
+  if (verdict.ok) {
+    if (verdict.changed) { try { localStorage.setItem(groupPinsKey(), JSON.stringify(pins)); } catch { /* checked again next load */ } }
+    groupRefusals.delete(c.id);
+    return { ...c, groupProblem: null };
+  }
+  if (groupRefusals.get(c.id) !== verdict.problem) {
+    groupRefusals.set(c.id, verdict.problem);
+    console.warn('AMS: refused MLS group', c.id, c.group_id, verdict.problem);
+    toast(`${nameOf(c)}: ${verdict.problem}`);
+  }
+  return { ...c, group_id: null, groupProblem: verdict.problem };
+}
+
+// A group this device just created for a conversation (re-keying) is pinned directly.
+function pinOwnGroup(conversationId, groupId) {
+  const mine = Mls.deviceInfo();
+  if (!mine || !groupId) return;
+  try {
+    const pins = GroupPins.parse(localStorage.getItem(groupPinsKey()), mine.device_id);
+    localStorage.setItem(groupPinsKey(), JSON.stringify(GroupPins.pin(pins, conversationId, groupId)));
+  } catch { /* storage unavailable: judged as a migration on the next load */ }
+}
+
 function upsert(c) {
-  c = withRemoteMembers(c);
+  c = checkGroupPin(withRemoteMembers(c));
   rememberMembers(c);
   const existing = state.conversations.get(c.id);
   // The server counts every row as unread, cover rows included; this client knows
@@ -586,6 +624,7 @@ async function rotate(c, addUsers = []) {
     if (c.stale_devices?.length) {
       ({ conversation } = await Mls.commitMembership(c, { removeDevices: c.stale_devices }));
       upsert(conversation);
+      conversation = state.conversations.get(c.id); // as checked against the group pin
     }
     if (addUsers.length || !c.stale_devices?.length) {
       ({ conversation } = await Mls.commitMembership(conversation, { add: addUsers.map((u) => u.username) }));
@@ -785,7 +824,7 @@ function renderHeader() {
   els.keyChip.className = `key-chip ${mls ? 'mls' : info?.source === NOISE ? 'noise' : 'local'}`;
   els.keyChip.replaceChildren(
     icon(mls ? 'shield' : info?.source === NOISE ? 'cloud' : 'key'),
-    h('span', { class: 'fp-short' }, mls ? (state.mls && Mls.haveGroup(c) ? `${Mls.membersOf(c).length} leaves` : 'no group') : key ? fpFormat(C.fingerprint(key)).slice(0, 9) : 'locked'),
+    h('span', { class: 'fp-short' }, mls ? (state.mls && Mls.haveGroup(c) ? `${Mls.membersOf(c).length} leaves` : c.groupProblem ? 'group refused' : 'no group') : key ? fpFormat(C.fingerprint(key)).slice(0, 9) : 'locked'),
     h('span', { class: 'proto-tag' }, mls ? 'MLS' : 'v3'),
     h('span', { class: 'epoch-tag' }, `e${c.current_epoch}`));
   // A channel is for reading, not for ringing everyone in a community.
@@ -1532,10 +1571,13 @@ async function send(retried = false) {
  * suite the policy has deprecated.
  */
 async function rekey(c) {
-  const { conversation } = await Mls.migrate(c);
+  const { conversation, made_group: made } = await Mls.migrate(c);
+  pinOwnGroup(c.id, made);
   upsert(conversation);
-  await ensureSealed(conversation).catch(() => {});
-  return current()?.id === conversation.id ? current() : conversation;
+  const checked = state.conversations.get(conversation.id);
+  if (checked.groupProblem) throw new Error(checked.groupProblem);
+  await ensureSealed(checked).catch(() => {});
+  return checked;
 }
 
 /**
@@ -1545,6 +1587,7 @@ async function rekey(c) {
  */
 async function transmit(c, payload) {
   if (c.protocol === 'mls') {
+    if (c.groupProblem) throw new Error(c.groupProblem);
     // A device just added to the group can see the conversation (and history synced from
     // another of its owner's devices) before it has processed its Welcome. Pick the
     // Welcome up now rather than refuse the message.
@@ -2063,6 +2106,7 @@ async function welcomeOwnDevice(device) {
     if (c.protocol !== 'mls' || !Mls.haveGroup(c)) continue;
     const fresh = await api(`/api/conversations/${c.id}`).then((r) => r.conversation).catch(() => null);
     if (!fresh || fresh.devices?.some((d) => d.id === device.id)) continue;
+    if (fresh.group_id !== c.group_id) continue; // not the group pinned for it; upsert judges the record
     try {
       const { conversation } = await Mls.addOwnDevice(fresh, device.id);
       upsert(conversation);
@@ -2811,10 +2855,10 @@ const postingLocked = (c) => !!c?.broadcast && !isChannelAdmin(c, me.username);
 
 /** Members read a channel; the composer is shut for them. */
 function renderComposerLock(c) {
-  const locked = postingLocked(c);
+  const locked = postingLocked(c) || !!c.groupProblem;
   els.composer.classList.toggle('locked', locked);
   els.input.disabled = locked;
-  els.input.placeholder = locked ? 'Only the community\'s owner and admins post in this channel.' : 'Write an end-to-end encrypted message…';
+  els.input.placeholder = c.groupProblem ?? (locked ? 'Only the community\'s owner and admins post in this channel.' : 'Write an end-to-end encrypted message…');
   if (locked) els.send.disabled = true;
 }
 
