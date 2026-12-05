@@ -31,6 +31,24 @@ fn olm_err<E: std::fmt::Display>(e: E) -> Error {
     Error::Olm(e.to_string())
 }
 
+/// Refuse a message that is not byte-for-byte the encoding of what it decoded to.
+///
+/// vodozemac checks the MAC (and Megolm's signature) over a re-encoding of the parsed
+/// protobuf fields, not over the bytes received. Protobuf decoding skips unknown
+/// fields and reads a missing field as zero, so a bit flip that turns a field's tag
+/// into an unknown one, where that field held zero (chain index 0, message index 0),
+/// decodes to the same message and is accepted. The plaintext is unchanged, but the
+/// same message then has many encodings. vodozemac encodes canonically and its base64
+/// (standard alphabet, no padding, strict trailing bits) has one form per byte string,
+/// so comparing the re-encoded base64 to the input compares the bytes.
+fn canonical<T>(input: &str, message: T, encode: impl Fn(&T) -> String) -> Result<T> {
+    if encode(&message) == input {
+        Ok(message)
+    } else {
+        Err(Error::Input("message is not canonically encoded".into()))
+    }
+}
+
 /// One device's long-term Olm identity plus its pool of one-time keys.
 pub struct OlmAccount {
     inner: Account,
@@ -52,8 +70,8 @@ pub struct OlmCiphertext {
 impl OlmCiphertext {
     fn parse(&self) -> Result<OlmMessage> {
         Ok(match self.kind {
-            0 => OlmMessage::PreKey(PreKeyMessage::from_base64(&self.body).map_err(olm_err)?),
-            1 => OlmMessage::Normal(Message::from_base64(&self.body).map_err(olm_err)?),
+            0 => OlmMessage::PreKey(canonical(&self.body, PreKeyMessage::from_base64(&self.body).map_err(olm_err)?, PreKeyMessage::to_base64)?),
+            1 => OlmMessage::Normal(canonical(&self.body, Message::from_base64(&self.body).map_err(olm_err)?, Message::to_base64)?),
             _ => return Err(Error::Input("message kind must be 0 or 1".into())),
         })
     }
@@ -125,6 +143,7 @@ impl OlmAccount {
     /// the new session with the decrypted first message.
     pub fn create_inbound_session(&mut self, their_identity_key: &str, prekey_message: &str) -> Result<(OlmSession, Vec<u8>)> {
         let prekey = PreKeyMessage::from_base64(prekey_message).map_err(|e| Error::Input(format!("prekey message: {e}")))?;
+        let prekey = canonical(prekey_message, prekey, PreKeyMessage::to_base64)?;
         let result = self
             .inner
             .create_inbound_session(OlmConfig::version_1(), curve(their_identity_key)?, &prekey)
@@ -255,6 +274,7 @@ impl InboundGroup {
 
     pub fn decrypt(&mut self, message: &str) -> Result<GroupPlaintext> {
         let msg = MegolmMessage::from_base64(message).map_err(|e| Error::Input(e.to_string()))?;
+        let msg = canonical(message, msg, MegolmMessage::to_base64)?;
         let out = self.inner.decrypt(&msg).map_err(olm_err)?;
         Ok(GroupPlaintext { plaintext: out.plaintext, index: out.message_index })
     }

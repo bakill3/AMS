@@ -63,6 +63,12 @@ fn main() {
         let bob = &others[0];
         let payload = vec![7u8; 1024];
         row(format!("MLS encrypt 1 KiB in a group of {n}"), time_ms(51, || { alice.encrypt(&tag, &payload).unwrap(); }), "ms");
+        // The parts of a send that are not MLS itself: reading the group's state (epoch()
+        // does nothing else) and the whole-client snapshot the browser saves after every
+        // encrypt and decrypt.
+        row(format!("MLS read group state (epoch), group of {n}"), time_ms(51, || { alice.epoch(&tag).unwrap(); }), "ms");
+        row(format!("MLS whole-client snapshot, group of {n}"), time_ms(21, || { alice.snapshot().unwrap(); }), "ms");
+        row(format!("MLS encrypt 1 KiB + snapshot (browser send), group of {n}"), time_ms(21, || { alice.encrypt(&tag, &payload).unwrap(); alice.snapshot().unwrap(); }), "ms");
         // Only the receiver's processing is timed; each sample needs a fresh message.
         row(format!("MLS decrypt 1 KiB in a group of {n}"), median((0..51).map(|_| {
             let m = alice.encrypt(&tag, &payload).unwrap();

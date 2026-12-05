@@ -176,6 +176,7 @@ $perSender = intdiv($messages, $senders);
 $left = array_fill(0, $senders, $perSender);
 $started = [];
 $lat = [];
+$first = [];
 $failed = 0;
 $launch = static function (int $i) use (&$pool, $base, $mh, &$started): void {
     $p = &$pool[$i];
@@ -199,6 +200,7 @@ do {
             $failed++;
         }
         $i = (int) curl_getinfo($ch, CURLINFO_PRIVATE);
+        $first[$i] ??= end($lat);
         curl_multi_remove_handle($mh, $ch);
         curl_close($ch);
         if ($left[$i]-- > 0) {
@@ -212,6 +214,16 @@ do {
 } while ($running);
 $elapsed = (hrtime(true) - $t0) / 1e9;
 $result['send_concurrent'] = ['requests' => count($lat), 'in_flight' => $senders, 'failed' => $failed, 'per_second' => round(count($lat) / $elapsed, 1)] + summary($lat);
+// The shape of the tail tells its causes apart. Requests that waited for a web worker to
+// exist (Apache prefork starts 5 and spawns 1, 2, 4, 8 more per second) cluster near
+// whole seconds and are mostly each sender's first request, sent while the proxy opened
+// its upstream connections; lock or disk stalls fall anywhere and hit any request.
+sort($lat);
+$result['send_concurrent'] += [
+    'over_1s' => count(array_filter($lat, static fn (float $ms): bool => $ms > 1000)),
+    'slowest_ms' => implode(' ', array_map(static fn (float $ms): string => (string) round($ms), array_slice(array_reverse($lat), 0, 12))),
+    'first_per_sender_max_ms' => round($first === [] ? 0 : max($first), 1),
+];
 
 // 3. The receiver holds many open streams; one message must reach every one of them.
 fwrite(STDERR, "opening {$streams} streams\n");

@@ -12,6 +12,7 @@ use openmls_rust_crypto::OpenMlsRustCrypto;
 use openmls_traits::OpenMlsProvider;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::{Mutex, MutexGuard};
 use tls_codec::{Deserialize as TlsDeserialize, Serialize as TlsSerialize};
 
 // Hybrid post-quantum key establishment: ML-KEM-768 combined with X25519 (the X-Wing
@@ -112,6 +113,54 @@ pub struct MlsClient {
     provider: OpenMlsRustCrypto,
     identity: Vec<u8>,
     signer: SignatureKeyPair,
+    /// Groups already read from the key store, by group id. Reading one parses its
+    /// whole ratchet tree and secret tree, which grows with the group and used to be
+    /// most of the cost of every encrypt and decrypt. The key store stays the source
+    /// of truth: OpenMLS writes each change (a ratchet step, a deleted secret, a new
+    /// epoch) to it before the call returns, so `snapshot()` sees exactly what it saw
+    /// before this cache existed. See `Checkout` for how errors are handled. Nothing
+    /// else replaces a group in the store: OpenMLS refuses to create or join a group
+    /// under an id the store already holds (`GroupAlreadyExists`).
+    groups: Mutex<HashMap<Vec<u8>, MlsGroup>>,
+}
+
+/// One call's hold on a cached group. It keeps the cache locked for the length of
+/// the call, so two calls never work on two copies of the same group. `keep()` marks
+/// the call as successful; if the guard is dropped without it (the call returned
+/// early with an error) the group is evicted, and the next call reads it again from
+/// the key store, which is how every call worked before the cache: whatever OpenMLS
+/// changed in memory before failing is never reused. Hold at most one at a time.
+struct Checkout<'a> {
+    cache: MutexGuard<'a, HashMap<Vec<u8>, MlsGroup>>,
+    key: Vec<u8>,
+    keep: bool,
+}
+
+impl Checkout<'_> {
+    fn keep(&mut self) {
+        self.keep = true;
+    }
+}
+
+impl std::ops::Deref for Checkout<'_> {
+    type Target = MlsGroup;
+    fn deref(&self) -> &MlsGroup {
+        self.cache.get(&self.key).expect("a checked-out group stays cached until the guard drops")
+    }
+}
+
+impl std::ops::DerefMut for Checkout<'_> {
+    fn deref_mut(&mut self) -> &mut MlsGroup {
+        self.cache.get_mut(&self.key).expect("a checked-out group stays cached until the guard drops")
+    }
+}
+
+impl Drop for Checkout<'_> {
+    fn drop(&mut self) {
+        if !self.keep {
+            self.cache.remove(&self.key);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -172,7 +221,7 @@ impl MlsClient {
         let provider = OpenMlsRustCrypto::default();
         let signer = SignatureKeyPair::new(CIPHERSUITE.signature_algorithm()).map_err(mls)?;
         signer.store(provider.storage()).map_err(mls)?;
-        Ok(MlsClient { provider, identity: identity.as_bytes().to_vec(), signer })
+        Ok(MlsClient { provider, identity: identity.as_bytes().to_vec(), signer, groups: Mutex::default() })
     }
 
     fn credential(&self) -> CredentialWithKey {
@@ -221,10 +270,18 @@ impl MlsClient {
         Ok(())
     }
 
-    fn group(&self, group_id: &str) -> Result<MlsGroup> {
-        MlsGroup::load(self.provider.storage(), &GroupId::from_slice(group_id.as_bytes()))
-            .map_err(mls)?
-            .ok_or_else(|| Error::Input(format!("not in group {group_id}")))
+    /// The group from the cache, or read from the key store on first use (or after a
+    /// failed call). Call `keep()` on the result once the operation has succeeded.
+    fn group(&self, group_id: &str) -> Result<Checkout<'_>> {
+        let key = group_id.as_bytes().to_vec();
+        let mut cache = self.groups.lock().map_err(|_| Error::Mls("group cache poisoned".into()))?;
+        if !cache.contains_key(&key) {
+            let group = MlsGroup::load(self.provider.storage(), &GroupId::from_slice(&key))
+                .map_err(mls)?
+                .ok_or_else(|| Error::Input(format!("not in group {group_id}")))?;
+            cache.insert(key.clone(), group);
+        }
+        Ok(Checkout { cache, key, keep: false })
     }
 
     /// Which ciphersuite a serialised KeyPackage was made for. Packages published
@@ -262,6 +319,7 @@ impl MlsClient {
             packages.push(kp.validate(self.provider.crypto(), ProtocolVersion::Mls10).map_err(mls)?);
         }
         let (commit, welcome, _) = group.add_members(&self.provider, &self.signer, &packages).map_err(mls)?;
+        group.keep();
         Ok(CommitOut {
             commit: b64(&commit.tls_serialize_detached().map_err(mls)?),
             welcome: Some(b64(&welcome.tls_serialize_detached().map_err(mls)?)),
@@ -273,6 +331,7 @@ impl MlsClient {
         let mut group = self.group(group_id)?;
         let idx: Vec<LeafNodeIndex> = leaf_indexes.iter().copied().map(LeafNodeIndex::new).collect();
         let (commit, welcome, _) = group.remove_members(&self.provider, &self.signer, &idx).map_err(mls)?;
+        group.keep();
         Ok(CommitOut {
             commit: b64(&commit.tls_serialize_detached().map_err(mls)?),
             welcome: welcome.map(|w| w.tls_serialize_detached().map(|b| b64(&b))).transpose().map_err(mls)?,
@@ -286,6 +345,7 @@ impl MlsClient {
         let bundle = group
             .self_update(&self.provider, &self.signer, LeafNodeParameters::default())
             .map_err(mls)?;
+        group.keep();
         let commit = bundle.commit().tls_serialize_detached().map_err(mls)?;
         Ok(CommitOut { commit: b64(&commit), welcome: None })
     }
@@ -293,6 +353,7 @@ impl MlsClient {
     pub fn merge_pending_commit(&self, group_id: &str) -> Result<()> {
         let mut group = self.group(group_id)?;
         group.merge_pending_commit(&self.provider).map_err(mls)?;
+        group.keep();
         Ok(())
     }
 
@@ -300,6 +361,7 @@ impl MlsClient {
     pub fn clear_pending_commit(&self, group_id: &str) -> Result<()> {
         let mut group = self.group(group_id)?;
         group.clear_pending_commit(self.provider.storage()).map_err(mls)?;
+        group.keep();
         Ok(())
     }
 
@@ -314,6 +376,7 @@ impl MlsClient {
     pub fn encrypt(&self, group_id: &str, plaintext: &[u8]) -> Result<String> {
         let mut group = self.group(group_id)?;
         let out = group.create_message(&self.provider, &self.signer, plaintext).map_err(mls)?;
+        group.keep();
         Ok(b64(&out.tls_serialize_detached().map_err(mls)?))
     }
 
@@ -353,6 +416,7 @@ impl MlsClient {
         let application = protocol.content_type() == ContentType::Application;
         let unchanged = |kind: &str| Processed { kind: kind.into(), sender: None, plaintext: None, epoch: current, refused: Vec::new() };
         if ours && at > current {
+            group.keep(); // not touched
             return Ok(unchanged("ahead"));
         }
         let processed = match group.process_message(&self.provider, protocol) {
@@ -388,21 +452,29 @@ impl MlsClient {
                 ("own-commit", None)
             }
         };
+        group.keep();
         Ok(Processed { kind: kind.into(), sender, plaintext, epoch: group.epoch().as_u64().max(epoch), refused: Vec::new() })
     }
 
+    // The readers below change nothing, so they keep the group cached whatever happens.
+
     pub fn epoch(&self, group_id: &str) -> Result<u64> {
-        Ok(self.group(group_id)?.epoch().as_u64())
+        let mut group = self.group(group_id)?;
+        group.keep();
+        Ok(group.epoch().as_u64())
     }
 
     /// The ciphersuite a group was created with; older groups keep theirs.
     pub fn group_ciphersuite(&self, group_id: &str) -> Result<String> {
-        Ok(format!("{:?}", self.group(group_id)?.ciphersuite()))
+        let mut group = self.group(group_id)?;
+        group.keep();
+        Ok(format!("{:?}", group.ciphersuite()))
     }
 
     /// `[{index, identity, signatureKey}]` for the group's current members.
     pub fn members(&self, group_id: &str) -> Result<Vec<Member>> {
-        let group = self.group(group_id)?;
+        let mut group = self.group(group_id)?;
+        group.keep();
         let list: Vec<Member> = group
             .members()
             .map(|m| Member {
@@ -418,7 +490,8 @@ impl MlsClient {
 
     /// Exported secret for this epoch, for example to key attachments.
     pub fn export_secret(&self, group_id: &str, label: &str, length: usize) -> Result<Vec<u8>> {
-        let group = self.group(group_id)?;
+        let mut group = self.group(group_id)?;
+        group.keep();
         group.export_secret(self.provider.crypto(), label, &[], length).map_err(mls)
     }
 
@@ -441,7 +514,7 @@ impl MlsClient {
             }
         }
         let signer: SignatureKeyPair = serde_json::from_slice(&snap.signer).map_err(mls)?;
-        Ok(MlsClient { provider, identity: snap.identity, signer })
+        Ok(MlsClient { provider, identity: snap.identity, signer, groups: Mutex::default() })
     }
 }
 

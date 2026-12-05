@@ -248,6 +248,39 @@ proptest! {
     }
 }
 
+/// Flip bits in one byte of a base64 message and re-encode it.
+fn flip_b64(b64: &str, at: usize, mask: u8) -> String {
+    let mut bytes = STANDARD_NO_PAD.decode(b64).unwrap();
+    bytes[at] ^= mask;
+    STANDARD_NO_PAD.encode(bytes)
+}
+
+// The cases behind olm_round_trips_and_rejects_damage failing now and then in CI.
+// vodozemac checks the MAC over a re-encoding of the parsed fields, so turning the
+// tag of a field that holds zero into an unknown tag decoded to the same message and
+// was accepted. The core now refuses non-canonical encodings.
+#[test]
+fn rewriting_a_zero_field_into_an_unknown_one_is_rejected() {
+    // Olm normal message: version, then the ratchet key (tag 0x0A, length 0x20, 32
+    // bytes), then the chain index tag 0x10 at byte 35. The first message after the
+    // handshake opens a new chain, so its index is 0. 0x10 ^ 0x20 = 0x30 is field 6.
+    let (mut a, mut b) = olm_pair();
+    let msg = a.encrypt(&[0u8; 64]).unwrap();
+    assert_eq!(STANDARD_NO_PAD.decode(&msg.body).unwrap()[35], 0x10);
+    let forged = OlmCiphertext { kind: msg.kind, body: flip_b64(&msg.body, 35, 0x20) };
+    assert!(b.decrypt(&forged).is_err());
+    assert_eq!(b.decrypt(&msg).unwrap(), vec![0u8; 64]);
+
+    // Megolm: version, then the message index tag 0x08 at byte 1; the first message
+    // has index 0. 0x08 ^ 0x10 = 0x18 is field 3.
+    let mut out = OutboundGroupSession::new();
+    let mut inbound = InboundGroup::new(&out.session_key()).unwrap();
+    let ct = out.encrypt(b"hello");
+    assert_eq!(STANDARD_NO_PAD.decode(&ct).unwrap()[1], 0x08);
+    assert!(inbound.decrypt(&flip_b64(&ct, 1, 0x10)).is_err());
+    assert_eq!(inbound.decrypt(&ct).unwrap().plaintext, b"hello");
+}
+
 // MLS state survives a snapshot: a restored client keeps decrypting where it left off.
 proptest! {
     #![proptest_config(cases(24))]

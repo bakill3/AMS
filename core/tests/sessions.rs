@@ -189,6 +189,55 @@ fn mls_group_lifecycle() {
     assert_eq!(carol.process(gid, &ct, &all).unwrap().plaintext.unwrap(), b"from restored state");
 }
 
+/// The client keeps groups in memory between calls. The key store must still hold
+/// every change by the time a call returns, or a snapshot taken then would bring back
+/// used message keys (and a restored client could encrypt under a generation it had
+/// already used, or decrypt a message twice).
+#[test]
+fn mls_snapshots_see_every_change_made_through_cached_groups() {
+    let alice = MlsClient::new("alice/a").unwrap();
+    let bob = MlsClient::new("bob/b").unwrap();
+    let gid = "cached";
+    alice.create_group(gid).unwrap();
+    let out = alice.add_members(gid, &[bob.key_package().unwrap()]).unwrap();
+    alice.merge_pending_commit(gid).unwrap();
+    bob.join_from_welcome(out.welcome.as_deref().unwrap()).unwrap();
+
+    // Sender: three messages through the cached group, then a restored copy sends a
+    // fourth. Bob accepts all four only if the copy continued the ratchet.
+    let sent: Vec<String> = (0..3).map(|i| alice.encrypt(gid, format!("m{i}").as_bytes()).unwrap()).collect();
+    let restored = MlsClient::from_snapshot(&alice.snapshot().unwrap()).unwrap();
+    let fourth = restored.encrypt(gid, b"m3").unwrap();
+
+    // Receiver: the first message through the cached group, then a restored copy must
+    // refuse it (its key is gone from the store) and read the rest.
+    assert_eq!(bob.process(gid, &sent[0], &[]).unwrap().plaintext.unwrap(), b"m0");
+    let bob2 = MlsClient::from_snapshot(&bob.snapshot().unwrap()).unwrap();
+    assert!(bob2.process(gid, &sent[0], &[]).is_err(), "a used message key came back from the snapshot");
+    assert_eq!(bob2.process(gid, &sent[1], &[]).unwrap().plaintext.unwrap(), b"m1");
+
+    // A failed call drops the cached copy; the next call reads the store and goes on.
+    assert!(bob.process(gid, "not even base64!", &[]).is_err());
+    assert!(bob.process(gid, &out.commit, &[]).is_err(), "an old commit is refused");
+    assert_eq!(bob.process(gid, &sent[1], &[]).unwrap().plaintext.unwrap(), b"m1");
+    assert_eq!(bob.process(gid, &sent[2], &[]).unwrap().plaintext.unwrap(), b"m2");
+    assert_eq!(bob.process(gid, &fourth, &[]).unwrap().plaintext.unwrap(), b"m3");
+
+    // A commit moves the cached group and the store together.
+    let upd = bob.self_update(gid).unwrap();
+    bob.merge_pending_commit(gid).unwrap();
+    assert_eq!(alice.process(gid, &upd.commit, &[alice.leaf(), bob.leaf()]).unwrap().kind, "commit");
+    let alice2 = MlsClient::from_snapshot(&alice.snapshot().unwrap()).unwrap();
+    assert_eq!(alice2.epoch(gid).unwrap(), 2);
+    assert_eq!(alice2.export_secret(gid, "t", 32).unwrap(), bob.export_secret(gid, "t", 32).unwrap());
+
+    // Nothing can replace a group behind the cache's back: creating one under an id
+    // the client already holds is refused, and the cached group is unchanged.
+    assert!(alice.create_group(gid).is_err());
+    assert_eq!(alice.epoch(gid).unwrap(), 2);
+    assert_eq!(alice.members(gid).unwrap().len(), 2);
+}
+
 #[test]
 fn mls_rejects_commit_from_a_non_member() {
     let alice = MlsClient::new("alice@ams").unwrap();
