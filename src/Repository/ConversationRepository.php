@@ -532,6 +532,33 @@ final class ConversationRepository
         return array_values(array_map(static fn (array $r) => ['id' => (int) $r['id'], 'user_id' => (int) $r['user_id'], 'device_id' => (string) $r['device_id']], $stmt->fetchAll()));
     }
 
+    /**
+     * Every local device that has been in the tree, with the epochs it was there for
+     * (from joined_epoch up to, not including, removed_epoch) and what its owner signed
+     * when registering it. Clients check each leaf a commit adds against this and the
+     * transparency log before merging; see public/assets/admission.js.
+     *
+     * @return list<array{user_id: int, device_id: string, mls_signature_public: string, registration_signature: string, joined_epoch: int, removed_epoch: ?int}>
+     */
+    public function deviceLedger(int $conversationId): array
+    {
+        $stmt = $this->pdo->prepare(
+            'SELECT d.user_id, d.device_id, d.mls_signature_public, d.registration_signature, cd.joined_epoch, cd.removed_epoch
+             FROM conversation_devices cd JOIN devices d ON d.id = cd.device_id
+             WHERE cd.conversation_id = ? ORDER BY d.id'
+        );
+        $stmt->execute([$conversationId]);
+
+        return array_values(array_map(static fn (array $r) => [
+            'user_id' => (int) $r['user_id'],
+            'device_id' => (string) $r['device_id'],
+            'mls_signature_public' => base64_encode((string) $r['mls_signature_public']),
+            'registration_signature' => base64_encode((string) $r['registration_signature']),
+            'joined_epoch' => (int) $r['joined_epoch'],
+            'removed_epoch' => $r['removed_epoch'] === null ? null : (int) $r['removed_epoch'],
+        ], $stmt->fetchAll()));
+    }
+
     /** @return list<int> MLS conversation ids this device currently sits in */
     public function conversationsOfDevice(int $deviceRowId): array
     {

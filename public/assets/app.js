@@ -5,6 +5,7 @@ import * as Vault from './vault.js';
 import * as Passkeys from './passkeys.js';
 import { audit } from './transparency.js';
 import * as Mls from './mls.js';
+import * as Admission from './admission.js';
 import * as Cover from './cover.js';
 import * as Relay from './relay.js';
 import * as Calls from './calls.js';
@@ -51,6 +52,10 @@ const state = {
   lastTypingSent: 0,
   searchSeq: 0,
   trust: { ok: null, size: 0, problems: [], keys: new Map() },
+  // People on other servers, as their home server's log proved them on lookup: address -> {devices, at}.
+  remoteProofs: new Map(),
+  // Conversations holding a commit that was refused (see admission.js), with when they were last refreshed for it.
+  refused: new Map(),
   keyCache: new Map(),
   users: new Map(),
   decoded: new Map(),
@@ -293,6 +298,38 @@ function attributeMls(msg, username) {
   msg.sender_id = username === me.username ? me.id : (userIdByName(username) ?? msg.sender_id ?? null);
 }
 
+// Leaves an MLS commit may add or replace (internal review finding 2, see admission.js).
+function admissionOf(c) {
+  const log = state.trust.bound ? { keys: state.trust.keys, devices: state.trust.bound } : null;
+  const verify = (sig, statement, key) => C.verifyDetached(C.unb64(sig), C.utf8(statement), C.unb64(key));
+  return Admission.candidates(c, log, state.remoteProofs, verify);
+}
+const admittedAt = (c, epoch) => Admission.leavesAt(admissionOf(c).candidates, epoch);
+
+/** Look up remote members through this server, which checks their home server's log. */
+async function loadRemoteProofs(c, force = false) {
+  await Promise.all(Admission.remoteMembers(c).map(async ({ address }) => {
+    const known = state.remoteProofs.get(address);
+    if (known && !force && Date.now() - known.at < 10 * 60_000) return;
+    try {
+      const { devices } = await api(`/api/federation/lookup?address=${encodeURIComponent(address)}`);
+      state.remoteProofs.set(address, { devices: devices ?? [], at: Date.now() });
+    } catch { /* unreachable for now: its devices stay unadmitted */ }
+  }));
+}
+
+/**
+ * A commit was refused. The ledger, the log or a remote lookup may simply be older than the
+ * commit, so fetch all three again (at most every 15 seconds per conversation); the audit
+ * then retries the conversation. A commit still refused after that stays refused.
+ */
+function reviewRefused(c) {
+  const last = state.refused.get(c.id);
+  if (last && Date.now() - last < 15_000) return;
+  state.refused.set(c.id, Date.now());
+  loadRemoteProofs(c, true).then(() => refreshConversation(c.id)).catch(() => {});
+}
+
 function signKeyOf(userId) {
   const member = state.users.get(userId);
   if (member) return member.sign_public;
@@ -339,8 +376,21 @@ function decode(env) {
     } else if (env.kind !== 'message' && env.epoch - (c.v3_epochs || 0) < Mls.epochOf(c)) {
       // A commit we already applied: the Welcome put us at this epoch, or we merged it.
       msg.status = 'handshake';
+    } else if (env.epoch - (c.v3_epochs || 0) > Mls.epochOf(c)) {
+      // From an epoch this device has not reached: an earlier commit is still missing or was
+      // refused. Left uncached, so it is tried again once that commit is merged.
+      msg.status = 'no-key';
+      return msg;
     } else {
-      const out = Mls.process(c, env);
+      // Only a commit can change the tree; application messages need no admitted leaves.
+      const out = Mls.process(c, env, env.kind === 'message' ? [] : admittedAt(c, env.epoch + 1));
+      if (out.kind === 'refused') {
+        msg.status = 'refused';
+        msg.reason = `Not admitted: ${out.refused.map((l) => l.identity).join(', ')}`;
+        reviewRefused(c);
+        return msg;
+      }
+      state.refused.delete(c.id);
       if (out.kind === 'message') {
         const who = senderHandle(c, out.sender);
         msg.payload = out.payload;
@@ -348,6 +398,10 @@ function decode(env) {
         attributeMls(msg, who);
         if (refusedInChannel(c, msg)) msg.payload = { ...msg.payload, channelHeld: true };
         Mls.remember(env.id, msg.payload, env.conversation_id, who);
+      } else if (out.kind === 'error' && env.kind === 'message' && env.epoch - (c.v3_epochs || 0) < Mls.epochOf(c)) {
+        // From an earlier epoch: this device joined later, or has already deleted that
+        // epoch's keys. Not evidence of tampering.
+        msg.status = 'no-key'; msg.reason = out.error;
       } else if (out.kind === 'error') { msg.status = 'undecryptable'; msg.reason = out.error; }
       else if (out.kind === 'own') { msg.status = 'undecryptable'; msg.reason = 'Sent from this device, but its text was not kept.'; }
       else msg.status = 'handshake';
@@ -426,7 +480,7 @@ function retryUndecoded(conversationId) {
   t.messages = t.messages.flatMap((m) => {
     if (m.payload) return [m];
     if (m.version === 4 && m.status === 'undecryptable' && !Mls.recall(m.id)) return [m];
-    if (m.status !== 'no-key' && !(m.version === 4 && m.status === 'undecryptable')) return [m];
+    if (m.status !== 'no-key' && m.status !== 'refused' && !(m.version === 4 && m.status === 'undecryptable')) return [m];
     state.decoded.delete(m.id);
     const again = decode(m);
     if (again.status !== m.status) changed = true;
@@ -879,6 +933,7 @@ const STATUS_TEXT = {
   'bad-signature': '⚠ Signature invalid: this message was not sent by who it claims to be from.',
   undecryptable: '⚠ Failed authentication: tampered with or corrupted.',
   'no-key': '🔒 Encrypted to an epoch you were not part of.',
+  refused: '⛔ Refused: a change from a member would add a device this conversation does not list, or that the transparency log does not vouch for. It was not applied, so later messages wait until it can be verified.',
   downgrade: '⛔ Refused: this message uses a different protocol than the conversation. The server may be trying a downgrade.',
   'unknown-sender': '⚠ From a sender whose key could not be verified.',
   replayed: '⚠ Replayed: this message was already delivered once.',
@@ -2056,6 +2111,52 @@ async function resync() {
 
 // A new device of mine registered. The tab that owns a ratchet adds it to every group
 // it is in and hands over what it has read, sealed to our own account key.
+/**
+ * Devices that members have registered and bound in the log, that are not revoked, and that
+ * are not in this group's tree yet. A device's own account normally adds it (see
+ * welcomeOwnDevice), but someone signing in on a fresh browser may have no other device
+ * left, and then nobody would. Every member's browser looks, waits a random 2 to 12 s so
+ * one of them goes first, checks again, and adds what is still missing; the others' commits
+ * lose the epoch race and are dropped. Only groups hosted on this server: a mirror of a
+ * remote group accepts welcomes only for the committer's own devices.
+ */
+function missingDevices(c) {
+  if (c.protocol !== 'mls' || c.origin_host || !state.mls || !Mls.haveGroup(c)) return [];
+  if (Mls.epochOf(c) + (c.v3_epochs || 0) !== c.current_epoch) return [];
+  const inTree = new Set((c.devices ?? []).map((d) => d.device_id));
+  const out = [];
+  for (const m of c.members) {
+    if (m.remote) continue;
+    for (const b of state.trust.bound?.get(m.id) ?? []) {
+      if (b.revoked === undefined && !inTree.has(b.deviceId) && b.deviceId !== Mls.deviceInfo()?.device_id) out.push({ username: m.username, deviceId: b.deviceId });
+    }
+  }
+  return out;
+}
+
+const addingDevices = new Set();
+async function addMissingDevices(c) {
+  if (addingDevices.has(c.id) || !missingDevices(c).length) return;
+  addingDevices.add(c.id);
+  try {
+    await new Promise((r) => setTimeout(r, 2000 + Math.random() * 10_000));
+    const fresh = await api(`/api/conversations/${c.id}`).then((r) => r.conversation).catch(() => null);
+    if (!fresh) return;
+    upsert(fresh);
+    const missing = missingDevices(state.conversations.get(c.id) ?? fresh);
+    if (!missing.length) return;
+    const { conversation } = await Mls.addDevices(state.conversations.get(c.id), [...new Set(missing.map((d) => d.username))], missing.map((d) => d.deviceId));
+    upsert(conversation);
+    renderList();
+  } catch (e) {
+    // 409: someone else's commit went first. Anything else (no key package yet, a device
+    // that fails verification) is retried on the next audit.
+    if (e.status !== 409) console.warn('adding a device of a member', e.message);
+  } finally {
+    addingDevices.delete(c.id);
+  }
+}
+
 async function welcomeOwnDevice(device) {
   if (!state.mls || device.device_id === Mls.deviceInfo()?.device_id) return;
   for (const c of [...state.conversations.values()]) {
@@ -2160,8 +2261,12 @@ async function applySync() {
 
 async function runAudit() {
   const ids = new Set([me.id]);
-  for (const c of state.conversations.values()) for (const m of c.members) if (!m.remote) ids.add(m.id);
+  for (const c of state.conversations.values()) {
+    for (const m of c.members) if (!m.remote) ids.add(m.id);
+    for (const d of c.device_ledger ?? []) ids.add(d.user_id);
+  }
   try {
+    await Promise.all([...state.conversations.values()].map((c) => loadRemoteProofs(c)));
     const result = await audit(window.sodium, api, [...ids]);
     const problems = [...result.problems];
     for (const [id, list] of result.keys) state.trust.keys.set(id, list);
@@ -2191,7 +2296,17 @@ async function runAudit() {
         problems.push(`${user.display_name}'s keys do not match the transparency log.`);
       }
     }
+    state.trust = { ...state.trust, bound: result.devices };
+    // Every leaf in a group this device is up to date with must be admitted now; this also
+    // covers trees that arrived whole in a Welcome.
+    for (const c of state.conversations.values()) {
+      if (c.protocol !== 'mls' || !state.mls || !Mls.haveGroup(c) || Mls.epochOf(c) + (c.v3_epochs || 0) !== c.current_epoch) continue;
+      const extra = Admission.unadmitted(Mls.membersOf(c), admissionOf(c).candidates, c.current_epoch);
+      if (extra.length) problems.push(`${nameOf(c)}: the group holds devices the conversation does not list or the log does not vouch for (${extra.map((m) => m.identity).join(', ')}).`);
+    }
     state.trust = { ok: problems.length === 0, size: result.size, problems, witnesses: result.witnesses, witnessTotal: result.witnessTotal, keys: state.trust.keys, bound: result.devices };
+    for (const id of state.refused.keys()) retryUndecoded(id);
+    for (const c of state.conversations.values()) addMissingDevices(c);
   } catch (e) {
     state.trust = { ...state.trust, ok: false, problems: [`Audit failed: ${e.message}`] };
   }
