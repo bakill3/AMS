@@ -11,6 +11,7 @@ import * as Calls from './calls.js';
 import * as Scheduled from './scheduled.js';
 import * as Transfers from './transfers.js';
 import * as Backup from './backup.js';
+import * as DeviceSync from './device-sync.js';
 import * as Crdt from './crdt.js';
 import * as Folders from './folders.js';
 import * as Model from './thread-model.js';
@@ -2067,8 +2068,10 @@ async function welcomeOwnDevice(device) {
       upsert(conversation);
       const history = Mls.exportHistory(c.id);
       if (Object.keys(history).length) {
-        const sealed = C.sealKey(C.utf8(JSON.stringify({ conversation_id: c.id, messages: history })), state.identity.boxPublic);
-        await Mls.pushHistory(c, device.id, C.b64(sealed));
+        const mine = Mls.deviceInfo();
+        const to = { row: device.id, device_id: device.device_id };
+        const blob = DeviceSync.seal({ from: { row: mine.row, device_id: mine.device_id }, to, conversationId: c.id, messages: history }, state.identity);
+        await Mls.pushHistory(c, device.id, blob);
       }
     } catch (e) {
       if (e.status !== 409) throw e; // another tab of mine got there first
@@ -2135,22 +2138,39 @@ async function restoreBackup(file) {
   return { restored, skipped };
 }
 
-// History another of my devices sealed to our account key.
+// History another of my devices sealed to our account key and signed with our identity
+// key (device-sync.js). Blobs that fail the check, unsigned ones from older clients
+// included, are dropped: the server could have made them. Entries this device already
+// keeps are never replaced, and a blob id is applied once.
+const SYNC_SEEN_MAX = 500;
+const syncSeenKey = () => `ams.sync.seen.${me.id}`;
+function syncSeen() {
+  try { const v = JSON.parse(localStorage.getItem(syncSeenKey()) ?? '[]'); return Array.isArray(v) ? v : []; } catch { return []; }
+}
 async function applySync() {
   if (!state.mls) return;
+  const mine = Mls.deviceInfo();
+  if (!mine) return;
   const touched = new Set();
+  const seen = syncSeen();
   for (const item of await Mls.pullSync()) {
     try {
-      const plain = JSON.parse(new TextDecoder().decode(C.openKey(C.unb64(item.blob), state.identity.boxPublic, state.identity.boxSecret)));
-      if (plain.conversation_id !== item.conversation_id) continue;
-      for (const [id, kept] of Object.entries(plain.messages)) {
-        // Blobs from before sealed sender hold the bare payload.
-        const rec = kept && typeof kept === 'object' && 'p' in kept ? kept : { p: kept, s: null };
-        Mls.remember(Number(id), rec.p, item.conversation_id, rec.s);
-      }
-      touched.add(item.conversation_id);
-    } catch (e) { console.warn('sync blob rejected', e); }
+      const c = state.conversations.get(item.conversation_id);
+      if (!c || c.protocol !== 'mls') throw new DeviceSync.SyncRefused('not an MLS conversation of mine');
+      const opened = DeviceSync.open(item, { row: mine.row, device_id: mine.device_id }, state.identity);
+      const added = DeviceSync.apply(opened, {
+        recall: (id) => Mls.recall(id),
+        remember: (id, p, cid, s) => Mls.remember(id, p, cid, s),
+        expired,
+        seenBefore: (id) => seen.includes(id),
+        markSeen: (id) => { seen.push(id); },
+      });
+      if (added) touched.add(item.conversation_id);
+    } catch (e) {
+      console.warn(e?.legacy ? 'AMS: ignored an unsigned sync blob from an older client' : 'AMS: sync blob refused', e?.message ?? e);
+    }
   }
+  try { localStorage.setItem(syncSeenKey(), JSON.stringify(seen.slice(-SYNC_SEEN_MAX))); } catch { /* full: a replay still cannot overwrite */ }
   for (const id of touched) retryUndecoded(id);
 }
 
