@@ -465,12 +465,39 @@ device cannot read what follows even if it kept its snapshot.
 **My other devices.** When a device publishes its first key packages the server tells
 the owner's other sessions (`device.added`). Each session that holds a group adds the
 new device with a normal Add commit, then hands over the plaintexts it has opened in
-that group, sealed to the account's own X25519 key (`crypto_box_seal`), through
-`POST /api/devices/{device}/sync`. The server routes the blob and deletes it once the
-recipient fetches it; it cannot open it. The new device decrypts the blob with its
-identity key, stores the plaintexts under its own snapshot key and renders them. A
-device fetches pending Welcomes and sync blobs as soon as its event stream opens, so
-nothing published before it connected is lost.
+that group through `POST /api/devices/{device}/sync`:
+
+```
+blob = crypto_box_seal(sig₆₄ ‖ json, account X25519 key)
+sig  = Ed25519("ams:device-sync:v2:" ‖ json, account signing key)
+json = {v: 2, id: 16 random bytes in hex, from: {row, device_id}, to: {row, device_id},
+        conversation_id, created, messages: {message_id: {p: payload, s: sender}}}
+```
+
+A sealed box alone does not say who made it, and the server holds the account's
+public box key, so the JSON is signed the way backups are. The server routes the blob
+and deletes it once the recipient fetches it; it cannot open it. The receiving device
+opens it with its identity key and applies it only if the signature verifies under
+the account's own signing key (the key the transparency audit compares with the log),
+`to` names this device, and `conversation_id` and `from.row` match what the server
+says it is delivering. Applying is insert-only: a message the device already keeps is
+never replaced, expired entries are skipped and a blob `id` is applied once. Blobs from
+clients before this format (the bare sealed JSON) cannot be told apart from forgeries
+and are ignored. A device fetches pending Welcomes and sync blobs as soon as its event
+stream opens, so nothing published before it connected is lost.
+
+**Group pins.** The group id in a conversation record comes from the server. Each
+device pins the first group it holds for a conversation, in both directions, in the
+storage that holds its MLS snapshot: when it creates the group, when it joins it from
+a Welcome delivered for that conversation, or the first time it sees the record. A
+record that names a group pinned to another conversation, or moves a pinned
+conversation to another group, is refused: the client drops the group id, locks the
+composer and says why. The only accepted move is a re-keying (`migrate`, below): this
+device holds both groups, the new group's first leaf (its creator) has the credential
+and signature key of a leaf in the old group, and every person with a leaf in the new
+group had one in the old group. A re-keying the device only sees after its creator's
+leaf was removed is refused (fails closed). The first pin is trust on first use; the
+group id is not yet bound to the conversation inside MLS.
 
 **Backups.** A user can download the history a browser has opened as a file:
 

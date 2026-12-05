@@ -11,6 +11,8 @@ import * as Calls from './calls.js';
 import * as Scheduled from './scheduled.js';
 import * as Transfers from './transfers.js';
 import * as Backup from './backup.js';
+import * as DeviceSync from './device-sync.js';
+import * as GroupPins from './group-pins.js';
 import * as Crdt from './crdt.js';
 import * as Folders from './folders.js';
 import * as Model from './thread-model.js';
@@ -467,8 +469,69 @@ function withRemoteMembers(c) {
   return { ...c, members: [...local, ...remote] };
 }
 
+// The MLS group a conversation runs on is pinned on this device (group-pins.js). A
+// record that names another group without a verified re-keying is refused: its group id
+// is dropped, so nothing is decrypted or sent with it, and the problem is shown.
+const groupPinsKey = () => `ams.mls.${me.id}.pins`;
+const groupRefusals = new Map();
+const groupView = {
+  holds: (g) => Mls.haveGroup({ group_id: g }),
+  membersOf: (g) => { try { return Mls.membersOf({ group_id: g }); } catch { return null; } },
+};
+// Kept next to the device state (sessionStorage in a tab that does not own the device).
+const pinStore = () => Mls.deviceStore() ?? localStorage;
+function loadPins(mine) {
+  try { return GroupPins.parse(pinStore().getItem(groupPinsKey()), mine.device_id); } catch { return GroupPins.empty(mine.device_id); }
+}
+function checkGroupPin(c) {
+  const mine = state.mls ? Mls.deviceInfo() : null;
+  if (c.protocol !== 'mls' || !c.group_id || !mine) return c;
+  const pins = loadPins(mine);
+  const verdict = GroupPins.judge(pins, c.id, c.group_id, groupView);
+  if (verdict.ok) {
+    if (verdict.changed) { try { pinStore().setItem(groupPinsKey(), JSON.stringify(pins)); } catch { /* checked again next load */ } }
+    groupRefusals.delete(c.id);
+    return { ...c, groupProblem: null };
+  }
+  if (groupRefusals.get(c.id) !== verdict.problem) {
+    groupRefusals.set(c.id, verdict.problem);
+    console.warn('AMS: refused MLS group', c.id, c.group_id, verdict.problem);
+    let name = 'A conversation';
+    try { name = nameOf(c); } catch { /* members not loaded yet */ }
+    toast(`${name}: ${verdict.problem}`);
+  }
+  return { ...c, group_id: null, groupProblem: verdict.problem };
+}
+
+// Join pending Welcomes and pin each new group to the conversation it was delivered
+// for, before any conversation record can name it for another one. A conflict is only
+// logged here; the record check in upsert() refuses it and tells the user.
+async function drainWelcomes() {
+  const joined = await Mls.drainWelcomes();
+  const mine = Mls.deviceInfo();
+  if (!mine || !joined.length) return joined;
+  const pins = loadPins(mine);
+  let changed = false;
+  for (const { conversation_id: cid, group_id: gid } of joined) {
+    const verdict = GroupPins.judge(pins, cid, gid, groupView);
+    if (verdict.ok) changed ||= verdict.changed;
+    else console.warn('AMS: joined an MLS group whose conversation does not match its pin', cid, gid, verdict.problem);
+  }
+  if (changed) { try { pinStore().setItem(groupPinsKey(), JSON.stringify(pins)); } catch { /* pinned on the next record check */ } }
+  return joined;
+}
+
+// A group this device just created for a conversation (re-keying) is pinned directly.
+function pinOwnGroup(conversationId, groupId) {
+  const mine = Mls.deviceInfo();
+  if (!mine || !groupId) return;
+  try {
+    pinStore().setItem(groupPinsKey(), JSON.stringify(GroupPins.pin(loadPins(mine), conversationId, groupId)));
+  } catch { /* storage unavailable: judged as a migration on the next load */ }
+}
+
 function upsert(c) {
-  c = withRemoteMembers(c);
+  c = checkGroupPin(withRemoteMembers(c));
   rememberMembers(c);
   const existing = state.conversations.get(c.id);
   // The server counts every row as unread, cover rows included; this client knows
@@ -585,6 +648,7 @@ async function rotate(c, addUsers = []) {
     if (c.stale_devices?.length) {
       ({ conversation } = await Mls.commitMembership(c, { removeDevices: c.stale_devices }));
       upsert(conversation);
+      conversation = state.conversations.get(c.id); // as checked against the group pin
     }
     if (addUsers.length || !c.stale_devices?.length) {
       ({ conversation } = await Mls.commitMembership(conversation, { add: addUsers.map((u) => u.username) }));
@@ -784,7 +848,7 @@ function renderHeader() {
   els.keyChip.className = `key-chip ${mls ? 'mls' : info?.source === NOISE ? 'noise' : 'local'}`;
   els.keyChip.replaceChildren(
     icon(mls ? 'shield' : info?.source === NOISE ? 'cloud' : 'key'),
-    h('span', { class: 'fp-short' }, mls ? (state.mls && Mls.haveGroup(c) ? `${Mls.membersOf(c).length} leaves` : 'no group') : key ? fpFormat(C.fingerprint(key)).slice(0, 9) : 'locked'),
+    h('span', { class: 'fp-short' }, mls ? (state.mls && Mls.haveGroup(c) ? `${Mls.membersOf(c).length} leaves` : c.groupProblem ? 'group refused' : 'no group') : key ? fpFormat(C.fingerprint(key)).slice(0, 9) : 'locked'),
     h('span', { class: 'proto-tag' }, mls ? 'MLS' : 'v3'),
     h('span', { class: 'epoch-tag' }, `e${c.current_epoch}`));
   // A channel is for reading, not for ringing everyone in a community.
@@ -1531,10 +1595,13 @@ async function send(retried = false) {
  * suite the policy has deprecated.
  */
 async function rekey(c) {
-  const { conversation } = await Mls.migrate(c);
+  const { conversation, made_group: made } = await Mls.migrate(c);
+  pinOwnGroup(c.id, made);
   upsert(conversation);
-  await ensureSealed(conversation).catch(() => {});
-  return current()?.id === conversation.id ? current() : conversation;
+  const checked = state.conversations.get(conversation.id);
+  if (checked.groupProblem) throw new Error(checked.groupProblem);
+  await ensureSealed(checked).catch(() => {});
+  return checked;
 }
 
 /**
@@ -1544,13 +1611,14 @@ async function rekey(c) {
  */
 async function transmit(c, payload) {
   if (c.protocol === 'mls') {
+    if (c.groupProblem) throw new Error(c.groupProblem);
     // A device just added to the group can see the conversation (and history synced from
     // another of its owner's devices) before it has processed its Welcome. Pick the
     // Welcome up now rather than refuse the message.
     if (state.mls && !Mls.haveGroup(c)) {
       // Whoever drains a Welcome owns the follow-up: the realtime handler will find
       // nothing left, so refresh here, or the header keeps showing "no group".
-      for (const { conversation_id: id } of await Mls.drainWelcomes().catch(() => [])) {
+      for (const { conversation_id: id } of await drainWelcomes().catch(() => [])) {
         refreshConversation(id).then(() => retryUndecoded(id)).catch(() => {});
       }
       if (state.activeId === c.id) renderHeader();
@@ -1962,13 +2030,13 @@ function connect() {
   });
   on('conversation.created', async ({ conversation_id: id }) => {
     // An MLS conversation arrives with a Welcome for this device; join before showing it.
-    if (state.mls) await Mls.drainWelcomes().catch(() => []);
+    if (state.mls) await drainWelcomes().catch(() => []);
     await refreshConversation(id);
     retryUndecoded(id);
   });
   on('mls.welcome', async () => {
     if (!state.mls) return;
-    const joined = await Mls.drainWelcomes().catch(() => []);
+    const joined = await drainWelcomes().catch(() => []);
     for (const { conversation_id: id } of joined) {
       await refreshConversation(id);
       retryUndecoded(id);
@@ -2027,7 +2095,7 @@ function connect() {
 
 async function catchUpDevices() {
   if (!state.mls) return;
-  const joined = await Mls.drainWelcomes().catch(() => []);
+  const joined = await drainWelcomes().catch(() => []);
   for (const { conversation_id: id } of joined) {
     await refreshConversation(id);
     retryUndecoded(id);
@@ -2062,13 +2130,16 @@ async function welcomeOwnDevice(device) {
     if (c.protocol !== 'mls' || !Mls.haveGroup(c)) continue;
     const fresh = await api(`/api/conversations/${c.id}`).then((r) => r.conversation).catch(() => null);
     if (!fresh || fresh.devices?.some((d) => d.id === device.id)) continue;
+    if (fresh.group_id !== c.group_id) continue; // not the group pinned for it; upsert judges the record
     try {
       const { conversation } = await Mls.addOwnDevice(fresh, device.id);
       upsert(conversation);
       const history = Mls.exportHistory(c.id);
       if (Object.keys(history).length) {
-        const sealed = C.sealKey(C.utf8(JSON.stringify({ conversation_id: c.id, messages: history })), state.identity.boxPublic);
-        await Mls.pushHistory(c, device.id, C.b64(sealed));
+        const mine = Mls.deviceInfo();
+        const to = { row: device.id, device_id: device.device_id };
+        const blob = DeviceSync.seal({ from: { row: mine.row, device_id: mine.device_id }, to, conversationId: c.id, messages: history }, state.identity);
+        await Mls.pushHistory(c, device.id, blob);
       }
     } catch (e) {
       if (e.status !== 409) throw e; // another tab of mine got there first
@@ -2135,22 +2206,39 @@ async function restoreBackup(file) {
   return { restored, skipped };
 }
 
-// History another of my devices sealed to our account key.
+// History another of my devices sealed to our account key and signed with our identity
+// key (device-sync.js). Blobs that fail the check, unsigned ones from older clients
+// included, are dropped: the server could have made them. Entries this device already
+// keeps are never replaced, and a blob id is applied once.
+const SYNC_SEEN_MAX = 500;
+const syncSeenKey = () => `ams.sync.seen.${me.id}`;
+function syncSeen() {
+  try { const v = JSON.parse(localStorage.getItem(syncSeenKey()) ?? '[]'); return Array.isArray(v) ? v : []; } catch { return []; }
+}
 async function applySync() {
   if (!state.mls) return;
+  const mine = Mls.deviceInfo();
+  if (!mine) return;
   const touched = new Set();
+  const seen = syncSeen();
   for (const item of await Mls.pullSync()) {
     try {
-      const plain = JSON.parse(new TextDecoder().decode(C.openKey(C.unb64(item.blob), state.identity.boxPublic, state.identity.boxSecret)));
-      if (plain.conversation_id !== item.conversation_id) continue;
-      for (const [id, kept] of Object.entries(plain.messages)) {
-        // Blobs from before sealed sender hold the bare payload.
-        const rec = kept && typeof kept === 'object' && 'p' in kept ? kept : { p: kept, s: null };
-        Mls.remember(Number(id), rec.p, item.conversation_id, rec.s);
-      }
-      touched.add(item.conversation_id);
-    } catch (e) { console.warn('sync blob rejected', e); }
+      // Runs before the conversation list loads at startup, so there is no record to
+      // check here; the conversation id is covered by the signature.
+      const opened = DeviceSync.open(item, { row: mine.row, device_id: mine.device_id }, state.identity);
+      const added = DeviceSync.apply(opened, {
+        recall: (id) => Mls.recall(id),
+        remember: (id, p, cid, s) => Mls.remember(id, p, cid, s),
+        expired,
+        seenBefore: (id) => seen.includes(id),
+        markSeen: (id) => { seen.push(id); },
+      });
+      if (added) touched.add(item.conversation_id);
+    } catch (e) {
+      console.warn(e?.legacy ? 'AMS: ignored an unsigned sync blob from an older client' : 'AMS: sync blob refused', e?.message ?? e);
+    }
   }
+  try { localStorage.setItem(syncSeenKey(), JSON.stringify(seen.slice(-SYNC_SEEN_MAX))); } catch { /* full: a replay still cannot overwrite */ }
   for (const id of touched) retryUndecoded(id);
 }
 
@@ -2791,10 +2879,10 @@ const postingLocked = (c) => !!c?.broadcast && !isChannelAdmin(c, me.username);
 
 /** Members read a channel; the composer is shut for them. */
 function renderComposerLock(c) {
-  const locked = postingLocked(c);
+  const locked = postingLocked(c) || !!c.groupProblem;
   els.composer.classList.toggle('locked', locked);
   els.input.disabled = locked;
-  els.input.placeholder = locked ? 'Only the community\'s owner and admins post in this channel.' : 'Write an end-to-end encrypted message…';
+  els.input.placeholder = c.groupProblem ?? (locked ? 'Only the community\'s owner and admins post in this channel.' : 'Write an end-to-end encrypted message…');
   if (locked) els.send.disabled = true;
 }
 
@@ -3601,7 +3689,7 @@ function wire() {
   Transfers.init(me, state.identity);
   try { state.folder = localStorage.getItem(`ams.folder.${me.id}`) || 'all'; } catch { /* storage unavailable */ }
   Folders.init(state.identity, renderList).catch((e) => console.warn('folders unavailable', e));
-  if (state.mls) await Mls.drainWelcomes().catch(() => []);
+  if (state.mls) await drainWelcomes().catch(() => []);
   if (state.mls) await applySync().catch(() => {});
   await Promise.all([loadConversations().catch((e) => toast(e.message)), loadCommunities().catch(() => {}), refreshEntropy(), refreshPresence()]);
   connect();

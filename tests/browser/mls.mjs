@@ -596,6 +596,45 @@ await step('a channel: the owner posts, members read, and a member\'s forged pos
   await carol.page.waitForSelector(`#messages .msg.peer .bubble:has-text("${byAdmin}")`, { timeout: 30000 });
   await alice.page.keyboard.press('Escape');
 });
+await step('a conversation the server points at another of the device\'s groups is refused, not switched', async () => {
+  // Bob holds the group and the channel. The server now says the channel runs on the
+  // group's MLS group: replies would be encrypted to the group, in the channel's name.
+  const ids = await bob.page.evaluate(async ([g, k]) => {
+    const list = (await (await fetch('/api/conversations')).json()).conversations;
+    const pick = (t) => list.find((c) => c.title === t);
+    return { channel: pick(k).id, groupGid: pick(g).group_id, channelGid: pick(k).group_id };
+  }, [groupName, channelName]);
+  if (!ids.groupGid || !ids.channelGid || ids.groupGid === ids.channelGid) throw new Error('unexpected group ids ' + JSON.stringify(ids));
+  const repoint = async (route) => {
+    const res = await route.fetch();
+    const body = await res.json();
+    for (const c of body.conversations ?? [body.conversation]) if (c && c.id === ids.channel) c.group_id = ids.groupGid;
+    await route.fulfill({ response: res, json: body });
+  };
+  const one = `**/api/conversations/${ids.channel}`;
+  await bob.page.route('**/api/conversations', repoint);
+  await bob.page.route(one, repoint);
+  try {
+    await bob.page.reload();
+    await bob.page.waitForSelector(`#peer-name:text-is("${channelName}")`, { timeout: 30000 });
+    await bob.page.waitForSelector('.toast:has-text("belongs to another conversation")', { timeout: 30000 });
+    await bob.page.waitForSelector('#composer-input[disabled]', { timeout: 15000 });
+  } finally {
+    await bob.page.unroute('**/api/conversations', repoint);
+    await bob.page.unroute(one, repoint);
+  }
+  // With the true record back, the channel works again: the pins did not move.
+  await bob.page.reload();
+  await bob.page.waitForSelector(`#peer-name:text-is("${channelName}")`, { timeout: 30000 });
+  const again = `Still the right channel ${suffix}`;
+  await alice.page.click(`#conversation-list .row-name:text-is("${channelName}")`);
+  await alice.page.waitForSelector(`#peer-name:text-is("${channelName}")`, { timeout: 15000 });
+  await alice.page.fill('#composer-input', again);
+  await alice.page.click('#send-btn');
+  await bob.page.waitForSelector(`#messages .msg.peer .bubble:has-text("${again}")`, { timeout: 30000 });
+  const problem = await bob.page.evaluate(() => document.querySelector('#composer-input')?.placeholder ?? '');
+  if (problem.includes('refused')) throw new Error('the channel is still refused after the true record came back');
+});
 await step('leaving a community leaves its channels', async () => {
   await carol.page.click('#communities-btn');
   await carol.page.click(`.drawer .community-row:has-text("${communityName}")`);
@@ -821,6 +860,43 @@ await step('a second device of alice joins the group and receives history', asyn
     throw new Error(`${e.message.split(String.fromCharCode(10))[0]} bob=${JSON.stringify(await view(bob))} alice2=${JSON.stringify(await view(alice2))}`);
   });
   await alice.page.waitForSelector(`#messages .msg .bubble:has-text("${text}")`, { timeout: 30000 });
+});
+await step('sync blobs the server makes are not applied and never replace kept history', async () => {
+  // The server can seal anything to alice's account box key. It tries an unsigned blob
+  // in the old layout and a signed one under a key that is not alice's, both rewriting
+  // bob's reply that alice's second device already keeps.
+  const target = await alice2.page.evaluate((t) => {
+    const node = [...document.querySelectorAll('#messages .msg.peer')].find((n) => n.textContent.includes(t));
+    return node ? Number(node.dataset.id) : null;
+  }, `bob replies ${suffix}`);
+  if (!target) throw new Error('no kept message to aim at on the second device');
+  const forgedText = `server wrote this ${suffix}`;
+  await alice.page.evaluate(async ([id, text, title]) => {
+    const C = await import('/assets/crypto.js');
+    const { api } = await import('/assets/api.js');
+    const me = JSON.parse(document.querySelector('#app').dataset.me);
+    const cid = (await api('/api/conversations')).conversations.find((c) => c.title === title).id;
+    const fromId = JSON.parse(Object.entries(localStorage).find(([k]) => k.endsWith('.device'))[1]).device_id;
+    const { devices } = await api('/api/devices');
+    const from = devices.find((d) => d.device_id === fromId);
+    const to = devices.find((d) => d.device_id !== fromId);
+    const box = C.unb64(me.box_public);
+    const messages = { [id]: { p: { v: 2, id: 'f0f0f0f0', ts: Date.now(), text }, s: 'bob' } };
+    const unsigned = C.sealKey(C.utf8(JSON.stringify({ conversation_id: cid, messages })), box);
+    const other = window.sodium.crypto_sign_keypair();
+    const json = C.utf8(JSON.stringify({ v: 2, id: 'a'.repeat(32), conversation_id: cid, from: { row: from.id, device_id: from.device_id }, to: { row: to.id, device_id: to.device_id }, messages }));
+    const signed = C.sealKey(C.concat(C.signDetached(C.concat(C.utf8('ams:device-sync:v2:'), json), other.privateKey), json), box);
+    for (const blob of [unsigned, signed]) {
+      await api(`/api/devices/${fromId}/sync`, { method: 'POST', body: { to_device: to.id, conversation_id: cid, blob: C.b64(blob) } });
+    }
+  }, [target, forgedText, groupName]);
+  // The second device pulls them on the realtime event, and again on reload.
+  await alice2.page.waitForTimeout(3000);
+  await alice2.page.reload();
+  await alice2.page.waitForSelector(`#conversation-list .row-name:text-is("${groupName}")`, { timeout: 30000 });
+  await alice2.page.click(`#conversation-list .row-name:text-is("${groupName}")`);
+  await alice2.page.waitForSelector(`#messages .msg.peer .bubble:has-text("bob replies ${suffix}")`, { timeout: 30000 });
+  if (await alice2.page.locator(`#messages .bubble:has-text("${forgedText}")`).count()) throw new Error('a sync blob the server made was applied');
 });
 
 await step('MLS inspector shows suite, epoch and every leaf', async () => {
