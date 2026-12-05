@@ -133,9 +133,6 @@ The per-group limit was charged before the delivery tag was checked. It is now c
 only after the tag verifies; unauthenticated posts still pay a per-address limit first.
 Integration test added.
 
-### 10 to 13 (open, low)
-
-
 ### 10. Key-package claims were not rate limited (fixed)
 
 A claim takes one package from every device of each person it names, and a device
@@ -154,8 +151,8 @@ together, and there is still no last-resort package.
 
 ### 11. First-contact peer lookups fetched any host (fixed)
 
-An unauthenticated federation request makes the server fetch
-`https://<claimed host>/.well-known/ams` before it can check the signature, and private
+An unauthenticated federation request made the server fetch
+`https://<claimed host>/.well-known/ams` before it could check the signature, and private
 and loopback hosts were allowed. Mitigated by fixed path, GET only, TLS and no redirects.
 
 Fix (`src/Federation/PeerAddress.php`, `src/Federation/CurlTransport.php`,
