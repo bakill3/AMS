@@ -940,7 +940,8 @@ await step('cover traffic adds stored rows that nobody sees as messages', async 
   alice.page.off('response', onResponse);
   if (after < before + 3) throw new Error(`only ${after - before} cover rows stored in 60s; failed posts: ${failed.join(', ') || 'none'}`);
   if (await shown(bob.page) !== bobShown) throw new Error('bob sees cover traffic as messages');
-  if (await badges(bob.page) !== bobBadges) throw new Error('cover traffic changed the unread badges');
+  const bobAfter = await badges(bob.page);
+  if (bobAfter !== bobBadges) throw new Error(`cover traffic changed the unread badges: before ${bobBadges} after ${bobAfter}`);
   // Cover rows in the MLS group look exactly like real ones: sealed, no sender, no device.
   const rows = await alice.page.evaluate(async ([id, since]) => (await (await fetch(`/api/conversations/${id}/messages`)).json()).messages.filter((r) => r.kind === 'message' && r.id > since), [c, before]);
   if (rows.some((r) => r.sender_id !== null || !r.sealed_tag)) throw new Error('a cover row names its sender or has no tag');
