@@ -28,10 +28,12 @@ const open = (s, name) => s.page.click(`#conversation-list .row-name:text-is("${
 
 const suffix = Math.random().toString(16).slice(2, 8);
 const group = `Returning ${suffix}`;
-const carol = await session('carol', 'carol');
-let dave = await session('dave', 'dave');
+let carol;
+let dave;
 
 await step('carol and dave share an MLS group', async () => {
+  carol = await session('carol', 'carol');
+  dave = await session('dave', 'dave');
   await carol.page.click('#new-group');
   await carol.page.fill('#modal input[placeholder^="Group name"]', group);
   await carol.page.fill('#modal input[placeholder^="Search people"]', 'dave');
@@ -73,19 +75,9 @@ await step('a message after his return decrypts on the new device', async () => 
   try {
     await dave.page.waitForSelector(`#messages .msg.peer .bubble:has-text("after ${suffix}")`, { timeout: 45000 });
   } catch (e) {
-    const dump = await dave.page.evaluate(async () => {
-      const id = Number(location.hash.slice(2));
-      const { conversation } = await (await fetch(`/api/conversations/${id}`)).json();
-      const { messages } = await (await fetch(`/api/conversations/${id}/messages`)).json();
-      return {
-        shown: [...document.querySelectorAll('#messages .msg')].map((n) => `${n.dataset.id} ${n.textContent.replace(/\s+/g, ' ').slice(0, 50)} [${n.querySelector('[title]')?.title ?? ''}]`),
-        epoch: conversation.current_epoch,
-        rows: messages.map((m) => `${m.id}:${m.kind}:e${m.epoch}:${m.sealed_tag ? 'sealed' : 'plain'}`),
-      };
-    });
-    dump.carol = await carol.page.evaluate(() => [...document.querySelectorAll('#messages .msg, #messages .sys')].map((n) => `${n.dataset.id} ${n.textContent.replace(/\s+/g, ' ').slice(0, 50)} [${n.querySelector('[title]')?.title ?? ''}]`));
-    dump.carolComposer = await carol.page.evaluate(() => document.querySelector('#composer-input')?.value + ' | ' + [...document.querySelectorAll('.toast')].map((t) => t.textContent).join(' / '));
-    throw new Error(`${e.message.split(String.fromCharCode(10))[0]}; thread: ${JSON.stringify(dump)}`);
+    // What both threads show, so a failure in CI explains itself without the screenshots.
+    const thread = (s) => s.page.evaluate(() => [...document.querySelectorAll('#messages .msg')].map((n) => `${n.textContent.replace(/\s+/g, ' ').slice(0, 50)} [${n.querySelector('[title]')?.title ?? ''}]`));
+    throw new Error(`${e.message.split(String.fromCharCode(10))[0]}; dave: ${JSON.stringify(await thread(dave))}; carol: ${JSON.stringify(await thread(carol))}`);
   }
 });
 

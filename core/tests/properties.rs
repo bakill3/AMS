@@ -5,7 +5,8 @@
 //!    in the browser would take down the whole module, which a server or peer could
 //!    use to stop a client from working.
 //! 2. Any change to a signed or authenticated object (one byte flipped, truncated,
-//!    extended) is rejected.
+//!    extended) is rejected. A change to the epoch an MLS message carries in the clear
+//!    may instead read as a message from another epoch, which decrypts nothing.
 //! 3. A rejected forgery leaves state usable: the genuine message still decrypts.
 //!
 //! The case count defaults to a level CI can afford; set PROPTEST_CASES for a
@@ -150,6 +151,16 @@ proptest! {
 // 2 and 3. Damaged signed or authenticated objects are rejected, and the genuine object
 // still works afterwards. These build real groups and sessions, so fewer cases.
 
+/// Not accepted: an error, or (when the damage lands on the epoch, which MLS sends in the
+/// clear) a report that the message is from another epoch, with nothing decrypted and no
+/// sender. The callers check that the group is unchanged.
+fn not_accepted(out: ams_core::Result<ams_core::mls::Processed>) -> bool {
+    match out {
+        Err(_) => true,
+        Ok(p) => matches!(p.kind.as_str(), "ahead" | "past") && p.plaintext.is_none() && p.sender.is_none() && p.refused.is_empty(),
+    }
+}
+
 proptest! {
     #![proptest_config(cases(48))]
 
@@ -171,7 +182,7 @@ proptest! {
     ) {
         let (alice, bob) = mls_pair("g");
         let ct = alice.encrypt("g", &plaintext).unwrap();
-        prop_assert!(bob.process("g", &damaged_b64(&ct, &d), &[]).is_err(), "accepted a message damaged by {d:?}");
+        prop_assert!(not_accepted(bob.process("g", &damaged_b64(&ct, &d), &[])), "accepted a message damaged by {d:?}");
         let got = bob.process("g", &ct, &[]).unwrap();
         prop_assert_eq!(got.kind, "message");
         prop_assert_eq!(got.sender.as_deref(), Some("alice/a"));
@@ -184,7 +195,7 @@ proptest! {
         let commit = alice.self_update("g").unwrap().commit;
         alice.merge_pending_commit("g").unwrap();
         let before = bob.epoch("g").unwrap();
-        prop_assert!(bob.process("g", &damaged_b64(&commit, &d), &[alice.leaf()]).is_err(), "accepted a commit damaged by {d:?}");
+        prop_assert!(not_accepted(bob.process("g", &damaged_b64(&commit, &d), &[alice.leaf()])), "accepted a commit damaged by {d:?}");
         prop_assert_eq!(bob.epoch("g").unwrap(), before);
         prop_assert_eq!(bob.process("g", &commit, &[alice.leaf()]).unwrap().kind, "commit");
         prop_assert_eq!(bob.epoch("g").unwrap(), alice.epoch("g").unwrap());
