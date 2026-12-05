@@ -873,8 +873,11 @@ settings, and it is offered only when the server has the models installed.
 - **Counters detect, they do not prevent.** A server that drops a message can still do
   so; the recipient only learns that it happened. A server cannot forge a counter
   because it sits inside the signature.
-- **Web delivery.** The server serves the JavaScript that does the cryptography. Subresource
-  Integrity protects against tampering in transit, not against a malicious server.
+- **Web delivery.** The server serves the JavaScript that does the cryptography. The page
+  pins every module (import map integrity and `Integrity-Policy`) and the wasm core by
+  hash, which protects against tampering between the server and the browser, not
+  against a malicious server. [CLIENT-INTEGRITY.md](CLIENT-INTEGRITY.md) covers what
+  that does and does not stop, and the options for going further.
 - **The ciphersuite floor ships with the code.** Browsers refuse any policy that allows
   a suite weaker than hybrid ML-KEM-768 + X25519, but the floor is part of the
   JavaScript the server serves, so a server that serves modified code can remove it

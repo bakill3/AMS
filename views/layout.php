@@ -16,6 +16,7 @@
     <meta name="theme-color" content="#070a12">
     <meta name="description" content="AMS - end-to-end encrypted messaging where every key is seeded by signed atmospheric noise.">
     <?php if (!empty($csrf)): ?><meta name="csrf-token" content="<?= e($csrf) ?>"><?php endif; ?>
+    <meta name="core-wasm-integrity" content="<?= e(asset_integrity('core/ams_core_bg.wasm')) ?>">
     <?php if (!empty($streamUrl)): ?><meta name="stream-url" content="<?= e($streamUrl) ?>"><?php endif; ?>
     <title><?= e($title ?? 'AMS') ?></title>
     <link rel="icon" href="/assets/logo.svg" type="image/svg+xml">
@@ -23,6 +24,9 @@
 </head>
 <body class="<?= e($bodyClass ?? '') ?>">
 <?= $content ?>
+<?php if (!empty($modules)): ?>
+    <script type="importmap"><?= import_map() ?></script>
+<?php endif; ?>
 <?php foreach ($scripts ?? [] as $script): ?>
     <script src="<?= e(asset($script)) ?>" integrity="<?= e(asset_integrity($script)) ?>"></script>
 <?php endforeach; ?>

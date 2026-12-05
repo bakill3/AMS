@@ -51,7 +51,20 @@ final class RouterTest extends TestCase
 
         self::assertStringContainsString("script-src 'self' 'wasm-unsafe-eval'", $csp);
         self::assertStringNotContainsString('unsafe-inline', $csp);
+        self::assertStringContainsString("'sha256-" . base64_encode(hash('sha256', import_map(), true)) . "'", $csp, 'the import map is allowed by its hash');
         self::assertStringContainsString("frame-ancestors 'none'", $csp);
+    }
+
+    public function testImportMapPinsEveryModule(): void
+    {
+        $map = json_decode(import_map(), true, 512, JSON_THROW_ON_ERROR);
+        $root = dirname(__DIR__, 3) . '/public/assets/';
+
+        foreach (['app.js', 'mls.js', 'crypto.js', 'transparency.js', 'core/ams_core.js'] as $module) {
+            self::assertSame('sha384-' . base64_encode(hash_file('sha384', $root . $module, true)), $map['integrity']['/assets/' . $module] ?? null, $module);
+        }
+        self::assertStringNotContainsString('</', import_map(), 'cannot close the script element');
+        self::assertSame('blocked-destinations=(script)', Kernel::securityHeaders()['Integrity-Policy']);
     }
 
     public function testOnionLocationPointsClearWebVisitorsAtTheHiddenService(): void

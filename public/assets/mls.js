@@ -30,7 +30,11 @@ export const policyInfo = () => policy;
 async function loadCore() {
   if (core) return core;
   const mod = await import('./core/ams_core.js');
-  await mod.default({ module_or_path: new URL('./core/ams_core_bg.wasm', import.meta.url) });
+  // The page pins the wasm hash next to the import map that pins the JavaScript; fetch
+  // refuses bytes that do not match it.
+  const pinned = document.querySelector('meta[name="core-wasm-integrity"]')?.content;
+  if (!pinned?.startsWith('sha384-')) throw new Error('This page does not pin the MLS core, so it was not loaded.');
+  await mod.default({ module_or_path: fetch(new URL('./core/ams_core_bg.wasm', import.meta.url), { integrity: pinned }) });
   core = mod;
   return core;
 }

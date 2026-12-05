@@ -239,7 +239,7 @@ tests/                    PHPUnit (unit, integration, adversarial) · Playwright
 | Server learning who wrote a message | Protected in MLS (sealed sender). Not in v3. The poster's IP is visible on the clear web unless the post goes through a privacy relay or Tor. |
 | Server learning who you look up | Partly. One of 256 hash buckets, not the name. Thin on a small deployment. |
 | Server learning who talks to whom and when | Partly. Membership is visible. Timing is blurred only when cover traffic is on. |
-| Compromised browser, or a server shipping malicious JavaScript | Not protected. SRI and a strict CSP limit injection, but the server still serves the code that does the cryptography. |
+| Compromised browser, or a server shipping malicious JavaScript | Not protected. The page pins every module and the wasm core by hash, so a CDN or proxy cannot swap them, but the server still serves the page and the code that does the cryptography. `bin/verify-client.mjs` compares what a server serves with a release ([docs/CLIENT-INTEGRITY.md](docs/CLIENT-INTEGRITY.md)). |
 | Independent audit | None. |
 
 [SECURITY.md](SECURITY.md) has the longer version and how to report a problem.
