@@ -1,0 +1,78 @@
+name: Benchmarks
+
+# On demand, and on pushes to bench/** branches. Not on every push: shared runners vary
+# from run to run, so results are compared within one run and recorded with the
+# runner's hardware, not used as a pass/fail gate.
+on:
+  workflow_dispatch:
+    inputs:
+      streams:
+        description: Open realtime streams for the fan-out test
+        default: "1000"
+  push:
+    branches: ["bench/**"]
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    name: Core, server and federation benchmarks
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      STREAMS: ${{ github.event.inputs.streams || '1000' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.0
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.3"
+          extensions: sodium, curl
+          coverage: none
+      - run: composer install --no-interaction --no-progress
+      - name: Runner
+        run: |
+          mkdir -p bench/out
+          { echo "commit: $GITHUB_SHA"; echo "cpu: $(lscpu | sed -n 's/^Model name: *//p')"; echo "cores: $(nproc)"; free -m | sed -n 2p | awk '{print "memory_mb: " $2}'; uname -sr; } | tee bench/out/runner.txt
+      - name: Core (native, release build)
+        working-directory: core
+        run: |
+          cargo run --release --locked --example bench | tee ../bench/out/core.txt
+          cargo run --release --locked --example bench -- --json > ../bench/out/core.json
+      - name: Start two federated stacks
+        env:
+          COMPOSE_PROFILES: peer
+        run: |
+          docker compose up -d --build --wait --wait-timeout 240
+          docker stats --no-stream --format "{{.Name}}\t{{.MemUsage}}\t{{.CPUPerc}}" | tee bench/out/docker-idle.txt
+      - name: Server (send latency, concurrent sends, stream fan-out)
+        run: php bench/server.php http://localhost:8080 --senders=16 --streams=$STREAMS --docker --json=bench/out/server.json
+      - name: Federation (click on one server to screen on the other)
+        working-directory: tests/browser
+        env:
+          AMS_URL: http://localhost:8080
+          AMS_PEER: peer
+          AMS_PEER_URL: http://localhost:8083
+          AMS_BENCH_ROUNDS: "20"
+          AMS_SHOTS: ${{ github.workspace }}/bench/out
+        run: npm install && npx playwright install --with-deps chromium && node federation.mjs
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo '## Benchmarks'; echo; echo '```'; cat bench/out/runner.txt; echo '```'
+            echo '### Core'; echo '```'; cat bench/out/core.txt 2>/dev/null; echo '```'
+            echo '### Server'; echo '```json'; cat bench/out/server.json 2>/dev/null; echo '```'
+            echo '### Federation'; echo '```json'; cat bench/out/bench-federation.json 2>/dev/null; echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: benchmarks
+          path: bench/out

@@ -1,5 +1,5 @@
 import { chromium } from 'playwright';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -126,6 +126,31 @@ await step('bob answers; alice decrypts it and sees who wrote it', async () => {
     await alice.page.waitForSelector(`#messages .msg.peer .bubble:has-text("${text}")`, { timeout: 45000 });
   } catch (e) { console.log('ALICE THREAD', JSON.stringify(await dumpThread(alice), null, 1)); throw e; }
 });
+
+// AMS_BENCH_ROUNDS=n times n messages from alice's click to bob's screen: MLS encryption,
+// alice's server, the signed federation hop, bob's server, his stream and decryption.
+if (Number(process.env.AMS_BENCH_ROUNDS) > 0) {
+  await step('benchmark: delivery time across the two servers', async () => {
+    const rounds = Number(process.env.AMS_BENCH_ROUNDS);
+    const times = [];
+    for (let i = 0; i < rounds; i++) {
+      const text = `bench ${i} ${suffix}`;
+      await alice.page.fill('#composer-input', text);
+      const t = Date.now();
+      await alice.page.click('#send-btn');
+      await bob.page.waitForSelector(`#messages .msg.peer .bubble:has-text("${text}")`, { timeout: 45000 });
+      times.push(Date.now() - t);
+      // Stays well under the send limit (40 per 10 s) whatever the round count.
+      await alice.page.waitForTimeout(300);
+    }
+    const sorted = [...times].sort((x, y) => x - y);
+    const at = (p) => sorted[Math.min(sorted.length - 1, Math.floor(p * sorted.length))];
+    const result = { rounds, p50_ms: at(0.5), p95_ms: at(0.95), max_ms: sorted.at(-1), samples_ms: times };
+    writeFileSync(`${OUT}/bench-federation.json`, JSON.stringify(result, null, 1));
+    console.log('federation delivery', JSON.stringify(result));
+    if (process.env.GITHUB_ACTIONS) console.log(`::notice title=federation benchmark::${rounds} messages, p50 ${result.p50_ms} ms, p95 ${result.p95_ms} ms`);
+  });
+}
 
 await step('both servers hold ciphertext only', async () => {
   const c = await alice.page.evaluate(() => Number(location.hash.match(/#c(\d+)/)[1]));
