@@ -27,7 +27,7 @@ this document, with a test where one is noted.
 | # | Finding | Severity | Attacker | Status |
 |---|---------|----------|----------|--------|
 | 1 | The key-package check did not tie claimed devices to the people asked for | Critical | Server | Fixed |
-| 2 | A group member can add leaves with any credential | High | Member | Open |
+| 2 | A group member can add leaves with any credential | High | Member | Fixed |
 | 3 | The server chooses which log entries each user sees | High | Server | Partly fixed |
 | 4 | A session plus the identity key survives device revocation and recovery | High | Thief | Open |
 | 5 | Device-sync blobs are not signed | High | Server | Open |
@@ -56,15 +56,55 @@ only that key may sign the device binding; the device entry must be logged under
 same username. Browser test: a claim for one person that also returns another
 person's logged device, as theirs and relabelled as remote, adds no one.
 
-### 2. A member can add leaves with any credential (open, not run)
+### 2. A member could add leaves with any credential (fixed)
 
-`MlsClient::process` merges any valid commit without looking at the leaves it adds,
-and the client attributes messages by the credential string. A member can add a leaf
+`MlsClient::process` merged any valid commit without looking at the leaves it adds,
+and the client attributes messages by the credential string. A member could add a leaf
 whose credential names another user, post as them, and keep the leaf after being
 removed (removal matches the member's own username). The server cannot see inside
-commits. The right fix is to check every added leaf against the transparency log
-before merging, as `packageProblem` does for packages; it needs a core API that lists
-a staged commit's added leaves.
+commits.
+
+Fix: `process` (core/src/mls.rs) now takes the leaves the caller admits. It lists every
+leaf a staged commit would add or put in place of an existing one (Add and Update
+proposals and the committer's update path) and refuses the commit if any is not
+admitted. A refused commit leaves the group exactly as it was: the provider store is
+rolled back, because OpenMLS deletes handshake secrets while staging. Standalone
+proposals are no longer stored, since a member's next commit would otherwise include
+an Add proposal nobody checked.
+
+The browser decides what to admit in `public/assets/admission.js`. A local leaf must be a
+device the server lists for the conversation at that epoch (the new `device_ledger`),
+bound in the transparency log to the account's only identity key, with a valid binding
+signature, under the username the log gives that key. A remote leaf must be a device the
+person's home server proved against its own log on lookup. Messages from epochs after a
+refused commit wait. The client refetches the ledger, log and remote lookups at most
+every 15 seconds and retries, so a commit that arrives before its log entry is not lost.
+Each audit also checks every leaf of every current group, which covers trees received
+whole in a Welcome.
+
+Tests: `core/tests/sessions.rs` (a member adds an impostor leaf: refused, store
+unchanged, merged once admitted; an unadmitted update path is refused),
+`mls::tests::standalone_proposals_are_not_kept`, and `tests/js/admission.test.mjs`
+(forged binding, two identity keys, username taken from the log, epoch ranges, remote
+proofs, stale ledger rows).
+
+Related availability bug found while testing this (not part of the original review):
+a new device was added to existing groups only by another device of the same account.
+Someone signing in again on a browser that kept nothing, with no other device online,
+was never added and saw every later message as "Encrypted to an epoch you were not part
+of". Every member's browser now adds a member's device that is bound in the log, not
+revoked and missing from the tree, after a random 2 to 12 s wait and a fresh check,
+using the same claim checks as any other added device (`addMissingDevices` in app.js,
+`addDevices` in mls.js). This covers groups hosted on the member's server; a mirror of a
+remote group still accepts welcomes only for the committer's own devices. Registering a
+device needs a recent password or passkey proof (finding 4), so a stolen session alone
+cannot create one for others to add. `tests/browser/returning-user.mjs` fails on the old
+code and passes on the new.
+
+Limits: admission follows what the server lists and the log binds. A server can still
+add a device it registered for an account it controls, as it always could; the log
+makes that visible to the owner, not impossible. A member can remove leaves, as MLS
+allows any member to.
 
 ### 3. The server chooses which log entries a user sees (partly fixed)
 
