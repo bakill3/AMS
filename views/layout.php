@@ -28,7 +28,8 @@
     <script type="importmap"><?= import_map() ?></script>
 <?php endif; ?>
 <?php foreach ($scripts ?? [] as $script): ?>
-    <script src="<?= e(asset($script)) ?>" integrity="<?= e(asset_integrity($script)) ?>"></script>
+    <?php /* Integrity-Policy refuses scripts fetched in no-cors mode, which is what a classic script without crossorigin uses. */ ?>
+    <script src="<?= e(asset($script)) ?>" integrity="<?= e(asset_integrity($script)) ?>" crossorigin="anonymous"></script>
 <?php endforeach; ?>
 <?php foreach ($modules ?? [] as $module): ?>
     <script type="module" src="<?= e(asset($module)) ?>" integrity="<?= e(asset_integrity($module)) ?>"></script>

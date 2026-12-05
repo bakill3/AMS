@@ -21,6 +21,8 @@ This is an internal study, written by the project. It is not an independent revi
 - An `Integrity-Policy: blocked-destinations=(script)` header. Browsers that support it
   (Chrome 138+, Firefox 145+) refuse any script that has no integrity metadata, so a
   module that is not in the import map does not run either.
+  It also refuses scripts fetched in `no-cors` mode, so the classic libsodium scripts
+  carry `crossorigin="anonymous"`; they are same-origin, so this changes nothing else.
 - A `core-wasm-integrity` meta tag. `mls.js` fetches the MLS core with that hash as the
   fetch `integrity`, so the browser rejects a different wasm file before it is compiled.
 - A Content Security Policy that allows no inline script except the import map, which
