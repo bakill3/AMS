@@ -389,7 +389,9 @@ policy is refused if it allows any suite other than the two hybrid ones
 `MLS_128_MLKEM768X25519_AES256GCM_SHA384_Ed25519`). The same check discards a stored
 policy that falls below the floor, and a group found on a weaker suite is re-keyed onto
 the preferred one before the next send. The server can still choose between the two
-hybrid suites.
+hybrid suites. The server applies the same floor to its own configuration: a
+non-hybrid suite in `MLS_CIPHERSUITES` is a configuration error (it may still be
+listed as deprecated).
 
 **Key packages.** Each device publishes MLS KeyPackages on the preferred suite, 20 at
 a time, topped up when fewer than 10 remain. A device that finds the preferred suite
@@ -446,6 +448,11 @@ v3 one (422), and refuses to *create* a v3 conversation when every participant h
 registered device (409), so a server cannot talk a client down to the weaker protocol
 by claiming the others lack MLS. Clients apply the same rule when decoding: an
 envelope of the wrong version is shown as refused, never decrypted.
+
+An operator retires v3 with `V3_CONVERSATIONS`: `no-new` refuses every new v3
+conversation (409), `read-only` also refuses v3 messages and rotations (403). History
+stays readable and the upgrade below keeps working under both. The plan is in
+[POST-QUANTUM.md](POST-QUANTUM.md).
 
 **Devices in the tree.** The server cannot read the ratchet tree, so it keeps its own
 ledger of which devices were welcomed into a group and which a commit removed
@@ -862,7 +869,8 @@ settings, and it is offered only when the server has the models installed.
 - **Post-quantum only for MLS key establishment.** New MLS groups use the hybrid
   X-Wing KEM (ML-KEM-768 + X25519) from draft-ietf-mls-pq-ciphersuites, through
   OpenMLS. Signatures are still Ed25519, v3 conversations seal epoch keys with X25519
-  only, and a group stays on its suite until a member re-keys it (§8). The draft's
+  only, history sync between an account's devices and backup files are sealed to the
+  account X25519 key ([POST-QUANTUM.md](POST-QUANTUM.md)), and a group stays on its suite until a member re-keys it (§8). The draft's
   ciphersuite number may change before it is an RFC. Post-quantum *authentication*
   (ML-DSA credentials) is deliberately not attempted yet; [PQ-AUTH.md](PQ-AUTH.md)
   records what the standards and libraries offer today and why we wait.

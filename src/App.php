@@ -12,6 +12,7 @@ use Deost\Ams\Repository\CommunityRepository;
 use Deost\Ams\Auth\LoginThrottle;
 use Deost\Ams\Auth\PasskeyService;
 use Deost\Ams\Chat\ChatService;
+use Deost\Ams\Chat\LegacyProtocol;
 use Deost\Ams\Crypto\Vault;
 use Deost\Ams\Entropy\AnuQrngSource;
 use Deost\Ams\Entropy\CurlTransport;
@@ -332,6 +333,7 @@ final class App
             Env::int('ROTATE_EVERY_MESSAGES', 500),
             Env::int('ROTATE_EVERY_SECONDS', 7 * 86400),
             $this->communityRepository(),
+            LegacyProtocol::fromEnv(Env::get('V3_CONVERSATIONS')),
         ));
     }
 

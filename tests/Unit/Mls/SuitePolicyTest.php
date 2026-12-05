@@ -40,7 +40,17 @@ final class SuitePolicyTest extends IntegrationTestCase
         $log = $this->log();
         self::assertSame([SuitePolicy::DEFAULT_SUITE], SuitePolicy::fromEnv($log, '', '', 1)->allowed);
 
+        $hybrid = SuitePolicy::HYBRID_SUITES;
         $this->expectException(\InvalidArgumentException::class);
-        SuitePolicy::fromEnv($log, 'A,B', 'B', 1);
+        $this->expectExceptionMessage('cannot be both allowed and deprecated');
+        SuitePolicy::fromEnv($log, "{$hybrid[0]},{$hybrid[1]}", $hybrid[1], 1);
+    }
+
+    public function testAClassicalSuiteCannotBeAllowed(): void
+    {
+        $log = $this->log();
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('remove MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519');
+        SuitePolicy::fromEnv($log, SuitePolicy::DEFAULT_SUITE . ',MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519', '', 2);
     }
 }
