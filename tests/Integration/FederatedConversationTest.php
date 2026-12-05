@@ -7,6 +7,7 @@ namespace Deost\Ams\Tests\Integration;
 use Deost\Ams\Federation\FederatedConversations;
 use Deost\Ams\Federation\Federation;
 use Deost\Ams\Federation\Outbox;
+use Deost\Ams\Federation\OutboxDelivery;
 use Deost\Ams\Federation\Peers;
 use Deost\Ams\Federation\Transport;
 use Deost\Ams\Http\HttpError;
@@ -39,15 +40,16 @@ final class FederatedConversationTest extends IntegrationTestCase
         $app->pdo()->exec('DELETE FROM federation_outbox');
     }
 
-    /** @return array{federation: Federation, federated: FederatedConversations, mls: DeliveryService} */
+    /** @return array{federation: Federation, federated: FederatedConversations, delivery: OutboxDelivery, mls: DeliveryService} */
     private function server(string $host): array
     {
         if (!isset($this->servers[$host])) {
             $app = $this->appWithDatabase();
             $federation = new Federation($host, $app->transparency(), $app->suitePolicy(), $app->users(), $app->devices(), new Peers($app->pdo()), $this->transport(), $app->redis(), true);
-            $federated = new FederatedConversations($federation, $app->conversations(), $app->messages(), $app->devices(), $app->users(), new Outbox($app->pdo()), $app->events());
+            $delivery = new OutboxDelivery($federation, new Outbox($app->pdo()));
+            $federated = new FederatedConversations($federation, $app->conversations(), $app->messages(), $app->devices(), $app->users(), new Outbox($app->pdo()), $app->events(), $delivery);
             $mls = new DeliveryService($app->devices(), $app->users(), $app->conversations(), $app->messages(), $app->transparency(), $app->events(), $app->chat(), $federated);
-            $this->servers[$host] = ['federation' => $federation, 'federated' => $federated, 'mls' => $mls];
+            $this->servers[$host] = ['federation' => $federation, 'federated' => $federated, 'delivery' => $delivery, 'mls' => $mls];
         }
 
         return $this->servers[$host];
@@ -283,6 +285,21 @@ final class FederatedConversationTest extends IntegrationTestCase
         $a['mls']->send($s['alice']['id'], $s['aDev']['device_id'], $s['origin'], 2, self::blob());
     }
 
+    public function testAnOriginSpeaksForRevocationsOnlyInItsOwnConversations(): void
+    {
+        $s = $this->openConversation();
+        $repo = $this->appWithDatabase()->conversations();
+        $alice = "{$s['alice']['username']}@a.test";
+        self::assertSame('a.test', $repo->find($s['mirror'])['origin_host']);
+
+        // Another origin reporting alice's device revoked does not reach a.test's conversation.
+        self::assertSame([], $repo->markRemoteDeviceRevoked($alice, $s['aDev']['device_id'], 'c.test'));
+        self::assertFalse($repo->remoteDevices($s['mirror'])[0]['revoked']);
+
+        self::assertSame([$s['mirror']], $repo->markRemoteDeviceRevoked($alice, $s['aDev']['device_id'], 'a.test'));
+        self::assertTrue($repo->remoteDevices($s['mirror'])[0]['revoked']);
+    }
+
     public function testDeliveriesWaitInOrderWhileThePeerIsDown(): void
     {
         $s = $this->openConversation();
@@ -292,14 +309,14 @@ final class FederatedConversationTest extends IntegrationTestCase
         $this->online = false;
         $first = $a['mls']->send($s['alice']['id'], $s['aDev']['device_id'], $s['origin'], 1, self::blob());
         $second = $a['mls']->send($s['alice']['id'], $s['aDev']['device_id'], $s['origin'], 1, self::blob());
-        self::assertSame(2, $a['federated']->pendingDeliveries());
+        self::assertSame(2, $a['delivery']->pending());
         self::assertNull($messages->findByOrigin($s['mirror'], (int) $first['message']['id']));
 
         // Back online, but the first row is not due yet: nothing may overtake it.
         $this->online = true;
-        self::assertSame(['sent' => 0, 'failed' => 0, 'dropped' => 0], $a['federated']->deliverOutbox());
+        self::assertSame(['sent' => 0, 'failed' => 0, 'dropped' => 0], $a['delivery']->deliver());
         $this->appWithDatabase()->pdo()->exec('UPDATE federation_outbox SET next_attempt_at = NOW(3)');
-        self::assertSame(2, $a['federated']->deliverOutbox()['sent']);
+        self::assertSame(2, $a['delivery']->deliver()['sent']);
         $one = $messages->findByOrigin($s['mirror'], (int) $first['message']['id']);
         $two = $messages->findByOrigin($s['mirror'], (int) $second['message']['id']);
         self::assertNotNull($one);

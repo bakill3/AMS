@@ -1,0 +1,48 @@
+[package]
+name = "ams-core-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+base64 = "0.22"
+ams-core = { path = ".." }
+
+# Kept out of the core workspace so the wasm build and its lockfile never see it.
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "key_package"
+path = "fuzz_targets/key_package.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mls_message"
+path = "fuzz_targets/mls_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "olm_message"
+path = "fuzz_targets/olm_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "stored_state"
+path = "fuzz_targets/stored_state.rs"
+test = false
+doc = false
+bench = false

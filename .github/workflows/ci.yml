@@ -93,26 +93,40 @@ jobs:
       - name: Integration tests inside the stack
         run: docker compose --profile test run --rm test
 
+      # The client the stack serves must be exactly the committed one: every pinned module,
+      # the wasm core, and the bytes served for each.
+      - name: Served client matches the commit
+        run: node bin/verify-client.mjs http://localhost:8080 HEAD
+
       - name: Logs on failure
         if: failure()
         run: sh .github/scripts/compose-failure-annotations.sh
 
   frontend:
-    name: JavaScript syntax and unit tests
+    name: JavaScript syntax, unit, property and differential tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - run: for f in public/assets/*.js; do node --check "$f"; done
-      - name: JavaScript unit tests (document CRDT convergence)
-        run: node --test tests/js/*.test.mjs
       - uses: shivammathur/setup-php@v2
         with:
           php-version: "8.3"
+          extensions: sodium
           coverage: none
+      - run: for f in public/assets/*.js; do node --check "$f"; done
       - run: php -l relay/index.php
+      - run: npm ci --no-audit --no-fund
+        working-directory: tests/js
+      # Property tests for the Merkle verifiers and envelopes, plus differential tests
+      # that run the same cases through the PHP implementation. A random seed each run;
+      # a failure prints the seed and counterexample to reproduce with FC_SEED.
+      - name: JavaScript unit, property and differential tests
+        env:
+          AMS_REQUIRE_PHP: "1"
+          FC_RUNS: "500"
+        run: node --test tests/js/*.test.mjs
 
   core:
     name: Rust core (cargo test + wasm build)
@@ -129,8 +143,52 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: core
-      - run: cargo test
+      - name: cargo test
+        shell: bash
+        env:
+          PROPTEST_CASES: "512"
+        run: set -o pipefail; cargo test 2>&1 | tee test.log
+      # Job logs need a token to read; an annotation does not. A property failure prints
+      # its seed and shrunk input here.
+      - name: Report the failing tests
+        if: failure()
+        shell: bash
+        run: echo "::error title=cargo test::$(grep -E 'panicked|minimal failing|Test failed|FAILED|failures:|---- ' test.log | tail -n 30 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"
       - run: cargo build --release --target wasm32-unknown-unknown
+  fuzz:
+    name: Fuzzing (cargo-fuzz, 60 s per target)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        # cargo-fuzz runs from the crate root and finds its targets in core/fuzz.
+        working-directory: core
+    steps:
+      - uses: actions/checkout@v4
+      # libFuzzer instrumentation needs nightly. This job does not build anything that ships.
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core/fuzz
+      - run: cargo install cargo-fuzz --version 0.13.2 --locked
+      - name: Run each target
+        run: |
+          for t in $(cargo fuzz list); do
+            echo "::group::$t"
+            cargo fuzz run "$t" -- -max_total_time=60 -rss_limit_mb=2048 2>&1 | tee -a fuzz.log
+            echo "::endgroup::"
+          done
+      # Job logs need a token to read; an annotation does not.
+      - name: Report the end of the fuzz output
+        if: failure()
+        run: |
+          test -f fuzz.log || exit 0
+          echo "::error title=fuzz::$(tail -n 40 fuzz.log | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"
+      - name: Keep any crashing inputs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts
+          path: core/fuzz/artifacts
   wasm:
     name: Reproducible wasm (must match the committed module)
     runs-on: ubuntu-latest

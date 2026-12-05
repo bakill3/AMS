@@ -43,6 +43,24 @@ async function login(s, user) {
 }
 const suffix = Math.random().toString(16).slice(2, 8);
 const alice = await session('alice'); const bob = await session('bob'); const carol = await session('carol');
+await step('the page pins every module and the wasm core: altered or unlisted code is refused', async () => {
+  const page = await alice.ctx.newPage();
+  try {
+    await page.route('**/assets/crdt.js', async (r) => { const orig = await r.fetch(); await r.fulfill({ response: orig, body: (await orig.text()) + String.fromCharCode(10) + '// altered' }); });
+    await page.route('**/assets/core/ams_core_bg.wasm', async (r) => { const orig = await r.fetch(); const b = await orig.body(); b[100] ^= 1; await r.fulfill({ response: orig, body: b }); });
+    await page.goto(`${BASE}/login`);
+    const got = await page.evaluate(async () => {
+      const load = (u) => import(u).then(() => 'loaded', () => 'blocked');
+      const pin = document.querySelector('meta[name="core-wasm-integrity"]')?.content;
+      const wasm = await fetch('/assets/core/ams_core_bg.wasm', { integrity: pin }).then((r) => r.arrayBuffer()).then(() => 'loaded', () => 'blocked');
+      return { genuine: await load('/assets/transparency.js'), altered: await load('/assets/crdt.js'), unlisted: await load('/assets/noise.js?unlisted'), wasm };
+    });
+    const want = { genuine: 'loaded', altered: 'blocked', unlisted: 'blocked', wasm: 'blocked' };
+    if (JSON.stringify(got) !== JSON.stringify(want)) throw new Error('integrity pins not enforced: ' + JSON.stringify(got));
+  } finally {
+    await page.close();
+  }
+});
 await step('three users sign in', async () => { await Promise.all([login(alice, 'alice'), login(bob, 'bob'), login(carol, 'carol')]); });
 await step('each tab registered an MLS device', async () => {
   for (const s of [alice, bob, carol]) {
@@ -92,6 +110,31 @@ await step('a key package the server swaps between devices is refused before any
   if (outcome === 'created' || !/different device|signed by a key other/.test(outcome)) throw new Error('a swapped key package was not refused: ' + outcome);
   const after = await alice.page.evaluate(async () => (await (await fetch('/api/conversations')).json()).conversations.length);
   if (after !== before) throw new Error('a conversation was created from swapped key packages');
+});
+await step('a device the server slips into a claim for someone else is refused', async () => {
+  // alice asks for bob only. The server also returns carol's genuine, logged device: once
+  // as a local row and once relabelled as a remote device of an address nobody asked for.
+  for (const variant of ['another account', 'relabelled as remote']) {
+    const inject = async (route) => {
+      const res = await route.fetch({ postData: JSON.stringify({ usernames: ['bob', 'carol'] }) });
+      const body = await res.json();
+      const carolId = body.users.find((u) => u.username === 'carol')?.id;
+      const extra = body.devices.find((d) => d.user_id === carolId && d.key_package);
+      if (!extra) throw new Error('carol has no device with a key package');
+      if (variant === 'relabelled as remote') Object.assign(extra, { remote: true, address: 'bob@elsewhere.example', user_id: 'bob@elsewhere.example', id: 'bob@elsewhere.example/' + extra.device_id });
+      body.devices = body.devices.filter((d) => d.user_id !== carolId || d === extra);
+      await route.fulfill({ response: res, json: body });
+    };
+    await alice.page.route('**/api/mls/key-packages/claim', inject);
+    const before = await alice.page.evaluate(async () => (await (await fetch('/api/conversations')).json()).conversations.length);
+    const outcome = await alice.page.evaluate(async () => {
+      try { await (await import('/assets/mls.js')).create('group', ['bob'], 'should not exist'); return 'created'; } catch (e) { return e.message; }
+    });
+    await alice.page.unroute('**/api/mls/key-packages/claim', inject);
+    if (!/not asked for/.test(outcome)) throw new Error(`${variant}: an unrequested device was not refused: ${outcome}`);
+    const after = await alice.page.evaluate(async () => (await (await fetch('/api/conversations')).json()).conversations.length);
+    if (after !== before) throw new Error(`${variant}: a conversation was created with an unrequested device`);
+  }
 });
 await step('alice creates an MLS group with bob and carol', async () => {
   await alice.page.click('#new-group');
@@ -897,7 +940,8 @@ await step('cover traffic adds stored rows that nobody sees as messages', async 
   alice.page.off('response', onResponse);
   if (after < before + 3) throw new Error(`only ${after - before} cover rows stored in 60s; failed posts: ${failed.join(', ') || 'none'}`);
   if (await shown(bob.page) !== bobShown) throw new Error('bob sees cover traffic as messages');
-  if (await badges(bob.page) !== bobBadges) throw new Error('cover traffic changed the unread badges');
+  const bobAfter = await badges(bob.page);
+  if (bobAfter !== bobBadges) throw new Error(`cover traffic changed the unread badges: before ${bobBadges} after ${bobAfter}`);
   // Cover rows in the MLS group look exactly like real ones: sealed, no sender, no device.
   const rows = await alice.page.evaluate(async ([id, since]) => (await (await fetch(`/api/conversations/${id}/messages`)).json()).messages.filter((r) => r.kind === 'message' && r.id > since), [c, before]);
   if (rows.some((r) => r.sender_id !== null || !r.sealed_tag)) throw new Error('a cover row names its sender or has no tag');

@@ -146,16 +146,16 @@ switch ($command) {
                 $every = max(1, (int) substr($flag, 8));
             }
         }
-        $federated = $app->federatedConversations();
+        $delivery = $app->outboxDelivery();
         // Touched on every pass, so a container health check can tell a live worker
         // from a hung one without the worker serving HTTP.
         $heartbeat = sys_get_temp_dir() . '/ams-federation.alive';
         do {
             @touch($heartbeat);
             try {
-                $stats = $federated->deliverOutbox(500);
+                $stats = $delivery->deliver(500);
                 if ($stats['sent'] + $stats['failed'] + $stats['dropped'] > 0 || $every === 0) {
-                    $say(sprintf('[%s] sent %d, failed %d, dropped %d, pending %d', gmdate('c'), $stats['sent'], $stats['failed'], $stats['dropped'], $federated->pendingDeliveries()));
+                    $say(sprintf('[%s] sent %d, failed %d, dropped %d, pending %d', gmdate('c'), $stats['sent'], $stats['failed'], $stats['dropped'], $delivery->pending()));
                 }
             } catch (PDOException $e) {
                 // A database restart or a migration in progress: the queue is still

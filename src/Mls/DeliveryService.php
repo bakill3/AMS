@@ -534,9 +534,13 @@ final class DeliveryService
      * only a member of this epoch can produce it, and the same blob cannot be posted
      * twice. Recipients learn the sender from the MLS credential inside the blob.
      *
+     * `$admit` runs once the tag has verified and before anything is stored, so a
+     * per-group limit there is spent only by members, never by forged posts.
+     *
+     * @param (\Closure(): void)|null $admit
      * @return array<string, mixed> the stored envelope
      */
-    public function sendSealed(int $conversationId, int $epoch, string $message, string $tag): array
+    public function sendSealed(int $conversationId, int $epoch, string $message, string $tag, ?\Closure $admit = null): array
     {
         $conversation = $this->conversations->find($conversationId);
         $key = $this->conversations->deliveryKey($conversationId, $epoch);
@@ -548,6 +552,9 @@ final class DeliveryService
         if ($rawTag === false || strlen($rawTag) !== SODIUM_CRYPTO_AUTH_BYTES
             || !sodium_crypto_auth_verify($rawTag, self::sealedMessage($conversationId, $epoch, $message), $key)) {
             throw new HttpError(403, 'The delivery tag does not match this group and epoch.');
+        }
+        if ($admit !== null) {
+            $admit();
         }
         if ($epoch !== (int) $conversation['current_epoch']) {
             throw new HttpError(409, 'The group moved to a new epoch. Process pending commits and try again.');

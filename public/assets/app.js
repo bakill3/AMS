@@ -13,6 +13,7 @@ import * as Transfers from './transfers.js';
 import * as Backup from './backup.js';
 import * as Crdt from './crdt.js';
 import * as Folders from './folders.js';
+import * as Model from './thread-model.js';
 import * as Ai from './ai.js';
 import { api, apiBytes, setCsrf, startSignOut } from './api.js';
 import {
@@ -86,11 +87,8 @@ const userName = (id) => (id === me.id ? 'You' : state.users.get(id)?.display_na
 const senderName = (m) => (m.sender_id != null ? userName(m.sender_id) : (m.sender_name ?? 'Former member'));
 const sameSender = (a, b) => (a.sender_id ?? a.sender_name) === (b.sender_id ?? b.sender_name);
 const userIdByName = (username) => [...state.users.values()].find((u) => u.username === username)?.id ?? null;
+const { REACTIONS, MAX_POLL_OPTIONS, TIMER_OPTIONS, isControl, isSignal, isHidden, controlTarget, docOf, pollOf, threadRoot, threadOf, timerLabel, expired, timeLeft } = Model;
 
-function thread(id) {
-  if (!state.threads.has(id)) state.threads.set(id, { messages: [], pending: [], ids: new Set(), byPid: new Map(), orphans: new Map(), held: new Map(), pins: new Map(), loaded: false, hasMore: false, loading: false });
-  return state.threads.get(id);
-}
 
 /* -------------------------------------------------------------------------- */
 /* Replies, reactions, edits and deletions                                      */
@@ -104,111 +102,29 @@ function thread(id) {
 /* history cannot undo a newer state.                                          */
 /* -------------------------------------------------------------------------- */
 
-const REACTIONS = ['👍', '❤️', '😂', '😮', '😢', '🔥'];
-const isControl = (p) => !!(p && (p.react || p.edit || p.del || p.pin || p.vote || p.docop));
-// Call signalling (offers, answers, joins) is stored like any message but never shown;
-// only the ring that starts a call appears in the thread.
-const isSignal = (p) => !!(p?.call && p.call.op !== 'ring');
-const isHidden = (p) => Cover.isCover(p) || isSignal(p);
-const controlTarget = (p) => p.react?.to ?? p.edit?.of ?? p.del?.of ?? p.pin?.of ?? p.vote?.of ?? p.docop?.of ?? null;
-// A shared document: a message with {doc: {title}}; edits are {docop: {of, ops}} control
-// messages carrying CRDT operations (see crdt.js), applied by every member's browser.
-function docOf(p) {
-  const title = typeof p?.doc?.title === 'string' ? p.doc.title.trim() : '';
-  return title ? { title: title.slice(0, 100) } : null;
-}
 // One editing session per tab: its own site id for the ids of characters it types.
 const DOC_SITE = Crdt.newSite();
-const MAX_POLL_OPTIONS = 10;
-// A poll is valid only with a question and 2 to 10 distinct, non-empty options.
-function pollOf(p) {
-  const poll = p?.poll;
-  if (!poll || typeof poll.q !== 'string' || !poll.q.trim() || !Array.isArray(poll.options)) return null;
-  const options = poll.options.filter((o) => typeof o === 'string' && o.trim()).map((o) => o.slice(0, 100));
-  if (options.length < 2 || options.length > MAX_POLL_OPTIONS || new Set(options).size !== options.length) return null;
-  return { q: poll.q.slice(0, 300), options, multi: poll.multi === true };
+// Shared-document edits from absorb(): any member may edit. Unsent local typing goes
+// first, so a remote change is never read as the user deleting it.
+function applyDocOps(target, ops, who) {
+  const open = docEditorFor(target);
+  if (open) flushDoc();
+  target.docState ??= new Crdt.TextDoc(DOC_SITE);
+  const anchors = open ? docSelection(target, open) : null;
+  let changed = false;
+  for (const op of ops) changed = target.docState.apply(op) || changed;
+  target.docEditors ??= new Set();
+  target.docEditors.add(who);
+  if (changed && open) refreshDocEditor(target, anchors);
 }
-
-/** Apply one control message to its target, or park it until the target arrives. Returns true if it was a control message. */
-function absorb(t, msg) {
-  const p = msg.payload;
-  if (!isControl(p)) return false;
-  const pid = controlTarget(p);
-  if (typeof pid !== 'string') return true;
-  const target = t.byPid.get(pid);
-  if (!target) {
-    if (!t.orphans.has(pid)) t.orphans.set(pid, []);
-    t.orphans.get(pid).push(msg);
-    return true;
-  }
-  const same = (target.sender_id ?? target.sender_name) === (msg.sender_id ?? msg.sender_name) && (target.sender_id != null || target.sender_name != null);
-  if (p.react && typeof p.react.emoji === 'string' && REACTIONS.includes(p.react.emoji)) {
-    target.reactions ??= new Map();
-    const who = msg.sender_id ?? msg.sender_name ?? '?';
-    const perEmoji = target.reactions.get(p.react.emoji) ?? new Map();
-    const prev = perEmoji.get(who);
-    if (!prev || prev.id < msg.id) perEmoji.set(who, { on: p.react.on !== false, id: msg.id });
-    target.reactions.set(p.react.emoji, perEmoji);
-  } else if (p.edit && same && typeof p.text === 'string' && !target.deleted) {
-    if (!target.editedId || target.editedId < msg.id) {
-      target.payload = { ...target.payload, text: p.text };
-      target.editedId = msg.id;
-    }
-  } else if (p.del && same) {
-    target.deleted = true;
-    target.payload = { ...target.payload, text: '', att: [] };
-  } else if (p.pin) {
-    // Any member may pin or unpin; the newest change wins.
-    const prev = t.pins.get(pid);
-    if (!prev || prev.id < msg.id) t.pins.set(pid, { on: p.pin.on !== false, id: msg.id, by: msg.sender_id ?? msg.sender_name ?? null });
-  } else if (p.docop && docOf(target.payload) && !target.deleted && Array.isArray(p.docop.ops)) {
-    // Any member may edit. Unsent local typing goes first, so a remote change is never
-    // read as the user deleting it.
-    const open = docEditorFor(target);
-    if (open) flushDoc();
-    target.docState ??= new Crdt.TextDoc(DOC_SITE);
-    const anchors = open ? docSelection(target, open) : null;
-    let changed = false;
-    for (const op of p.docop.ops.slice(0, 200)) changed = target.docState.apply(op) || changed;
-    target.docEditors ??= new Set();
-    target.docEditors.add(msg.sender_id ?? msg.sender_name ?? '?');
-    if (changed && open) refreshDocEditor(target, anchors);
-  } else if (p.vote && pollOf(target.payload) && Array.isArray(p.vote.choices)) {
-    // One ballot per sender, newest wins; out-of-range or duplicate choices void it.
-    const poll = pollOf(target.payload);
-    const choices = p.vote.choices;
-    const valid = choices.every((i) => Number.isInteger(i) && i >= 0 && i < poll.options.length) && new Set(choices).size === choices.length && (poll.multi || choices.length <= 1);
-    const who = msg.sender_id ?? msg.sender_name ?? '?';
-    target.votes ??= new Map();
-    const prev = target.votes.get(who);
-    if (valid && (!prev || prev.id < msg.id)) target.votes.set(who, { choices, id: msg.id });
-  }
-  return true;
-}
-
-/** Index a shown message by its payload id and apply anything that was waiting for it. */
-function threadRoot(t, msg) {
-  let at = msg;
-  for (let i = 0; i < 64; i++) {
-    const up = at.payload?.reply?.id;
-    const parent = typeof up === 'string' ? t.byPid.get(up) : null;
-    if (!parent || parent === at) return at;
-    at = parent;
-  }
-  return at;
-}
-
-/** Messages in the thread rooted at `root`, oldest first, the root included. */
-function threadOf(t, root) {
-  return t.messages.filter((m) => !m.control && !m.deleted && (m === root || (m.payload?.reply && threadRoot(t, m) === root)));
-}
-
-function indexMessage(t, msg) {
-  const pid = msg.payload?.id;
-  if (typeof pid !== 'string') return;
-  t.byPid.set(pid, msg);
-  for (const ctl of t.orphans.get(pid) ?? []) absorb(t, ctl);
-  t.orphans.delete(pid);
+const modelHooks = { onDocOp: applyDocOps };
+const absorb = (t, msg) => Model.absorb(t, msg, modelHooks);
+const indexMessage = (t, msg) => Model.indexMessage(t, msg, modelHooks);
+const mentionsMe = (p) => Model.mentions(p, me.username);
+const reactionCounts = (m) => Model.reactionCounts(m, me.id);
+function thread(id) {
+  if (!state.threads.has(id)) state.threads.set(id, Model.newThread());
+  return state.threads.get(id);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -221,8 +137,6 @@ function indexMessage(t, msg) {
 /* ciphertext row; in an MLS group the key that opened it is already gone.      */
 /* -------------------------------------------------------------------------- */
 
-const TIMER_OPTIONS = [[0, 'Off'], [30, '30 seconds'], [300, '5 minutes'], [3600, '1 hour'], [86400, '1 day'], [604800, '1 week']];
-const timerLabel = (s) => TIMER_OPTIONS.find(([v]) => v === s)?.[1] ?? `${s} s`;
 function timerOf(c) {
   if (c.timer === undefined) {
     try { c.timer = Number(localStorage.getItem(`ams.timer.${c.id}`) || 0); } catch { c.timer = 0; }
@@ -238,8 +152,6 @@ function applyTimer(c, msg) {
   try { localStorage.setItem(`ams.timer.${c.id}`, String(seconds)); } catch { /* storage unavailable */ }
   if (state.activeId === c.id) updatePeerStatus();
 }
-const expired = (p) => typeof p?.expires === 'number' && p.expires <= Date.now();
-const timeLeft = (ms) => { const s = Math.max(0, Math.round(ms / 1000)); return s < 60 ? `${s}s` : s < 3600 ? `${Math.round(s / 60)}m` : s < 86400 ? `${Math.round(s / 3600)}h` : `${Math.round(s / 86400)}d`; };
 
 /** Remove a message this device must no longer have: from the thread, the decode cache and the kept plaintext. */
 function dropMessage(t, m) {
@@ -324,12 +236,7 @@ function renderText(node, text, c) {
     return document.createTextNode(part);
   }));
 }
-const mentionsMe = (p) => typeof p?.text === 'string' && new RegExp(`(^|[^a-z0-9_])@${me.username}(?![a-z0-9_])`, 'i').test(p.text);
 
-const reactionCounts = (m) => [...(m.reactions ?? [])].map(([emoji, per]) => {
-  const who = [...per].filter(([, v]) => v.on).map(([w]) => w);
-  return { emoji, count: who.length, mine: who.includes(me.id) };
-}).filter((r) => r.count > 0);
 
 /* -------------------------------------------------------------------------- */
 /* Keys & decryption                                                           */
@@ -567,6 +474,11 @@ function upsert(c) {
   // The server counts every row as unread, cover rows included; this client knows
   // which of those it has already decrypted and dropped.
   if (existing?.coverUnread && typeof c.unread === 'number') c = { ...c, unread: Math.max(0, c.unread - existing.coverUnread) };
+  // Our own sealed posts, until a read marker passes them (see send()).
+  if (existing?.ownSealed?.size && typeof c.unread === 'number') {
+    for (const id of existing.ownSealed) if (id <= (existing.readUpTo || 0)) existing.ownSealed.delete(id);
+    c = { ...c, unread: Math.max(0, c.unread - existing.ownSealed.size) };
+  }
   // A cover row must not move the conversation up the list or replace its preview.
   if (existing?.last_message && c.last_message && isHidden(decode(c.last_message).payload)) c = { ...c, last_message: existing.last_message };
   state.conversations.set(c.id, existing ? { ...existing, ...c } : c);
@@ -1582,8 +1494,14 @@ async function send(retried = false) {
     if (conv && msg) conv.last_message = message;
     if (c.protocol === 'mls') {
       retryUndecoded(c.id);
-      // The server could not mark this read for us: it does not know we sent it.
-      if (state.activeId === c.id && !document.hidden) markRead(c.id);
+      // The server cannot mark our own sealed row read: it does not know we sent it. A
+      // signed-in "read up to N" milliseconds after row N would tell it, so the marker
+      // waits a random 3 to 20 s, like a recipient opening the message, and then reads
+      // up to our own row, whether or not the conversation is still open. Until then the
+      // server counts the row as unread for us, so upsert() leaves it out of the badge
+      // for as long as no read marker has passed it.
+      if (conv) (conv.ownSealed ??= new Set()).add(message.id);
+      setTimeout(() => markOwnRead(c.id, message.id), 3000 + Math.random() * 17000);
     }
     Cover.onActivity();
   } catch (e) {
@@ -1872,6 +1790,17 @@ function clearAttachment() {
   renderComposerContext();
   updateComposer();
   renderPendingUploads(current());
+}
+
+// The delayed marker for our own sealed post (see send). It never moves past rows from
+// others that arrived since: those stay unread until the user opens the conversation.
+async function markOwnRead(id, ownId) {
+  const c = state.conversations.get(id);
+  if (!c || (c.readUpTo || 0) >= ownId) return;
+  const t = thread(id);
+  if (t.messages.some((m) => m.id > ownId && m.sender_id !== me.id && !m.control && !isHidden(m.payload))) return;
+  c.readUpTo = ownId;
+  try { await api(`/api/conversations/${id}/read`, { method: 'POST', body: { message_id: ownId } }); } catch { /* non-critical */ }
 }
 
 async function markRead(id) {

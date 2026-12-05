@@ -174,10 +174,12 @@ final class Kernel
         foreach (App::relayUrls() as $relay) {
             $connect .= ' ' . $relay;
         }
+        $importMap = 'sha256-' . base64_encode(hash('sha256', import_map(), true));
 
         return [
-            // 'wasm-unsafe-eval' lets libsodium.js run its WebAssembly build; no inline script is allowed.
-            'Content-Security-Policy' => "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; "
+            // 'wasm-unsafe-eval' lets libsodium.js and the core run WebAssembly. The only inline
+            // script allowed is the import map, by its hash.
+            'Content-Security-Policy' => "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' '{$importMap}'; style-src 'self'; "
                 . "img-src 'self' data: blob:; media-src 'self' blob:; connect-src {$connect}; font-src 'self'; "
                 . "object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
             'X-Content-Type-Options' => 'nosniff',
@@ -185,6 +187,9 @@ final class Kernel
             'Referrer-Policy' => 'no-referrer',
             'Permissions-Policy' => 'camera=(self), microphone=(self), display-capture=(self), geolocation=(), interest-cohort=()',
             'Cross-Origin-Opener-Policy' => 'same-origin',
+            // Browsers that support it refuse any script without integrity metadata, so a
+            // module missing from the import map does not run.
+            'Integrity-Policy' => 'blocked-destinations=(script)',
         ];
     }
 
