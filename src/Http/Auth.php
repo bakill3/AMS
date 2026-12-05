@@ -16,13 +16,13 @@ final class Auth
     public static function login(int $userId): void
     {
         // A fresh session ID on privilege change defeats session fixation.
-        session_regenerate_id(true);
+        Session::regenerate();
         $_SESSION = ['uid' => $userId];
     }
 
     public static function logout(): void
     {
         $_SESSION = [];
-        session_regenerate_id(true);
+        Session::regenerate();
     }
 }
