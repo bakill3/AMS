@@ -249,6 +249,7 @@ final class App
             Env::get('AMS_HOST') !== null ? $this->federatedConversations() : null,
             $this->communities(),
             $this->keyPackageThrottle(),
+            $this->rateLimiter(),
         ));
     }
 
@@ -289,6 +290,7 @@ final class App
             $this->events(),
             $this->outboxDelivery(),
             $this->keyPackageThrottle(),
+            $this->rateLimiter(),
         ));
     }
 

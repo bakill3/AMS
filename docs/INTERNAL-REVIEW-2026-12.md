@@ -37,7 +37,7 @@ this document, with a test where one is noted.
 | 9 | Forged sealed posts could use up a group's rate limit | Medium | Anyone | Fixed |
 | 10 | Key-package claims were not rate limited | Low | Account, peer | Fixed |
 | 11 | First-contact peer lookups fetched any host | Low | Anyone | Fixed |
-| 12 | Any member account can claim an epoch's delivery key first | Low | Member | Open |
+| 12 | Any member account could claim an epoch's delivery key first | Low | Member | Fixed |
 | 13 | Rate limits trusted the leftmost `X-Forwarded-For` entry | Low | Anyone | Fixed |
 
 ### 1. Claimed devices were not tied to the people asked for (fixed)
@@ -158,8 +158,35 @@ minutes. Unit tests for the classifier and the transport (including a real reque
 local server under the development flag); integration tests for refusal and both limits.
 Trade-off: a peer whose name resolves to both a public and an internal address is
 refused, since the attacker could control which one is used.
-- **12.** Any member account can register an epoch's delivery key first, blocking
-  sealed sending for that epoch.
+
+### 12. Any member account could claim an epoch's delivery key first (fixed)
+
+The first registration of an epoch's delivery key won and any different key was
+refused, so a member account (or a peer server, for a federated conversation) could
+register random bytes and every sealed post of that epoch failed its tag check.
+
+Options considered. The server cannot check a key against the group without seeing
+inside MLS. Binding registration to the committer moves the problem to a malicious
+committer, needs the key before the commit is merged in the browser, and leaves an
+epoch without sealed sending when the committer goes offline. Signing the key with an
+MLS credential would need a core API and would tell the server which member registered.
+
+Fix (`src/Mls/DeliveryService.php`, `src/Repository/ConversationRepository.php`,
+`src/Federation/FederatedConversations.php`, `database/schema.sql`): an epoch holds up to
+four candidate keys, and a sealed tag is accepted under any of them. Each account may
+add one new candidate per epoch and each peer server two; registering a key already
+held costs nothing, so honest members, who all derive the same bytes, use one slot
+between them. The browser (`public/assets/app.js`) registers its own key and retries
+once when a sealed post is refused with 403, which is what a wrong first key causes.
+Integration tests cover a bogus first key locally and through a mirror.
+
+Trade-offs: blocking an epoch now needs four member accounts, or two peer servers, in
+the group acting together. A wrong candidate lets whoever holds it post tagged
+ciphertext into that epoch, which any member could already do with the real key;
+browsers drop what does not decrypt. Each candidate costs one more HMAC per sealed
+post. The retry is a session-carrying registration right before a post, which links
+that account to it as the first registration of an epoch does (finding 6); it happens
+only when a wrong key is present.
 
 ### 13. Rate limits trusted the leftmost `X-Forwarded-For` entry (fixed)
 

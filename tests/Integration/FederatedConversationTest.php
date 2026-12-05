@@ -48,8 +48,8 @@ final class FederatedConversationTest extends IntegrationTestCase
             $app = $this->appWithDatabase();
             $federation = new Federation($host, $app->transparency(), $app->suitePolicy(), $app->users(), $app->devices(), new Peers($app->pdo()), $this->transport(), $app->redis(), true);
             $delivery = new OutboxDelivery($federation, new Outbox($app->pdo()));
-            $federated = new FederatedConversations($federation, $app->conversations(), $app->messages(), $app->devices(), $app->users(), new Outbox($app->pdo()), $app->events(), $delivery, $app->keyPackageThrottle());
-            $mls = new DeliveryService($app->devices(), $app->users(), $app->conversations(), $app->messages(), $app->transparency(), $app->events(), $app->chat(), $federated, null, $app->keyPackageThrottle());
+            $federated = new FederatedConversations($federation, $app->conversations(), $app->messages(), $app->devices(), $app->users(), new Outbox($app->pdo()), $app->events(), $delivery, $app->keyPackageThrottle(), $app->rateLimiter());
+            $mls = new DeliveryService($app->devices(), $app->users(), $app->conversations(), $app->messages(), $app->transparency(), $app->events(), $app->chat(), $federated, null, $app->keyPackageThrottle(), $app->rateLimiter());
             $this->servers[$host] = ['federation' => $federation, 'federated' => $federated, 'delivery' => $delivery, 'mls' => $mls];
         }
 
@@ -351,7 +351,7 @@ final class FederatedConversationTest extends IntegrationTestCase
 
         // Bob registers the delivery key on the mirror; the origin learns it too.
         $b['mls']->registerDeliveryKey($s['bob']['id'], $s['mirror'], 1, base64_encode($key));
-        self::assertSame($key, $this->appWithDatabase()->conversations()->deliveryKey($s['origin'], 1));
+        self::assertSame([$key], $this->appWithDatabase()->conversations()->deliveryKeys($s['origin'], 1));
 
         $blob = self::blob();
         $tag = base64_encode(sodium_crypto_auth(DeliveryService::sealedMessage($s['mirror'], 1, $blob), $key));
@@ -365,6 +365,30 @@ final class FederatedConversationTest extends IntegrationTestCase
         // The same post again is a replay.
         $this->assertHttpError(409, fn () => $b['mls']->sendSealed($s['mirror'], 1, $blob, $tag));
         unset($a);
+    }
+
+    public function testABogusDeliveryKeyFromAPeerDoesNotBlockSealedPosts(): void
+    {
+        $s = $this->openConversation();
+        $a = $this->server('a.test');
+        $b = $this->server('b.test');
+        $this->appWithDatabase()->redis()->del("ams:rl:dk:hb.test:{$s['origin']}:1");
+
+        // b.test (or one of its members) gets in first with bytes that are not the key.
+        $bogus = random_bytes(32);
+        $a['federated']->receiveForward('b.test', $s['origin'], ['kind' => 'delivery-key', 'epoch' => 1, 'key' => base64_encode($bogus)]);
+        // Bob registers the real key through the mirror; the origin takes it as a second candidate.
+        $key = random_bytes(32);
+        $b['mls']->registerDeliveryKey($s['bob']['id'], $s['mirror'], 1, base64_encode($key));
+        self::assertEqualsCanonicalizing([$bogus, $key], $this->appWithDatabase()->conversations()->deliveryKeys($s['origin'], 1));
+
+        $blob = self::blob();
+        $tag = base64_encode(sodium_crypto_auth(DeliveryService::sealedMessage($s['mirror'], 1, $blob), $key));
+        self::assertNull($b['mls']->sendSealed($s['mirror'], 1, $blob, $tag)['message']['sender_id']);
+
+        // A peer adds at most two candidates per epoch; repeating a held one is free.
+        $a['federated']->receiveForward('b.test', $s['origin'], ['kind' => 'delivery-key', 'epoch' => 1, 'key' => base64_encode($bogus)]);
+        $this->assertHttpError(409, fn () => $a['federated']->receiveForward('b.test', $s['origin'], ['kind' => 'delivery-key', 'epoch' => 1, 'key' => base64_encode(random_bytes(32))]));
     }
 
     public function testAMirrorDoesNotTrustKeysTheOriginMadeUp(): void

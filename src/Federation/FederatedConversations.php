@@ -12,6 +12,7 @@ use Deost\Ams\Repository\ConversationRepository;
 use Deost\Ams\Repository\DeviceRepository;
 use Deost\Ams\Repository\MessageRepository;
 use Deost\Ams\Repository\UserRepository;
+use Deost\Ams\Support\RateLimiter;
 
 /**
  * Conversations whose members live on more than one server.
@@ -43,6 +44,7 @@ final class FederatedConversations
         private readonly EventBus $events,
         private readonly OutboxDelivery $delivery,
         private readonly ?KeyPackageThrottle $claims = null,
+        private readonly ?RateLimiter $limiter = null,
     ) {
     }
 
@@ -535,7 +537,7 @@ final class FederatedConversations
 
         switch ((string) ($body['kind'] ?? '')) {
             case 'delivery-key':
-                $this->applyDeliveryKey($id, (int) ($body['epoch'] ?? 0), $body['key'] ?? null);
+                $this->applyDeliveryKey($id, (int) ($body['epoch'] ?? 0), self::deliveryKeyBytes($body['key'] ?? null));
                 break;
 
             case 'device-revoked':
@@ -593,8 +595,19 @@ final class FederatedConversations
                 if ($epoch !== $current) {
                     throw new HttpError(409, 'The group moved to a new epoch. Process pending commits and try again.');
                 }
-                $this->applyDeliveryKey($conversationId, $epoch, $body['key'] ?? null);
-                $this->fanOutDeliveryKey($conversationId, $epoch, (string) $this->conversations->deliveryKey($conversationId, $epoch), $host);
+                // A peer speaks for all its members in the group, any of whom may be
+                // wrong, so it may add two new candidates per epoch.
+                $raw = self::deliveryKeyBytes($body['key'] ?? null);
+                $held = in_array($raw, $this->conversations->deliveryKeys($conversationId, $epoch), true);
+                $charge = "dk:h{$host}:{$conversationId}:{$epoch}";
+                if (!$held && $this->limiter !== null && $this->limiter->count($charge) >= 2) {
+                    throw new HttpError(409, 'Your server already registered two delivery keys for this epoch.');
+                }
+                $this->applyDeliveryKey($conversationId, $epoch, $raw);
+                if (!$held) {
+                    $this->limiter?->hit($charge, DeliveryService::DELIVERY_KEY_WINDOW);
+                    $this->fanOutDeliveryKey($conversationId, $epoch, $raw, $host);
+                }
 
                 return ['epoch' => $epoch, 'sealed' => true];
 
@@ -622,9 +635,8 @@ final class FederatedConversations
                     // The browser bound the tag to the mirror's id for the conversation.
                     // The origin holds the same delivery key, so it checks the tag too
                     // instead of taking the mirror's word for it.
-                    $key = $this->conversations->deliveryKey($conversationId, $epoch);
                     $blobB64 = is_string($body['blob'] ?? null) ? $body['blob'] : '';
-                    if ($key === null || !sodium_crypto_auth_verify($tag, DeliveryService::sealedMessage((int) ($body['mirror_id'] ?? 0), $epoch, $blobB64), $key)) {
+                    if (!DeliveryService::tagVerifies($tag, DeliveryService::sealedMessage((int) ($body['mirror_id'] ?? 0), $epoch, $blobB64), $this->conversations->deliveryKeys($conversationId, $epoch))) {
                         throw new HttpError(403, 'The delivery tag does not match this group and epoch.');
                     }
                 }
@@ -823,14 +835,20 @@ final class FederatedConversations
         }
     }
 
-    private function applyDeliveryKey(int $conversationId, int $epoch, mixed $key): void
+    private static function deliveryKeyBytes(mixed $key): string
     {
         $raw = is_string($key) ? base64_decode($key, true) : false;
         if ($raw === false || strlen($raw) !== SODIUM_CRYPTO_AUTH_KEYBYTES) {
             throw new HttpError(422, 'Malformed delivery key.');
         }
-        if (!$this->conversations->setDeliveryKey($conversationId, $epoch, $raw)) {
-            throw new HttpError(409, 'Another member registered a different delivery key for this epoch.');
+
+        return $raw;
+    }
+
+    private function applyDeliveryKey(int $conversationId, int $epoch, string $raw): void
+    {
+        if (!$this->conversations->addDeliveryKey($conversationId, $epoch, $raw, DeliveryService::MAX_DELIVERY_KEYS)) {
+            throw new HttpError(409, 'This epoch already holds as many delivery keys as it can.');
         }
     }
 

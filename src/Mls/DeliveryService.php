@@ -13,6 +13,7 @@ use Deost\Ams\Repository\ConversationRepository;
 use Deost\Ams\Repository\DeviceRepository;
 use Deost\Ams\Repository\MessageRepository;
 use Deost\Ams\Repository\UserRepository;
+use Deost\Ams\Support\RateLimiter;
 use Deost\Ams\Transparency\TransparencyLog;
 
 /**
@@ -28,6 +29,13 @@ final class DeliveryService
 {
     public const MAX_KEY_PACKAGES = 50;
     public const MAX_BLOB = 2 * 1024 * 1024;
+    /**
+     * Candidate delivery keys one epoch may hold. Honest members all register the same
+     * key; every extra one comes from a member account (one each) or a peer server (two
+     * each) and costs one more HMAC per sealed post, so the number stays small.
+     */
+    public const MAX_DELIVERY_KEYS = 4;
+    public const DELIVERY_KEY_WINDOW = 30 * 86400;
 
     public function __construct(
         private readonly DeviceRepository $devices,
@@ -40,6 +48,7 @@ final class DeliveryService
         private readonly ?FederatedConversations $federated = null,
         private readonly ?CommunityService $communities = null,
         private readonly ?KeyPackageThrottle $claims = null,
+        private readonly ?RateLimiter $limiter = null,
     ) {
     }
 
@@ -506,9 +515,32 @@ final class DeliveryService
     }
 
     /**
-     * Members derive the epoch's delivery key from the MLS exporter and the first one
-     * to reach the epoch registers it here. The server can verify sealed tags with it
-     * and nothing else: it is not a message key and does not come from one.
+     * Whether a sealed tag verifies under any of an epoch's candidate keys.
+     *
+     * @param list<string> $keys
+     */
+    public static function tagVerifies(string $tag, string $message, array $keys): bool
+    {
+        if (strlen($tag) !== SODIUM_CRYPTO_AUTH_BYTES) {
+            return false;
+        }
+        foreach ($keys as $key) {
+            if (sodium_crypto_auth_verify($tag, $message, $key)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Members derive the epoch's delivery key from the MLS exporter and register it
+     * here. The server can verify sealed tags with it and nothing else: it is not a
+     * message key and does not come from one.
+     *
+     * The server cannot tell the right key from a wrong one, so an epoch holds a few
+     * candidates and a tag may verify under any of them. Each account may add one new
+     * candidate per epoch; a key already held costs nothing.
      *
      * @return array{epoch: int, sealed: bool}
      */
@@ -522,18 +554,24 @@ final class DeliveryService
         if ($raw === false || strlen($raw) !== SODIUM_CRYPTO_AUTH_KEYBYTES) {
             throw new HttpError(422, 'Malformed delivery key.');
         }
-        if ($conversation['origin_host'] !== null && $this->federated !== null) {
-            // The origin checks sealed posts too, so it has to agree on the key first.
+        $held = in_array($raw, $this->conversations->deliveryKeys($conversationId, $epoch), true);
+        $charge = "dk:u{$userId}:{$conversationId}:{$epoch}";
+        if (!$held && $this->limiter !== null && $this->limiter->count($charge) >= 1) {
+            throw new HttpError(409, 'You already registered a different delivery key for this epoch.');
+        }
+        if (!$held && $conversation['origin_host'] !== null && $this->federated !== null) {
+            // The origin checks sealed posts too, so it has to hold the key first.
             $this->federated->forward($conversation, ['kind' => 'delivery-key', 'epoch' => $epoch, 'key' => $key]);
         }
-        if (!$this->conversations->setDeliveryKey($conversationId, $epoch, $raw)) {
-            // Another member registered a different key. Everyone derives the same value
-            // from the group, so one of them is not running the group this server sees.
-            throw new HttpError(409, 'Another member registered a different delivery key for this epoch.');
+        if (!$this->conversations->addDeliveryKey($conversationId, $epoch, $raw, self::MAX_DELIVERY_KEYS)) {
+            throw new HttpError(409, 'This epoch already holds as many delivery keys as it can.');
         }
-        if ($conversation['origin_host'] === null && $this->federated !== null) {
-            $this->federated->fanOutDeliveryKey($conversationId, $epoch, $raw);
-            $this->federated->flush();
+        if (!$held) {
+            $this->limiter?->hit($charge, self::DELIVERY_KEY_WINDOW);
+            if ($conversation['origin_host'] === null && $this->federated !== null) {
+                $this->federated->fanOutDeliveryKey($conversationId, $epoch, $raw);
+                $this->federated->flush();
+            }
         }
 
         return ['epoch' => $epoch, 'sealed' => true];
@@ -554,14 +592,13 @@ final class DeliveryService
     public function sendSealed(int $conversationId, int $epoch, string $message, string $tag, ?\Closure $admit = null): array
     {
         $conversation = $this->conversations->find($conversationId);
-        $key = $this->conversations->deliveryKey($conversationId, $epoch);
+        $keys = $this->conversations->deliveryKeys($conversationId, $epoch);
         // One answer for "no such group", "not MLS" and "no key yet": a stranger learns nothing.
-        if ($conversation === null || ($conversation['protocol'] ?? 'v3') !== 'mls' || $key === null) {
+        if ($conversation === null || ($conversation['protocol'] ?? 'v3') !== 'mls' || $keys === []) {
             throw new HttpError(404, 'Conversation not found.');
         }
         $rawTag = base64_decode($tag, true);
-        if ($rawTag === false || strlen($rawTag) !== SODIUM_CRYPTO_AUTH_BYTES
-            || !sodium_crypto_auth_verify($rawTag, self::sealedMessage($conversationId, $epoch, $message), $key)) {
+        if ($rawTag === false || !self::tagVerifies($rawTag, self::sealedMessage($conversationId, $epoch, $message), $keys)) {
             throw new HttpError(403, 'The delivery tag does not match this group and epoch.');
         }
         if ($admit !== null) {

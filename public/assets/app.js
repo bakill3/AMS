@@ -1562,7 +1562,13 @@ async function transmit(c, payload) {
     const { message: blob, tag } = Mls.seal(c, payload);
     const kept = { p: payload, s: me.username };
     state.sentMls.set(tag, kept);
-    const { message } = await Mls.postSealed(c, blob, tag);
+    // A 403 means no key the server holds for this epoch is ours: another member
+    // registered a wrong one first. Add ours and post the same ciphertext once more.
+    const { message } = await Mls.postSealed(c, blob, tag).catch(async (e) => {
+      if (e?.status !== 403) throw e;
+      await Mls.registerDeliveryKey(c);
+      return Mls.postSealed(c, blob, tag);
+    });
     state.sentMls.set(message.id, kept);
     Mls.remember(message.id, payload, c.id, me.username);
     rendered.add(message.id);
