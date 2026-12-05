@@ -10,6 +10,12 @@ x-app-env: &app-env
   # Federation identity. The browser scenarios look a user up as name@proxy, which
   # resolves to this same stack from inside the network.
   AMS_HOST: ${AMS_HOST:-proxy}
+  # DEVELOPMENT ONLY. Plain-HTTP federation lets the two servers of this stack talk over
+  # the Docker network without certificates. It also means a peer's log key is pinned
+  # on first contact over an unauthenticated connection, which anyone on the path can
+  # replace, and (through FEDERATION_ALLOW_PRIVATE, which follows it) that peers on
+  # private and loopback addresses are allowed. Set FEDERATION_ALLOW_HTTP=false for any
+  # deployment that federates with real servers.
   FEDERATION_ALLOW_HTTP: ${FEDERATION_ALLOW_HTTP:-true}
   APP_KEY: ${APP_KEY:-}
   RANDOMORG_API_KEY: ${RANDOMORG_API_KEY:-}

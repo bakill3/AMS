@@ -9,6 +9,7 @@ use Deost\Ams\Http\Request;
 use Deost\Ams\Mls\SuitePolicy;
 use Deost\Ams\Repository\DeviceRepository;
 use Deost\Ams\Repository\UserRepository;
+use Deost\Ams\Support\RateLimiter;
 use Deost\Ams\Transparency\MerkleTree;
 use Deost\Ams\Transparency\TransparencyLog;
 
@@ -29,6 +30,16 @@ final class Federation
     public const DOC_CONTEXT = 'ams:server-doc:v1:';
     public const S2S_CONTEXT = 'ams:s2s:v1:';
     public const CLOCK_SKEW_SECONDS = 300;
+    /**
+     * A known peer's document is cached for ten minutes, so an honest peer costs about one
+     * fetch per window. These bound how often a stranger can make this server fetch one:
+     * per named host whoever asks, and per address for hosts not yet pinned.
+     */
+    public const DOC_FETCHES_PER_HOST = 20;
+    public const FIRST_CONTACTS_PER_ADDRESS = 30;
+    public const FETCH_WINDOW = 600;
+
+    private readonly RateLimiter $limiter;
 
     public function __construct(
         private readonly ?string $host,
@@ -41,6 +52,7 @@ final class Federation
         private readonly \Redis $redis,
         private readonly bool $allowPlainHttp = false,
     ) {
+        $this->limiter = new RateLimiter($redis);
     }
 
     public function enabled(): bool
@@ -141,6 +153,9 @@ final class Federation
         $known = $this->peers->find($host);
         if ($known !== null && $this->redis->exists("ams:fed:doc:{$host}") === 1) {
             return $known;
+        }
+        if (!$this->limiter->attempt("fed-doc:{$host}", self::DOC_FETCHES_PER_HOST, self::FETCH_WINDOW)) {
+            throw new FederationException("{$host} was looked up too often; try again in a few minutes.");
         }
         $res = $this->transport->request('GET', $this->origin($host) . '/.well-known/ams');
         if ($res['status'] !== 200) {
@@ -312,6 +327,11 @@ final class Federation
             $host = self::validHost($host);
             if ($host === $this->host) {
                 throw new FederationException('A server does not federate with itself.');
+            }
+            // Before a host is pinned, the request is from nobody this server knows.
+            if ($this->peers->find($host) === null
+                && !$this->limiter->attempt('fed-first:' . $request->ip(), self::FIRST_CONTACTS_PER_ADDRESS, self::FETCH_WINDOW)) {
+                throw new HttpError(429, 'Too many first contacts from this address; try again in a few minutes.');
             }
             $peer = $this->peer($host);
         } catch (FederationException $e) {

@@ -36,7 +36,7 @@ this document, with a test where one is noted.
 | 8 | A peer could mark third-party devices revoked everywhere | Medium | Peer | Fixed |
 | 9 | Forged sealed posts could use up a group's rate limit | Medium | Anyone | Fixed |
 | 10 | Key-package claims are not rate limited | Low | Account, peer | Open |
-| 11 | First-contact peer lookups fetch any host | Low | Anyone | Open |
+| 11 | First-contact peer lookups fetched any host | Low | Anyone | Fixed |
 | 12 | Any member account can claim an epoch's delivery key first | Low | Member | Open |
 | 13 | Rate limits trusted the leftmost `X-Forwarded-For` entry | Low | Anyone | Fixed |
 
@@ -121,9 +121,29 @@ Integration test added.
 
 - **10.** Key-package claims have no rate limit, locally or over federation, so
   packages can be drained until a device tops them up.
-- **11.** An unauthenticated federation request makes the server fetch
-  `https://<claimed host>/.well-known/ams` before checking the signature; private and
-  loopback hosts are allowed. Mitigated by fixed path, GET only, TLS and no redirects.
+
+### 11. First-contact peer lookups fetched any host (fixed)
+
+An unauthenticated federation request makes the server fetch
+`https://<claimed host>/.well-known/ams` before it can check the signature, and private
+and loopback hosts were allowed. Mitigated by fixed path, GET only, TLS and no redirects.
+
+Fix (`src/Federation/PeerAddress.php`, `src/Federation/CurlTransport.php`,
+`src/Federation/Federation.php`): every federation request resolves the host first and
+refuses it if any address it resolves to is loopback, private, carrier-grade NAT,
+link-local, unique-local, multicast, unspecified or otherwise reserved, for IPv4 and
+IPv6, including IPv4-mapped, NAT64 and 6to4 forms. curl then connects to the checked
+addresses (`CURLOPT_RESOLVE`), so a name cannot pass the check and rebind; certificates
+are still verified against the name. Only http and https, no redirects, no proxy.
+Loopback, private and unique-local peers are allowed only with
+`FEDERATION_ALLOW_PRIVATE`, which defaults to the development switch
+`FEDERATION_ALLOW_HTTP`; link-local (cloud metadata), multicast and unspecified are
+refused even then. Document fetches are limited to 20 per host per 10 minutes whoever
+asks, and requests naming a host that is not yet pinned to 30 per client address per 10
+minutes. Unit tests for the classifier and the transport (including a real request to a
+local server under the development flag); integration tests for refusal and both limits.
+Trade-off: a peer whose name resolves to both a public and an internal address is
+refused, since the attacker could control which one is used.
 - **12.** Any member account can register an epoch's delivery key first, blocking
   sealed sending for that epoch.
 

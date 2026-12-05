@@ -35,7 +35,7 @@ final class FederatedConversationTest extends IntegrationTestCase
     {
         parent::setUp();
         $app = $this->appWithDatabase();
-        $app->redis()->del('ams:fed:doc:a.test', 'ams:fed:doc:b.test');
+        $app->redis()->del('ams:fed:doc:a.test', 'ams:fed:doc:b.test', 'ams:rl:fed-doc:a.test', 'ams:rl:fed-doc:b.test', 'ams:rl:fed-first:0.0.0.0');
         $app->pdo()->exec("DELETE FROM federation_peers WHERE host IN ('a.test', 'b.test')");
         $app->pdo()->exec('DELETE FROM federation_outbox');
     }

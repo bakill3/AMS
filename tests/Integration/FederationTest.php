@@ -29,7 +29,7 @@ final class FederationTest extends IntegrationTestCase
     {
         if (!isset($this->servers[$host])) {
             $app = $this->appWithDatabase();
-            $app->redis()->del("ams:fed:doc:a.test", "ams:fed:doc:b.test");
+            $app->redis()->del("ams:fed:doc:a.test", "ams:fed:doc:b.test", 'ams:rl:fed-doc:a.test', 'ams:rl:fed-doc:b.test', 'ams:rl:fed-first:0.0.0.0');
             $app->pdo()->exec("DELETE FROM federation_peers WHERE host IN ('a.test', 'b.test')");
             $this->servers[$host] = new Federation($host, $app->transparency(), $app->suitePolicy(), $app->users(), $app->devices(), new Peers($app->pdo()), $this->transport(), $app->redis(), true);
         }

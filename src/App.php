@@ -24,6 +24,7 @@ use Deost\Ams\Federation\FederatedConversations;
 use Deost\Ams\Federation\Outbox;
 use Deost\Ams\Federation\OutboxDelivery;
 use Deost\Ams\Federation\Federation;
+use Deost\Ams\Federation\PeerAddress;
 use Deost\Ams\Federation\Peers;
 use Deost\Ams\Http\Kernel;
 use Deost\Ams\Mls\DeliveryService;
@@ -187,6 +188,10 @@ final class App
     /**
      * AMS_HOST is this server's public host name (with port if not the default). Unset,
      * the server neither serves nor makes federation requests.
+     *
+     * Peers on loopback, private and unique-local addresses are refused unless
+     * FEDERATION_ALLOW_PRIVATE is set; it defaults to FEDERATION_ALLOW_HTTP, the
+     * development switch the local two-server setups already use.
      */
     public function federation(): Federation
     {
@@ -197,7 +202,7 @@ final class App
             $this->users(),
             $this->devices(),
             new Peers($this->pdo()),
-            new FederationTransport(),
+            new FederationTransport(8.0, new PeerAddress(Env::bool('FEDERATION_ALLOW_PRIVATE', Env::bool('FEDERATION_ALLOW_HTTP')))),
             $this->redis(),
             Env::bool('FEDERATION_ALLOW_HTTP'),
         ));
