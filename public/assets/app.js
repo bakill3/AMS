@@ -474,6 +474,11 @@ function upsert(c) {
   // The server counts every row as unread, cover rows included; this client knows
   // which of those it has already decrypted and dropped.
   if (existing?.coverUnread && typeof c.unread === 'number') c = { ...c, unread: Math.max(0, c.unread - existing.coverUnread) };
+  // Our own sealed posts, until a read marker passes them (see send()).
+  if (existing?.ownSealed?.size && typeof c.unread === 'number') {
+    for (const id of existing.ownSealed) if (id <= (existing.readUpTo || 0)) existing.ownSealed.delete(id);
+    c = { ...c, unread: Math.max(0, c.unread - existing.ownSealed.size) };
+  }
   // A cover row must not move the conversation up the list or replace its preview.
   if (existing?.last_message && c.last_message && isHidden(decode(c.last_message).payload)) c = { ...c, last_message: existing.last_message };
   state.conversations.set(c.id, existing ? { ...existing, ...c } : c);
@@ -1493,8 +1498,9 @@ async function send(retried = false) {
       // signed-in "read up to N" milliseconds after row N would tell it, so the marker
       // waits a random 3 to 20 s, like a recipient opening the message, and then reads
       // up to our own row, whether or not the conversation is still open. Until then the
-      // server counts the row as unread for us, so it is set aside like a cover row.
-      if (conv) conv.coverUnread = (conv.coverUnread || 0) + 1;
+      // server counts the row as unread for us, so upsert() leaves it out of the badge
+      // for as long as no read marker has passed it.
+      if (conv) (conv.ownSealed ??= new Set()).add(message.id);
       setTimeout(() => markOwnRead(c.id, message.id), 3000 + Math.random() * 17000);
     }
     Cover.onActivity();
@@ -1794,7 +1800,6 @@ async function markOwnRead(id, ownId) {
   const t = thread(id);
   if (t.messages.some((m) => m.id > ownId && m.sender_id !== me.id && !m.control && !isHidden(m.payload))) return;
   c.readUpTo = ownId;
-  c.coverUnread = 0;
   try { await api(`/api/conversations/${id}/read`, { method: 'POST', body: { message_id: ownId } }); } catch { /* non-critical */ }
 }
 
