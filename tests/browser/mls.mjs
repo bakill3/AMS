@@ -43,6 +43,24 @@ async function login(s, user) {
 }
 const suffix = Math.random().toString(16).slice(2, 8);
 const alice = await session('alice'); const bob = await session('bob'); const carol = await session('carol');
+await step('the page pins every module and the wasm core: altered or unlisted code is refused', async () => {
+  const page = await alice.ctx.newPage();
+  try {
+    await page.route('**/assets/crdt.js', async (r) => { const orig = await r.fetch(); await r.fulfill({ response: orig, body: (await orig.text()) + String.fromCharCode(10) + '// altered' }); });
+    await page.route('**/assets/core/ams_core_bg.wasm', async (r) => { const orig = await r.fetch(); const b = await orig.body(); b[100] ^= 1; await r.fulfill({ response: orig, body: b }); });
+    await page.goto(`${BASE}/login`);
+    const got = await page.evaluate(async () => {
+      const load = (u) => import(u).then(() => 'loaded', () => 'blocked');
+      const pin = document.querySelector('meta[name="core-wasm-integrity"]')?.content;
+      const wasm = await fetch('/assets/core/ams_core_bg.wasm', { integrity: pin }).then((r) => r.arrayBuffer()).then(() => 'loaded', () => 'blocked');
+      return { genuine: await load('/assets/transparency.js'), altered: await load('/assets/crdt.js'), unlisted: await load('/assets/noise.js?unlisted'), wasm };
+    });
+    const want = { genuine: 'loaded', altered: 'blocked', unlisted: 'blocked', wasm: 'blocked' };
+    if (JSON.stringify(got) !== JSON.stringify(want)) throw new Error('integrity pins not enforced: ' + JSON.stringify(got));
+  } finally {
+    await page.close();
+  }
+});
 await step('three users sign in', async () => { await Promise.all([login(alice, 'alice'), login(bob, 'bob'), login(carol, 'carol')]); });
 await step('each tab registered an MLS device', async () => {
   for (const s of [alice, bob, carol]) {

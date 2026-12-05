@@ -93,6 +93,11 @@ jobs:
       - name: Integration tests inside the stack
         run: docker compose --profile test run --rm test
 
+      # The client the stack serves must be exactly the committed one: every pinned module,
+      # the wasm core, and the bytes served for each.
+      - name: Served client matches the commit
+        run: node bin/verify-client.mjs http://localhost:8080 HEAD
+
       - name: Logs on failure
         if: failure()
         run: sh .github/scripts/compose-failure-annotations.sh
