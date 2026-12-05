@@ -62,6 +62,14 @@ jobs:
           AMS_BENCH_ROUNDS: "20"
           AMS_SHOTS: ${{ github.workspace }}/bench/out
         run: npm install && npx playwright install --with-deps chromium && node federation.mjs
+      # Notices are readable from the API without a token, unlike summaries and artifacts.
+      - name: Publish results as notices
+        if: always()
+        run: |
+          test -f bench/out/runner.txt && echo "::notice title=runner::$(paste -sd ";" bench/out/runner.txt)"
+          test -f bench/out/core.json && node -e "for (const r of require('./bench/out/core.json')) console.log('::notice title=core::' + r.name + ': ' + r.value + ' ' + r.unit)"
+          test -f bench/out/server.json && node -e "const j=require('./bench/out/server.json'); const f=(o)=>Object.entries(o).filter(([,v])=>typeof v!=='object').map(([k,v])=>k+'='+v).join(' '); console.log('::notice title=server send sequential::'+f(j.send_sequential)); console.log('::notice title=server send concurrent::'+f(j.send_concurrent)); console.log('::notice title=server streams::connected='+j.streams_connected+' of '+j.streams); j.fanout.forEach((r,i)=>console.log('::notice title=server fanout '+i+'::'+f(r))); for (const [n,v] of Object.entries(j.docker_with_streams_open||{})) console.log('::notice title=memory with streams open::'+n+' '+v.memory+' cpu '+v.cpu)"
+          true
       - name: Summary
         if: always()
         run: |
