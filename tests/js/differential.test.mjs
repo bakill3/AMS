@@ -97,7 +97,9 @@ test('padding is identical byte for byte', { skip }, async () => {
 
 const ids = fc.record({ cid: fc.integer({ min: 1, max: 2 ** 31 - 1 }), epoch: fc.integer({ min: 0, max: 2 ** 31 - 1 }), sender: fc.integer({ min: 1, max: 2 ** 31 - 1 }), counter: fc.integer({ min: 1, max: 2 ** 31 - 1 }) });
 // Message payloads as the client builds them: objects of strings, numbers and booleans.
-const payload = fc.dictionary(fc.string({ maxLength: 12 }), fc.oneof(fc.string({ maxLength: 120, unit: 'grapheme' }), fc.integer(), fc.boolean()), { maxKeys: 6, noNullPrototype: true });
+// Keys start with a letter: PHP decodes {"0": x} as the list [x], and real payloads
+// only use named fields (text, v, id, ...).
+const payload = fc.dictionary(fc.stringMatching(/^[a-z][a-z0-9_]{0,11}$/), fc.oneof(fc.string({ maxLength: 120, unit: 'grapheme' }), fc.integer(), fc.boolean()), { maxKeys: 6, noNullPrototype: true });
 
 test('an envelope sealed in PHP opens in the browser, and only under its own ids', { skip }, async () => {
   const signer = sodium.crypto_sign_keypair();

@@ -1584,9 +1584,9 @@ async function send(retried = false) {
       retryUndecoded(c.id);
       // The server cannot mark our own sealed row read: it does not know we sent it. A
       // signed-in "read up to N" milliseconds after row N would tell it, so the marker
-      // waits a random 3 to 20 s, like a recipient opening the message. markRead skips
-      // it if the user has moved on; opening the conversation again marks it then.
-      setTimeout(() => markRead(c.id), 3000 + Math.random() * 17000);
+      // waits a random 3 to 20 s, like a recipient opening the message, and then reads
+      // up to our own row, whether or not the conversation is still open.
+      setTimeout(() => markOwnRead(c.id, message.id), 3000 + Math.random() * 17000);
     }
     Cover.onActivity();
   } catch (e) {
@@ -1875,6 +1875,17 @@ function clearAttachment() {
   renderComposerContext();
   updateComposer();
   renderPendingUploads(current());
+}
+
+// The delayed marker for our own sealed post (see send). It never moves past rows from
+// others that arrived since: those stay unread until the user opens the conversation.
+async function markOwnRead(id, ownId) {
+  const c = state.conversations.get(id);
+  if (!c || (c.readUpTo || 0) >= ownId) return;
+  const t = thread(id);
+  if (t.messages.some((m) => m.id > ownId && m.sender_id !== me.id && !m.control && !isHidden(m.payload))) return;
+  c.readUpTo = ownId;
+  try { await api(`/api/conversations/${id}/read`, { method: 'POST', body: { message_id: ownId } }); } catch { /* non-critical */ }
 }
 
 async function markRead(id) {
