@@ -18,7 +18,13 @@ x-app-env: &app-env
   ROTATE_EVERY_MESSAGES: ${ROTATE_EVERY_MESSAGES:-500}
   ROTATE_EVERY_SECONDS: ${ROTATE_EVERY_SECONDS:-604800}
   WEBAUTHN_RP_ID: ${WEBAUTHN_RP_ID:-}
-  TRUST_PROXY: "true"
+  # The web container publishes no port, so on this network only Caddy (and the Tor
+  # container through Caddy) connect to it. Caddy replaces any X-Forwarded-For it
+  # receives with the address of the connecting client, which the server then uses
+  # for rate limits. The peer profile's port is reached without Caddy, through the
+  # Docker gateway, which is in these ranges; it is bound to loopback, so only local
+  # processes can send it a forwarded address.
+  TRUSTED_PROXIES: ${TRUSTED_PROXIES:-10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
   # Calls: STUN/TURN servers handed to browsers. The turn profile below runs coturn.
   ICE_STUN_URLS: ${ICE_STUN_URLS:-}
   ICE_TURN_URLS: ${ICE_TURN_URLS:-}

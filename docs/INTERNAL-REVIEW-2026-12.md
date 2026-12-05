@@ -38,7 +38,7 @@ this document, with a test where one is noted.
 | 10 | Key-package claims are not rate limited | Low | Account, peer | Open |
 | 11 | First-contact peer lookups fetch any host | Low | Anyone | Open |
 | 12 | Any member account can claim an epoch's delivery key first | Low | Member | Open |
-| 13 | Rate limits trust the leftmost `X-Forwarded-For` entry | Low | Anyone | Open (not affected with the bundled proxy) |
+| 13 | Rate limits trusted the leftmost `X-Forwarded-For` entry | Low | Anyone | Fixed |
 
 ### 1. Claimed devices were not tied to the people asked for (fixed)
 
@@ -126,8 +126,21 @@ Integration test added.
   loopback hosts are allowed. Mitigated by fixed path, GET only, TLS and no redirects.
 - **12.** Any member account can register an epoch's delivery key first, blocking
   sealed sending for that epoch.
-- **13.** The client address is the leftmost `X-Forwarded-For` entry. The bundled Caddy
-  overwrites the header, so the Docker setup is not affected.
+
+### 13. Rate limits trusted the leftmost `X-Forwarded-For` entry (fixed)
+
+With `TRUST_PROXY=true` the client address was the leftmost `X-Forwarded-For` entry,
+which the client writes itself unless the proxy replaces the header, so every per-address
+limit could be dodged by sending a new address each time. The bundled Caddy replaces the
+header, so the Docker setup was not affected.
+
+Fix (`src/Http/Request.php`, `src/Support/IpAddress.php`): `TRUST_PROXY` is gone.
+Forwarded headers are believed only when the connection comes from an address in
+`TRUSTED_PROXIES` (a list of addresses and CIDR blocks), and the header is read from the
+right: the client is the first entry that is not a trusted proxy. An entry that is not an
+address stops the walk. `X-Forwarded-Proto` follows the same rule. Unset, nothing is
+believed and `REMOTE_ADDR` is used. `docker-compose.yml` sets the private ranges its Caddy
+connects from. Unit tests cover spoofed, chained, IPv6 and malformed entries.
 
 ### Informational
 
