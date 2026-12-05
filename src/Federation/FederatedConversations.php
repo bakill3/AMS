@@ -6,11 +6,13 @@ namespace Deost\Ams\Federation;
 
 use Deost\Ams\Http\HttpError;
 use Deost\Ams\Mls\DeliveryService;
+use Deost\Ams\Mls\KeyPackageThrottle;
 use Deost\Ams\Realtime\EventBus;
 use Deost\Ams\Repository\ConversationRepository;
 use Deost\Ams\Repository\DeviceRepository;
 use Deost\Ams\Repository\MessageRepository;
 use Deost\Ams\Repository\UserRepository;
+use Deost\Ams\Support\RateLimiter;
 
 /**
  * Conversations whose members live on more than one server.
@@ -41,6 +43,8 @@ final class FederatedConversations
         private readonly Outbox $outbox,
         private readonly EventBus $events,
         private readonly OutboxDelivery $delivery,
+        private readonly ?KeyPackageThrottle $claims = null,
+        private readonly ?RateLimiter $limiter = null,
     ) {
     }
 
@@ -453,12 +457,13 @@ final class FederatedConversations
      * @param list<string> $usernames
      * @return array{devices: list<array<string, mixed>>}
      */
-    public function receiveKeyPackageClaim(array $usernames): array
+    public function receiveKeyPackageClaim(string $host, array $usernames): array
     {
         $names = [];
         foreach ($this->users->findManyByUsername(array_map(static fn ($u) => strtolower(trim($u)), array_slice($usernames, 0, 50))) as $u) {
             $names[(int) $u['id']] = (string) $u['username'];
         }
+        $this->claims?->remote($host, array_map(static fn (int $id): string => "u{$id}", array_keys($names)));
         $devices = $names === [] ? [] : $this->devices->forUsers(array_keys($names));
         $claimed = $this->devices->claimKeyPackages(array_column($devices, 'id'), null);
         $out = [];
@@ -532,7 +537,7 @@ final class FederatedConversations
 
         switch ((string) ($body['kind'] ?? '')) {
             case 'delivery-key':
-                $this->applyDeliveryKey($id, (int) ($body['epoch'] ?? 0), $body['key'] ?? null);
+                $this->applyDeliveryKey($id, (int) ($body['epoch'] ?? 0), self::deliveryKeyBytes($body['key'] ?? null));
                 break;
 
             case 'device-revoked':
@@ -590,8 +595,19 @@ final class FederatedConversations
                 if ($epoch !== $current) {
                     throw new HttpError(409, 'The group moved to a new epoch. Process pending commits and try again.');
                 }
-                $this->applyDeliveryKey($conversationId, $epoch, $body['key'] ?? null);
-                $this->fanOutDeliveryKey($conversationId, $epoch, (string) $this->conversations->deliveryKey($conversationId, $epoch), $host);
+                // A peer speaks for all its members in the group, any of whom may be
+                // wrong, so it may add two new candidates per epoch.
+                $raw = self::deliveryKeyBytes($body['key'] ?? null);
+                $held = in_array($raw, $this->conversations->deliveryKeys($conversationId, $epoch), true);
+                $charge = "dk:h{$host}:{$conversationId}:{$epoch}";
+                if (!$held && $this->limiter !== null && $this->limiter->count($charge) >= 2) {
+                    throw new HttpError(409, 'Your server already registered two delivery keys for this epoch.');
+                }
+                $this->applyDeliveryKey($conversationId, $epoch, $raw);
+                if (!$held) {
+                    $this->limiter?->hit($charge, DeliveryService::DELIVERY_KEY_WINDOW);
+                    $this->fanOutDeliveryKey($conversationId, $epoch, $raw, $host);
+                }
 
                 return ['epoch' => $epoch, 'sealed' => true];
 
@@ -619,9 +635,8 @@ final class FederatedConversations
                     // The browser bound the tag to the mirror's id for the conversation.
                     // The origin holds the same delivery key, so it checks the tag too
                     // instead of taking the mirror's word for it.
-                    $key = $this->conversations->deliveryKey($conversationId, $epoch);
                     $blobB64 = is_string($body['blob'] ?? null) ? $body['blob'] : '';
-                    if ($key === null || !sodium_crypto_auth_verify($tag, DeliveryService::sealedMessage((int) ($body['mirror_id'] ?? 0), $epoch, $blobB64), $key)) {
+                    if (!DeliveryService::tagVerifies($tag, DeliveryService::sealedMessage((int) ($body['mirror_id'] ?? 0), $epoch, $blobB64), $this->conversations->deliveryKeys($conversationId, $epoch))) {
                         throw new HttpError(403, 'The delivery tag does not match this group and epoch.');
                     }
                 }
@@ -820,14 +835,20 @@ final class FederatedConversations
         }
     }
 
-    private function applyDeliveryKey(int $conversationId, int $epoch, mixed $key): void
+    private static function deliveryKeyBytes(mixed $key): string
     {
         $raw = is_string($key) ? base64_decode($key, true) : false;
         if ($raw === false || strlen($raw) !== SODIUM_CRYPTO_AUTH_KEYBYTES) {
             throw new HttpError(422, 'Malformed delivery key.');
         }
-        if (!$this->conversations->setDeliveryKey($conversationId, $epoch, $raw)) {
-            throw new HttpError(409, 'Another member registered a different delivery key for this epoch.');
+
+        return $raw;
+    }
+
+    private function applyDeliveryKey(int $conversationId, int $epoch, string $raw): void
+    {
+        if (!$this->conversations->addDeliveryKey($conversationId, $epoch, $raw, DeliveryService::MAX_DELIVERY_KEYS)) {
+            throw new HttpError(409, 'This epoch already holds as many delivery keys as it can.');
         }
     }
 

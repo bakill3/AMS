@@ -389,7 +389,9 @@ policy is refused if it allows any suite other than the two hybrid ones
 `MLS_128_MLKEM768X25519_AES256GCM_SHA384_Ed25519`). The same check discards a stored
 policy that falls below the floor, and a group found on a weaker suite is re-keyed onto
 the preferred one before the next send. The server can still choose between the two
-hybrid suites.
+hybrid suites. The server applies the same floor to its own configuration: a
+non-hybrid suite in `MLS_CIPHERSUITES` is a configuration error (it may still be
+listed as deprecated).
 
 **Key packages.** Each device publishes MLS KeyPackages on the preferred suite, 20 at
 a time, topped up when fewer than 10 remain. A device that finds the preferred suite
@@ -447,6 +449,11 @@ registered device (409), so a server cannot talk a client down to the weaker pro
 by claiming the others lack MLS. Clients apply the same rule when decoding: an
 envelope of the wrong version is shown as refused, never decrypted.
 
+An operator retires v3 with `V3_CONVERSATIONS`: `no-new` refuses every new v3
+conversation (409), `read-only` also refuses v3 messages and rotations (403). History
+stays readable and the upgrade below keeps working under both. The plan is in
+[POST-QUANTUM.md](POST-QUANTUM.md).
+
 **Devices in the tree.** The server cannot read the ratchet tree, so it keeps its own
 ledger of which devices were welcomed into a group and which a commit removed
 (`conversation_devices`). When a device is revoked, or its owner leaves, every group
@@ -458,12 +465,39 @@ device cannot read what follows even if it kept its snapshot.
 **My other devices.** When a device publishes its first key packages the server tells
 the owner's other sessions (`device.added`). Each session that holds a group adds the
 new device with a normal Add commit, then hands over the plaintexts it has opened in
-that group, sealed to the account's own X25519 key (`crypto_box_seal`), through
-`POST /api/devices/{device}/sync`. The server routes the blob and deletes it once the
-recipient fetches it; it cannot open it. The new device decrypts the blob with its
-identity key, stores the plaintexts under its own snapshot key and renders them. A
-device fetches pending Welcomes and sync blobs as soon as its event stream opens, so
-nothing published before it connected is lost.
+that group through `POST /api/devices/{device}/sync`:
+
+```
+blob = crypto_box_seal(sig₆₄ ‖ json, account X25519 key)
+sig  = Ed25519("ams:device-sync:v2:" ‖ json, account signing key)
+json = {v: 2, id: 16 random bytes in hex, from: {row, device_id}, to: {row, device_id},
+        conversation_id, created, messages: {message_id: {p: payload, s: sender}}}
+```
+
+A sealed box alone does not say who made it, and the server holds the account's
+public box key, so the JSON is signed the way backups are. The server routes the blob
+and deletes it once the recipient fetches it; it cannot open it. The receiving device
+opens it with its identity key and applies it only if the signature verifies under
+the account's own signing key (the key the transparency audit compares with the log),
+`to` names this device, and `conversation_id` and `from.row` match what the server
+says it is delivering. Applying is insert-only: a message the device already keeps is
+never replaced, expired entries are skipped and a blob `id` is applied once. Blobs from
+clients before this format (the bare sealed JSON) cannot be told apart from forgeries
+and are ignored. A device fetches pending Welcomes and sync blobs as soon as its event
+stream opens, so nothing published before it connected is lost.
+
+**Group pins.** The group id in a conversation record comes from the server. Each
+device pins the first group it holds for a conversation, in both directions, in the
+storage that holds its MLS snapshot: when it creates the group, when it joins it from
+a Welcome delivered for that conversation, or the first time it sees the record. A
+record that names a group pinned to another conversation, or moves a pinned
+conversation to another group, is refused: the client drops the group id, locks the
+composer and says why. The only accepted move is a re-keying (`migrate`, below): this
+device holds both groups, the new group's first leaf (its creator) has the credential
+and signature key of a leaf in the old group, and every person with a leaf in the new
+group had one in the old group. A re-keying the device only sees after its creator's
+leaf was removed is refused (fails closed). The first pin is trust on first use; the
+group id is not yet bound to the conversation inside MLS.
 
 **Backups.** A user can download the history a browser has opened as a file:
 
@@ -499,13 +533,18 @@ tag          = HMAC-SHA-256(delivery_key, "ams:sealed:v1:" ‖ conversation_id �
 ```
 
 The first member to send in an epoch registers the key through
-`POST /api/mls/conversations/{id}/delivery-key` (authenticated, so only a member can,
-and a value that differs from one already stored is refused: every member derives the
-same bytes). A sealed post carries `epoch`, `message` and `tag`; the server recomputes
-the tag with the stored key and refuses a mismatch (403), an epoch other than the
+`POST /api/mls/conversations/{id}/delivery-key` (authenticated, so only a member can).
+Every member derives the same bytes, but the server cannot tell them from a wrong value,
+so an epoch holds up to four candidate keys: each account may add one new candidate
+per epoch and each peer server two, and registering a key already held is free. A
+sealed post carries `epoch`, `message` and `tag`; the server recomputes the tag under
+each candidate and refuses a post that matches none (403), an epoch other than the
 current one (409) or an epoch with no key yet (404). The tag is unique per
 conversation, so the same blob cannot be delivered twice. Rate limits for the sealed
 endpoint are per group and per address, since there is no account to charge.
+
+A sealed post refused with 403 is first retried once after registering the client's
+own key, in case another member registered a wrong one first.
 
 A client that gets 409, or 403 on a sealed post, reloads the conversation and any pending
 commits and seals again once. The 403 case covers a device that loaded the conversation
@@ -862,7 +901,8 @@ settings, and it is offered only when the server has the models installed.
 - **Post-quantum only for MLS key establishment.** New MLS groups use the hybrid
   X-Wing KEM (ML-KEM-768 + X25519) from draft-ietf-mls-pq-ciphersuites, through
   OpenMLS. Signatures are still Ed25519, v3 conversations seal epoch keys with X25519
-  only, and a group stays on its suite until a member re-keys it (§8). The draft's
+  only, history sync between an account's devices and backup files are sealed to the
+  account X25519 key ([POST-QUANTUM.md](POST-QUANTUM.md)), and a group stays on its suite until a member re-keys it (§8). The draft's
   ciphersuite number may change before it is an RFC. Post-quantum *authentication*
   (ML-DSA credentials) is deliberately not attempted yet; [PQ-AUTH.md](PQ-AUTH.md)
   records what the standards and libraries offer today and why we wait.

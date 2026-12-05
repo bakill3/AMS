@@ -210,7 +210,7 @@ final class ConversationRepository
         $sql = 'SELECT c.id, c.kind, c.protocol, c.v3_epochs, c.title, c.created_by, c.origin_host, c.origin_id, c.community_id, c.broadcast, c.current_epoch, c.rotation_required, c.created_at,
                        me.last_read_message_id AS my_last_read, me.joined_epoch AS my_joined_epoch,
                        (SELECT key_source FROM conversation_epochs WHERE conversation_id = c.id AND key_source LIKE ' . "'mls:%'" . ' ORDER BY epoch DESC LIMIT 1) AS mls_source,
-                       (SELECT delivery_key IS NOT NULL FROM conversation_epochs WHERE conversation_id = c.id AND epoch = c.current_epoch) AS sealed,
+                       EXISTS (SELECT 1 FROM conversation_delivery_keys WHERE conversation_id = c.id AND epoch = c.current_epoch) AS sealed,
                        m.id AS last_id, m.epoch AS last_epoch, m.sender_id AS last_sender_id, m.device_id AS last_device_id, m.sender_address AS last_sender_address, m.version AS last_version, m.counter AS last_counter, m.kind AS last_kind, m.nonce AS last_nonce,
                        m.ciphertext AS last_ciphertext, m.signature AS last_signature, m.sealed_tag AS last_sealed_tag, m.created_at AS last_created_at,
                        (SELECT COUNT(*) FROM messages mx
@@ -283,28 +283,45 @@ final class ConversationRepository
         }
     }
 
-    /** The delivery key members registered for this epoch, or null while nobody has. */
-    public function deliveryKey(int $conversationId, int $epoch): ?string
+    /**
+     * The candidate delivery keys registered for this epoch, oldest first; empty while
+     * nobody has registered one.
+     *
+     * @return list<string>
+     */
+    public function deliveryKeys(int $conversationId, int $epoch): array
     {
-        $stmt = $this->pdo->prepare('SELECT delivery_key FROM conversation_epochs WHERE conversation_id = ? AND epoch = ?');
+        $stmt = $this->pdo->prepare('SELECT delivery_key FROM conversation_delivery_keys WHERE conversation_id = ? AND epoch = ?');
         $stmt->execute([$conversationId, $epoch]);
-        $key = $stmt->fetchColumn();
 
-        return is_string($key) ? $key : null;
+        return array_values(array_filter($stmt->fetchAll(PDO::FETCH_COLUMN), 'is_string'));
     }
 
     /**
-     * Register the delivery key for an epoch. The first registration wins; a later
-     * one is accepted only if it says the same thing, since every member derives
-     * the same value from the group.
+     * Add a candidate delivery key for an epoch. True if the epoch now holds the key
+     * (it may have already), false if it holds `$max` other keys or does not exist.
      */
-    public function setDeliveryKey(int $conversationId, int $epoch, string $key): bool
+    public function addDeliveryKey(int $conversationId, int $epoch, string $key, int $max): bool
     {
-        $this->pdo->prepare('UPDATE conversation_epochs SET delivery_key = ? WHERE conversation_id = ? AND epoch = ? AND delivery_key IS NULL')
-            ->execute([$key, $conversationId, $epoch]);
-        $stored = $this->deliveryKey($conversationId, $epoch);
+        return $this->transaction(function () use ($conversationId, $epoch, $key, $max): bool {
+            // Lock the epoch so two registrations cannot both see room for one more.
+            $lock = $this->pdo->prepare('SELECT 1 FROM conversation_epochs WHERE conversation_id = ? AND epoch = ? FOR UPDATE');
+            $lock->execute([$conversationId, $epoch]);
+            if ($lock->fetchColumn() === false) {
+                return false;
+            }
+            $keys = $this->deliveryKeys($conversationId, $epoch);
+            if (in_array($key, $keys, true)) {
+                return true;
+            }
+            if (count($keys) >= $max) {
+                return false;
+            }
+            $this->pdo->prepare('INSERT INTO conversation_delivery_keys (conversation_id, epoch, delivery_key) VALUES (?, ?, ?)')
+                ->execute([$conversationId, $epoch, $key]);
 
-        return $stored !== null && hash_equals($stored, $key);
+            return true;
+        });
     }
 
     /**
@@ -750,6 +767,36 @@ final class ConversationRepository
     public function deleteWelcome(int $conversationId, int $deviceId): void
     {
         $this->pdo->prepare('DELETE FROM mls_welcomes WHERE conversation_id = ? AND device_id = ?')->execute([$conversationId, $deviceId]);
+    }
+
+    /**
+     * How much of the legacy v3 protocol is still in use, for planning its retirement.
+     * A v3 conversation is ready to move to MLS when every member has an active device
+     * (the upgrade refuses otherwise); waiting ones need someone to sign in first.
+     *
+     * @return array{v3: int, ready: int, waiting: int, members_without_device: int, mls_with_v3_history: int}
+     */
+    public function legacyCensus(): array
+    {
+        $noDevice = 'NOT EXISTS (SELECT 1 FROM devices d WHERE d.user_id = m.user_id AND d.revoked_at IS NULL)';
+        $rows = $this->pdo->query(
+            "SELECT c.id, (SELECT COUNT(*) FROM conversation_members m WHERE m.conversation_id = c.id AND $noDevice) AS without_device
+             FROM conversations c WHERE c.protocol = 'v3'"
+        );
+        $counts = $rows === false ? [] : array_map('intval', $rows->fetchAll(PDO::FETCH_KEY_PAIR));
+        $people = $this->pdo->query(
+            "SELECT COUNT(DISTINCT m.user_id) FROM conversation_members m JOIN conversations c ON c.id = m.conversation_id WHERE c.protocol = 'v3' AND $noDevice"
+        );
+        $history = $this->pdo->query("SELECT COUNT(*) FROM conversations WHERE protocol = 'mls' AND v3_epochs > 0");
+        $ready = count(array_filter($counts, static fn (int $n) => $n === 0));
+
+        return [
+            'v3' => count($counts),
+            'ready' => $ready,
+            'waiting' => count($counts) - $ready,
+            'members_without_device' => $people === false ? 0 : (int) $people->fetchColumn(),
+            'mls_with_v3_history' => $history === false ? 0 : (int) $history->fetchColumn(),
+        ];
     }
 
     /**

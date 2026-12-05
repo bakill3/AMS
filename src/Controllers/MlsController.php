@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Deost\Ams\Controllers;
 
+use Deost\Ams\Http\Auth;
 use Deost\Ams\Http\HttpError;
 use Deost\Ams\Http\Request;
 use Deost\Ams\Http\Response;
@@ -17,15 +18,27 @@ final class MlsController extends Controller
         return Response::json(['devices' => $this->app->mls()->devicesOf($this->userId())]);
     }
 
+    /**
+     * Register this browser's device. A new device needs a recent password or passkey
+     * proof (signing in is one), so a stolen session and identity key cannot add one;
+     * registering the device this browser already has again does not. Either way the
+     * session is bound to the device and ends when the device is revoked.
+     */
     public function registerDevice(Request $request): Response
     {
+        $userId = $this->userId();
+        $deviceId = $request->string('device_id');
+        if ($this->app->devices()->find($userId, $deviceId) === null) {
+            $this->requireRecentAuth();
+        }
         $device = $this->app->mls()->registerDevice(
-            $this->userId(),
-            $request->string('device_id'),
+            $userId,
+            $deviceId,
             $request->string('label'),
             $request->string('mls_signature_public'),
             $request->string('registration_signature'),
         );
+        $this->bindTo($deviceId);
 
         return Response::json(['device' => $device], 201);
     }
@@ -33,7 +46,13 @@ final class MlsController extends Controller
     /** @param array<string, string> $params */
     public function revokeDevice(Request $request, array $params): Response
     {
-        $affected = $this->app->mls()->revokeDevice($this->userId(), (string) ($params['device'] ?? ''));
+        $this->requireRecentAuth();
+        $userId = $this->userId();
+        $deviceId = (string) ($params['device'] ?? '');
+        $affected = $this->app->mls()->revokeDevice($userId, $deviceId);
+        // Sessions that registered or used the device end with it. This one, which has
+        // just proved the password, stays.
+        $this->app->sessions()->endForDevice($userId, $deviceId, Auth::token());
 
         return Response::json(['ok' => true, 'conversations' => $affected]);
     }
@@ -47,6 +66,7 @@ final class MlsController extends Controller
             self::stringList($request->input('key_packages')),
             $request->input('replace') === true,
         );
+        $this->bindTo((string) ($params['device'] ?? ''));
 
         return Response::json(['published' => $count]);
     }
@@ -59,13 +79,17 @@ final class MlsController extends Controller
     /** @param array<string, string> $params */
     public function welcomes(Request $request, array $params): Response
     {
-        return Response::json(['welcomes' => $this->app->mls()->welcomes($this->userId(), (string) ($params['device'] ?? ''))]);
+        $welcomes = $this->app->mls()->welcomes($this->userId(), (string) ($params['device'] ?? ''));
+        $this->bindTo((string) ($params['device'] ?? ''));
+
+        return Response::json(['welcomes' => $welcomes]);
     }
 
     /** @param array<string, string> $params */
     public function ackWelcome(Request $request, array $params): Response
     {
         $this->app->mls()->ackWelcome($this->userId(), (string) ($params['device'] ?? ''), $this->intParam($params, 'id'));
+        $this->bindTo((string) ($params['device'] ?? ''));
 
         return Response::json(['ok' => true]);
     }
@@ -84,6 +108,7 @@ final class MlsController extends Controller
             $request->input('community_id') === null ? null : (int) $request->input('community_id'),
             $request->input('broadcast') === true,
         );
+        $this->bindTo($request->string('device_id'));
 
         return Response::json($result, 201);
     }
@@ -105,6 +130,7 @@ final class MlsController extends Controller
             $request->string('commit'),
             self::welcomeMap($request->input('welcome'), $request->input('welcome_to')),
         );
+        $this->bindTo($request->string('device_id'));
 
         return Response::json($result);
     }
@@ -123,6 +149,7 @@ final class MlsController extends Controller
             self::stringList($request->input('remove_usernames')),
             self::deviceRefs($request->input('remove_devices')),
         );
+        $this->bindTo($request->string('device_id'));
 
         return Response::json($result);
     }
@@ -137,6 +164,7 @@ final class MlsController extends Controller
             (int) $request->input('conversation_id', 0),
             $request->string('blob'),
         );
+        $this->bindTo((string) ($params['device'] ?? ''));
 
         return Response::json(['ok' => true], 201);
     }
@@ -144,7 +172,10 @@ final class MlsController extends Controller
     /** @param array<string, string> $params */
     public function pullSync(Request $request, array $params): Response
     {
-        return Response::json(['sync' => $this->app->mls()->pullSync($this->userId(), (string) ($params['device'] ?? ''))]);
+        $sync = $this->app->mls()->pullSync($this->userId(), (string) ($params['device'] ?? ''));
+        $this->bindTo((string) ($params['device'] ?? ''));
+
+        return Response::json(['sync' => $sync]);
     }
 
     /** @param array<string, string> $params */
@@ -157,6 +188,7 @@ final class MlsController extends Controller
             (int) $request->input('epoch', 0),
             $request->string('message'),
         );
+        $this->bindTo($request->string('device_id'));
 
         return Response::json($result, 201);
     }
@@ -233,6 +265,17 @@ final class MlsController extends Controller
         };
 
         return $this->app->mls()->sendSealed($id, (int) ($body['epoch'] ?? 0), $string('message'), $string('tag'), $admit);
+    }
+
+    /**
+     * Remember that this session used one of its account's devices, so revoking that
+     * device ends the session. Called after the service accepted the device as the user's.
+     */
+    private function bindTo(string $deviceId): void
+    {
+        if (($token = Auth::token()) !== null && preg_match('/^[0-9a-f]{32}$/', $deviceId) === 1) {
+            $this->app->sessions()->bind($token, $deviceId);
+        }
     }
 
     /** @return list<string> */

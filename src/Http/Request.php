@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Deost\Ams\Http;
 
 use Deost\Ams\Support\Env;
+use Deost\Ams\Support\IpAddress;
 
 final class Request
 {
@@ -137,17 +138,41 @@ final class Request
         return str_starts_with($this->path, '/api/');
     }
 
-    /** Client IP. Forwarded headers are honoured only behind a trusted proxy (TRUST_PROXY=true). */
+    /**
+     * Client IP, the address rate limits are charged to.
+     *
+     * X-Forwarded-For is honoured only when the connection comes from a proxy listed in
+     * TRUSTED_PROXIES (addresses or CIDR blocks). The header is a list the client can
+     * start itself, so it is read from the right: each trusted proxy appended the
+     * address it received the request from, and the first entry that is not a trusted
+     * proxy is the client. With TRUSTED_PROXIES unset, REMOTE_ADDR is used as is.
+     */
     public function ip(): string
     {
-        $forwarded = $this->server['HTTP_X_FORWARDED_FOR'] ?? null;
-        if (Env::bool('TRUST_PROXY') && is_string($forwarded) && $forwarded !== '') {
-            return trim(explode(',', $forwarded)[0]);
+        $remote = (string) ($this->server['REMOTE_ADDR'] ?? '0.0.0.0');
+        if (!$this->fromTrustedProxy()) {
+            return $remote;
+        }
+        $proxies = self::trustedProxies();
+        $forwarded = $this->server['HTTP_X_FORWARDED_FOR'] ?? '';
+        $hops = is_string($forwarded) ? explode(',', $forwarded) : [];
+        $client = IpAddress::normalise($remote) ?? $remote;
+        for ($i = count($hops) - 1; $i >= 0; $i--) {
+            $hop = IpAddress::normalise($hops[$i]);
+            if ($hop === null) {
+                // Whoever wrote this entry is not a proxy we trust; believe nothing left of it.
+                break;
+            }
+            $client = $hop;
+            if (!IpAddress::inAny($hop, $proxies)) {
+                break;
+            }
         }
 
-        return (string) ($this->server['REMOTE_ADDR'] ?? '0.0.0.0');
+        return $client;
     }
 
+    /** X-Forwarded-Proto counts only from a trusted proxy, like X-Forwarded-For. */
     public function isSecure(): bool
     {
         $https = $this->server['HTTPS'] ?? '';
@@ -155,7 +180,20 @@ final class Request
             return true;
         }
 
-        return Env::bool('TRUST_PROXY') && ($this->server['HTTP_X_FORWARDED_PROTO'] ?? '') === 'https';
+        return $this->fromTrustedProxy() && ($this->server['HTTP_X_FORWARDED_PROTO'] ?? '') === 'https';
+    }
+
+    private function fromTrustedProxy(): bool
+    {
+        $proxies = self::trustedProxies();
+
+        return $proxies !== [] && IpAddress::inAny((string) ($this->server['REMOTE_ADDR'] ?? ''), $proxies);
+    }
+
+    /** @return list<array{0: string, 1: int}> */
+    private static function trustedProxies(): array
+    {
+        return IpAddress::parseCidrList((string) Env::get('TRUSTED_PROXIES', ''));
     }
 
     /** @return array<string, mixed> */

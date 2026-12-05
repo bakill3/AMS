@@ -19,6 +19,20 @@ abstract class Controller
         return Auth::id() ?? throw new HttpError(401, 'You are not signed in.');
     }
 
+    /**
+     * Account changes (devices, passkeys, the recovery code) need the password or a passkey
+     * proved on this session within the last few minutes, not just the session: a stolen
+     * cookie alone must not be enough to add a way in. Signing in counts as a proof.
+     */
+    protected function requireRecentAuth(): void
+    {
+        $this->userId();
+        $token = Auth::token();
+        if ($token === null || !$this->app->sessions()->recentlyAuthenticated($token)) {
+            throw HttpError::reauthRequired();
+        }
+    }
+
     /** @param array<string, string> $params */
     protected function intParam(array $params, string $name): int
     {

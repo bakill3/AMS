@@ -11,6 +11,7 @@ declare(strict_types=1);
  *   php bin/ams seed                Create demo users and end-to-end encrypted conversations
  *   php bin/ams entropy:warm        Pre-fill the atmospheric noise pool from random.org
  *   php bin/ams entropy:stats       Show noise pool and ledger statistics
+ *   php bin/ams protocol:stats      Count legacy v3 conversations and how many could move to MLS now
  *   php bin/ams realtime:serve      Run the async Server-Sent Events server
  *   php bin/ams federation:deliver [--every=5]
  *                                   Deliver queued server-to-server messages (once, or every N seconds)
@@ -21,6 +22,7 @@ declare(strict_types=1);
 
 use Deost\Ams\Ai\AssetFetcher;
 use Deost\Ams\App;
+use Deost\Ams\Chat\LegacyProtocol;
 use Deost\Ams\Crypto\Vault;
 use Deost\Ams\Entropy\CurlTransport;
 use Deost\Ams\Realtime\Server\RealtimeServer;
@@ -120,6 +122,10 @@ switch ($command) {
 
     case 'entropy:stats':
         $say(json_encode(['pool' => $app->entropy()->stats(), 'ledger' => $app->ledger()->summary()], JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR));
+        break;
+
+    case 'protocol:stats':
+        $say(json_encode(['v3_conversations' => $app->conversations()->legacyCensus(), 'v3_policy' => LegacyProtocol::fromEnv(Env::get('V3_CONVERSATIONS'))->value], JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR));
         break;
 
     case 'realtime:serve':
@@ -261,6 +267,6 @@ switch ($command) {
         break;
 
     default:
-        $say('Usage: php bin/ams <key:generate|migrate [--fresh]|seed|entropy:warm|entropy:stats|realtime:serve|transparency:witness <url>|ai:fetch>');
+        $say('Usage: php bin/ams <key:generate|migrate [--fresh]|seed|entropy:warm|entropy:stats|protocol:stats|realtime:serve|transparency:witness <url>|ai:fetch>');
         exit($command === 'help' ? 0 : 1);
 }

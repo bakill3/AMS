@@ -43,6 +43,7 @@ final class ChatService
         private readonly int $rotateEveryMessages = 500,
         private readonly int $rotateEverySeconds = 7 * 86400,
         private readonly ?CommunityRepository $communities = null,
+        private readonly LegacyProtocol $legacy = LegacyProtocol::Allow,
     ) {
     }
 
@@ -106,6 +107,9 @@ final class ChatService
         }
 
         $memberIds = [$userId, ...$otherIds];
+        if (!$this->legacy->allowsCreate()) {
+            throw new HttpError(409, 'This server no longer starts legacy v3 conversations. Everyone involved needs to sign in once so their browser registers an MLS device.');
+        }
         $this->refuseDowngrade($memberIds);
         $sealed = $this->validateSealedKeys($sealedKeys, $memberIds);
         $entropy = $this->claimDraw($drawId, $userId);
@@ -418,6 +422,10 @@ final class ChatService
         $conversation = $this->requireMembership($userId, $conversationId);
         if (($conversation['protocol'] ?? 'v3') !== 'v3') {
             throw new HttpError(422, 'This conversation uses MLS; legacy envelopes are not accepted.');
+        }
+        // 403, not 409: the client retries a 409 after reloading, which cannot help here.
+        if (!$this->legacy->allowsWrite()) {
+            throw new HttpError(403, 'Legacy v3 conversations are read-only on this server. Upgrade the conversation to MLS from its key panel.');
         }
 
         return $conversation;

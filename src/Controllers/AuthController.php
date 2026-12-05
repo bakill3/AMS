@@ -53,7 +53,10 @@ final class AuthController extends Controller
         if ($user === null) {
             throw new HttpError(422, "That username and recovery code don't match.");
         }
-        Auth::login($user['id']);
+        // Recovery replaces the password: every session opened with the old one ends,
+        // including any a thief holds.
+        $this->app->sessions()->endAll($user['id']);
+        Auth::login($this->app->sessions(), $user['id']);
 
         return Response::json(['user' => $user, 'csrf' => Csrf::token()]);
     }
@@ -78,7 +81,7 @@ final class AuthController extends Controller
         }
         $throttle->succeeded($username, $request->ip());
 
-        Auth::login($user['id']);
+        Auth::login($this->app->sessions(), $user['id']);
 
         return Response::json(['user' => $user, 'vault' => $this->app->accounts()->vaultFor($user['id']), 'csrf' => Csrf::token()]);
     }
@@ -88,14 +91,14 @@ final class AuthController extends Controller
         $this->throttle('register:' . $request->ip(), 20, 3600, 'Too many new accounts from your network. Try again later.');
 
         $user = $this->app->accounts()->register($request->all());
-        Auth::login($user['id']);
+        Auth::login($this->app->sessions(), $user['id']);
 
         return Response::json(['user' => $user, 'csrf' => Csrf::token()], 201);
     }
 
     public function logout(Request $request): Response
     {
-        Auth::logout();
+        Auth::logout($this->app->sessions());
 
         return Response::redirect('/login?signed_out=1');
     }
@@ -112,7 +115,7 @@ final class AuthController extends Controller
         $this->throttle('passkey-login:' . $request->ip(), 20, 300);
 
         $result = $this->app->passkeys($request->host())->login($request->all());
-        Auth::login($result['user']['id']);
+        Auth::login($this->app->sessions(), $result['user']['id']);
 
         return Response::json([
             'user' => $result['user'],
@@ -120,6 +123,38 @@ final class AuthController extends Controller
             'wrapped_identity' => $result['wrapped_identity'],
             'csrf' => Csrf::token(),
         ]);
+    }
+
+    /**
+     * Prove the password (its derived auth key, as at sign-in) or a passkey again on this
+     * session, which unlocks account changes for the next few minutes. Wrong passwords
+     * count toward the same limits as sign-in.
+     */
+    public function reauth(Request $request): Response
+    {
+        $userId = $this->userId();
+        $user = $this->app->users()->findById($userId) ?? throw new HttpError(401, 'You are not signed in.');
+        $token = Auth::token() ?? throw new HttpError(401, 'You are not signed in.');
+
+        if ($request->input('credential_id') !== null) {
+            $this->throttle('passkey-login:' . $request->ip(), 20, 300);
+            $result = $this->app->passkeys($request->host())->login($request->all());
+            if ($result['user']['id'] !== $userId) {
+                throw new HttpError(422, 'That passkey belongs to another account.');
+            }
+        } else {
+            $throttle = $this->app->loginThrottle();
+            $throttle->check($user['username'], $request->ip());
+            if ($this->app->accounts()->login($user['username'], $request->string('auth_key')) === null) {
+                $throttle->failed($user['username'], $request->ip());
+                throw new HttpError(422, "That password doesn't match.");
+            }
+            $throttle->succeeded($user['username'], $request->ip());
+        }
+
+        $this->app->sessions()->authenticated($token);
+
+        return Response::json(['ok' => true]);
     }
 
     private function throttle(string $key, int $max, int $window, string $message = 'Too many requests. Please slow down.'): void

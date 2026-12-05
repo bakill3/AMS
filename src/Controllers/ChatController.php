@@ -22,7 +22,7 @@ final class ChatController extends Controller
     {
         $user = $this->app->users()->findById($this->userId());
         if ($user === null) {
-            Auth::logout();
+            Auth::logout($this->app->sessions());
 
             return Response::redirect('/login');
         }

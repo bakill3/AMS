@@ -18,6 +18,18 @@ final class SuitePolicy
     public const DEFAULT_SUITE = 'MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519';
 
     /**
+     * The suites a policy may allow: hybrid ML-KEM-768 + X25519 key establishment only.
+     * Browsers refuse any policy that allows something else (MINIMUM_SUITES in
+     * public/assets/mls.js), so the server refuses to start with one instead of
+     * publishing a policy every client would ignore. Classical suites may still be
+     * listed as deprecated, which tells clients to re-key groups found on them.
+     */
+    public const HYBRID_SUITES = [
+        'MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519',
+        'MLS_128_MLKEM768X25519_AES256GCM_SHA384_Ed25519',
+    ];
+
+    /**
      * @param list<string> $allowed first entry is the preferred suite
      * @param list<string> $deprecated groups on these suites should be re-keyed
      */
@@ -29,6 +41,9 @@ final class SuitePolicy
     ) {
         if ($this->allowed === []) {
             throw new \InvalidArgumentException('MLS_CIPHERSUITES must allow at least one suite.');
+        }
+        if (($weak = self::belowFloor($this->allowed)) !== []) {
+            throw new \InvalidArgumentException('MLS_CIPHERSUITES may only allow hybrid post-quantum suites (' . implode(', ', self::HYBRID_SUITES) . '); remove ' . implode(', ', $weak) . '.');
         }
         foreach ($this->deprecated as $suite) {
             if (in_array($suite, $this->allowed, true)) {
@@ -42,6 +57,15 @@ final class SuitePolicy
         $split = static fn (string $s): array => array_values(array_filter(array_map('trim', explode(',', $s)), static fn (string $x) => $x !== ''));
 
         return new self($log, $split($allowed) ?: [self::DEFAULT_SUITE], $split($deprecated), $version);
+    }
+
+    /**
+     * @param list<string> $allowed
+     * @return list<string> the entries that are not hybrid post-quantum suites
+     */
+    public static function belowFloor(array $allowed): array
+    {
+        return array_values(array_diff($allowed, self::HYBRID_SUITES));
     }
 
     public function preferred(): string

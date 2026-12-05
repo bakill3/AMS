@@ -26,6 +26,7 @@ const POLICY_KEY = 'ams.mls.policy';
 export const available = () => client !== null;
 export const deviceInfo = () => device;
 export const policyInfo = () => policy;
+export const deviceStore = () => store; // where this tab keeps its device state
 
 async function loadCore() {
   if (core) return core;
@@ -119,6 +120,19 @@ async function claimOwnership(userId) {
   });
 }
 
+// Devices registered by other tabs of this browser. A new device of my own is added to
+// my groups without asking only if it is one of these; any other needs the user to say
+// it is theirs, because someone holding a session and my identity key could register
+// one (internal review #4). Only pages of this origin in this browser can post here.
+let sameBrowser = null;
+const localDevices = new Set();
+function listenSameBrowser(userId) {
+  if (sameBrowser || typeof BroadcastChannel !== 'function') return;
+  sameBrowser = new BroadcastChannel(`ams.mls.${userId}.devices`);
+  sameBrowser.onmessage = (e) => { if (typeof e.data === 'string' && /^[0-9a-f]{32}$/.test(e.data)) localDevices.add(e.data); };
+}
+export const isLocalDevice = (deviceId) => localDevices.has(deviceId);
+
 function persist() {
   if (!client || !wrapKey) return;
   const bytes = client.snapshot();
@@ -158,6 +172,7 @@ export async function init(me, identity) {
   wrapKey = snapshotKey(identity);
   keys = { snapshot: `ams.mls.${me.id}`, device: `ams.mls.${me.id}.device` };
   store = (await claimOwnership(me.id)) ? localStorage : sessionStorage;
+  listenSameBrowser(me.id);
   if (restore()) {
     // The server may have revoked us while we were away.
     const mine = await api('/api/devices').catch(() => null);
@@ -186,6 +201,9 @@ export async function init(me, identity) {
     body: { device_id: deviceId, label, mls_signature_public: mlsPublic, registration_signature: signature },
   });
   device = { device_id: deviceId, row: registered.id, label, mlsSign: mlsPublic, suite: suite(), me: me.username };
+  // Tell the other tabs of this browser before the server announces the device, so they
+  // add it to their groups without asking (see isLocalDevice).
+  sameBrowser?.postMessage(deviceId);
   await topUpKeyPackages();
   persist();
   return true;
@@ -353,7 +371,7 @@ export async function migrate(c) {
     });
     client.mergePendingCommit(groupId);
     persist();
-    return result;
+    return { ...result, made_group: groupId }; // the caller pins it to the conversation
   } catch (e) {
     try { client.clearPendingCommit(groupId); } catch { /* nothing pending */ }
     throw e;

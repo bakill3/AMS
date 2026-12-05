@@ -31,13 +31,13 @@ final class PublicController extends Controller
     public function federatedUser(Request $request, array $params): Response
     {
         $federation = $this->app->federation();
-        $federation->authenticate($request);
+        $peer = $federation->authenticate($request);
         $username = strtolower((string) ($params['username'] ?? ''));
         if (preg_match('/^[a-z0-9_]{3,24}$/', $username) !== 1) {
             throw new HttpError(404, 'No such user here.');
         }
 
-        return Response::json($federation->describeUser($username, $request->queryInt('since') ?? 0));
+        return Response::json($federation->describeUser($username, $request->queryInt('since') ?? 0, $peer));
     }
 
     public function ledgerPage(Request $request): Response

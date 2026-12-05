@@ -66,6 +66,7 @@ final class Kernel
 
             // App
             ->get('/api/me', [ApiController::class, 'me'], $auth)
+            ->post('/api/reauth', [AuthController::class, 'reauth'], $auth)
             ->get('/api/account/recovery', [ApiController::class, 'recoveryStatus'], $auth)
             ->post('/api/account/recovery', [ApiController::class, 'recoverySetup'], $auth)
             ->post('/api/account/recovery/delete', [ApiController::class, 'recoveryRemove'], $auth)
@@ -132,7 +133,7 @@ final class Kernel
         try {
             $response = $this->dispatch($request);
         } catch (HttpError $e) {
-            $response = $this->error($request, $e->status, $e->getMessage());
+            $response = $this->error($request, $e->status, $e->getMessage(), $e->reauth);
         } catch (\Throwable $e) {
             error_log('[ams] ' . $e);
             $response = $this->error($request, 500, 'Something went wrong on our side. Please try again.');
@@ -208,6 +209,7 @@ final class Kernel
 
         if ($route->session) {
             Session::start($request);
+            Auth::verify($this->app->sessions());
         }
 
         if ($route->auth && Auth::id() === null) {
@@ -228,10 +230,10 @@ final class Kernel
         return (new $class($this->app))->{$method}($request, $params);
     }
 
-    private function error(Request $request, int $status, string $message): Response
+    private function error(Request $request, int $status, string $message, bool $reauth = false): Response
     {
         if ($request->wantsJson() || $request->isJson()) {
-            return Response::json(['error' => $message], $status);
+            return Response::json(['error' => $message] + ($reauth ? ['reauth' => true] : []), $status);
         }
 
         return View::page('error', ['title' => "{$status} · AMS", 'status' => $status, 'message' => $message, 'csrf' => ''], $status);

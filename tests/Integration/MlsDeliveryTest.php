@@ -158,11 +158,12 @@ final class MlsDeliveryTest extends IntegrationTestCase
         $this->assertHttpError(404, fn () => $app->mls()->sendSealed($cid, 1, self::blob(), base64_encode(random_bytes(32))));
 
         // Bob reaches the epoch first and registers. Alice derives the same bytes, so her
-        // registration is a no-op; a different key means someone is not in this group.
+        // registration is a no-op. Bob added a key already, so he cannot add a second one
+        // (testOneMembersBogusDeliveryKeyDoesNotBlockTheOthers covers a wrong first key).
         $key = random_bytes(32);
         self::assertSame(['epoch' => 1, 'sealed' => true], $app->mls()->registerDeliveryKey($bob['id'], $cid, 1, base64_encode($key)));
         self::assertTrue($app->mls()->registerDeliveryKey($alice['id'], $cid, 1, base64_encode($key))['sealed']);
-        $this->assertHttpError(409, fn () => $app->mls()->registerDeliveryKey($alice['id'], $cid, 1, base64_encode(random_bytes(32))), 'a conflicting key');
+        $this->assertHttpError(409, fn () => $app->mls()->registerDeliveryKey($bob['id'], $cid, 1, base64_encode(random_bytes(32))), 'a second key from the same account');
         $this->assertHttpError(409, fn () => $app->mls()->registerDeliveryKey($alice['id'], $cid, 2, base64_encode($key)), 'an epoch the group is not at');
         $this->assertHttpError(422, fn () => $app->mls()->registerDeliveryKey($alice['id'], $cid, 1, base64_encode('short')));
         $this->assertHttpError(404, fn () => $app->mls()->registerDeliveryKey($mallory['id'], $cid, 1, base64_encode($key)), 'an outsider');
@@ -207,6 +208,42 @@ final class MlsDeliveryTest extends IntegrationTestCase
         $other = self::blob();
         $this->assertHttpError(409, fn () => $app->mls()->sendSealed($cid, 1, $other, $tag($cid, 1, $other)), 'the group moved on');
         $this->assertHttpError(404, fn () => $app->mls()->sendSealed($cid, 2, $other, $tag($cid, 2, $other)), 'no key for the new epoch yet');
+    }
+
+    public function testOneMembersBogusDeliveryKeyDoesNotBlockTheOthers(): void
+    {
+        $app = $this->appWithDatabase();
+        $alice = $this->makeUser('alice');
+        $bob = $this->makeUser('bob');
+        $mallory = $this->makeUser('mallory');
+        $aDev = $this->addDevice($alice);
+        $bDev = $this->addDevice($bob);
+        $mDev = $this->addDevice($mallory);
+        $created = $app->mls()->create($alice['id'], $aDev['device_id'], 'group', [$bob['username'], $mallory['username']], 'Crowded', bin2hex(random_bytes(16)), self::blob(), [(string) $bDev['row'] => self::blob(200), (string) $mDev['row'] => self::blob(200)]);
+        $cid = $created['conversation']['id'];
+
+        // Mallory is a member and gets in first with bytes that are not the group's key.
+        $bogus = random_bytes(32);
+        self::assertTrue($app->mls()->registerDeliveryKey($mallory['id'], $cid, 1, base64_encode($bogus))['sealed']);
+        self::assertTrue($app->mls()->registerDeliveryKey($mallory['id'], $cid, 1, base64_encode($bogus))['sealed'], 'saying the same again is fine');
+        $this->assertHttpError(409, fn () => $app->mls()->registerDeliveryKey($mallory['id'], $cid, 1, base64_encode(random_bytes(32))), 'one key per account and epoch');
+
+        // Bob still registers the key the group derives, and sealed posts under it verify.
+        $key = random_bytes(32);
+        self::assertTrue($app->mls()->registerDeliveryKey($bob['id'], $cid, 1, base64_encode($key))['sealed']);
+        self::assertTrue($app->mls()->registerDeliveryKey($alice['id'], $cid, 1, base64_encode($key))['sealed']);
+        $blob = self::blob();
+        $sent = $app->mls()->sendSealed($cid, 1, $blob, base64_encode(sodium_crypto_auth(DeliveryService::sealedMessage($cid, 1, $blob), $key)))['message'];
+        self::assertNull($sent['sender_id']);
+        $this->assertHttpError(403, fn () => $app->mls()->sendSealed($cid, 1, self::blob(), base64_encode(random_bytes(32))), 'a random tag still fails');
+
+        // Each epoch holds a bounded number of keys, so members cannot pile them up.
+        $repo = $app->conversations();
+        for ($i = count($repo->deliveryKeys($cid, 1)); $i < DeliveryService::MAX_DELIVERY_KEYS; $i++) {
+            self::assertTrue($repo->addDeliveryKey($cid, 1, random_bytes(32), DeliveryService::MAX_DELIVERY_KEYS));
+        }
+        self::assertFalse($repo->addDeliveryKey($cid, 1, random_bytes(32), DeliveryService::MAX_DELIVERY_KEYS), 'full');
+        self::assertTrue($repo->addDeliveryKey($cid, 1, $key, DeliveryService::MAX_DELIVERY_KEYS), 'a key already held is still accepted when full');
     }
 
     public function testRevokedDevicesCannotAct(): void

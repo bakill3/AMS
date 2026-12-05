@@ -11,7 +11,9 @@ use Deost\Ams\Community\CommunityService;
 use Deost\Ams\Repository\CommunityRepository;
 use Deost\Ams\Auth\LoginThrottle;
 use Deost\Ams\Auth\PasskeyService;
+use Deost\Ams\Auth\SessionRegistry;
 use Deost\Ams\Chat\ChatService;
+use Deost\Ams\Chat\LegacyProtocol;
 use Deost\Ams\Crypto\Vault;
 use Deost\Ams\Entropy\AnuQrngSource;
 use Deost\Ams\Entropy\CurlTransport;
@@ -24,9 +26,11 @@ use Deost\Ams\Federation\FederatedConversations;
 use Deost\Ams\Federation\Outbox;
 use Deost\Ams\Federation\OutboxDelivery;
 use Deost\Ams\Federation\Federation;
+use Deost\Ams\Federation\PeerAddress;
 use Deost\Ams\Federation\Peers;
 use Deost\Ams\Http\Kernel;
 use Deost\Ams\Mls\DeliveryService;
+use Deost\Ams\Mls\KeyPackageThrottle;
 use Deost\Ams\Mls\RelayGate;
 use Deost\Ams\Mls\SuitePolicy;
 use Deost\Ams\Realtime\EventBus;
@@ -164,6 +168,11 @@ final class App
         return $this->once(AccountService::class, fn () => new AccountService($this->users(), $this->transparency(), $this->vault()));
     }
 
+    public function sessions(): SessionRegistry
+    {
+        return $this->once(SessionRegistry::class, fn () => new SessionRegistry($this->redis()));
+    }
+
     public function passkeys(string $rpId): PasskeyService
     {
         return new PasskeyService(new PasskeyRepository($this->pdo()), $this->users(), Env::get('WEBAUTHN_RP_ID', $rpId) ?? $rpId);
@@ -187,6 +196,10 @@ final class App
     /**
      * AMS_HOST is this server's public host name (with port if not the default). Unset,
      * the server neither serves nor makes federation requests.
+     *
+     * Peers on loopback, private and unique-local addresses are refused unless
+     * FEDERATION_ALLOW_PRIVATE is set; it defaults to FEDERATION_ALLOW_HTTP, the
+     * development switch the local two-server setups already use.
      */
     public function federation(): Federation
     {
@@ -197,7 +210,7 @@ final class App
             $this->users(),
             $this->devices(),
             new Peers($this->pdo()),
-            new FederationTransport(),
+            new FederationTransport(8.0, new PeerAddress(Env::bool('FEDERATION_ALLOW_PRIVATE', Env::bool('FEDERATION_ALLOW_HTTP')))),
             $this->redis(),
             Env::bool('FEDERATION_ALLOW_HTTP'),
         ));
@@ -242,7 +255,14 @@ final class App
             $this->chat(),
             Env::get('AMS_HOST') !== null ? $this->federatedConversations() : null,
             $this->communities(),
+            $this->keyPackageThrottle(),
+            $this->rateLimiter(),
         ));
+    }
+
+    public function keyPackageThrottle(): KeyPackageThrottle
+    {
+        return $this->once(KeyPackageThrottle::class, fn () => new KeyPackageThrottle($this->rateLimiter()));
     }
 
     public function sealedBlobs(): SealedBlobs
@@ -276,6 +296,8 @@ final class App
             new Outbox($this->pdo()),
             $this->events(),
             $this->outboxDelivery(),
+            $this->keyPackageThrottle(),
+            $this->rateLimiter(),
         ));
     }
 
@@ -332,6 +354,7 @@ final class App
             Env::int('ROTATE_EVERY_MESSAGES', 500),
             Env::int('ROTATE_EVERY_SECONDS', 7 * 86400),
             $this->communityRepository(),
+            LegacyProtocol::fromEnv(Env::get('V3_CONVERSATIONS')),
         ));
     }
 
