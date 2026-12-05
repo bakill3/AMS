@@ -44,8 +44,9 @@ fn damage() -> impl Strategy<Value = Damage> {
 fn apply(bytes: &[u8], d: &Damage) -> Vec<u8> {
     let mut out = bytes.to_vec();
     match d {
-        // Empty input has no byte to flip, so the flip becomes one added byte.
-        Damage::Flip { at: _, mask } if out.is_empty() => out.push(*mask),
+        // Empty input has nothing to flip or cut, so the damage becomes one added byte.
+        Damage::Flip { mask, .. } if out.is_empty() => out.push(*mask),
+        Damage::Truncate { .. } if out.is_empty() => out.push(0),
         Damage::Flip { at, mask } => {
             let i = at.index(out.len());
             out[i] ^= mask;

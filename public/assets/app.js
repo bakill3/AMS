@@ -1585,7 +1585,9 @@ async function send(retried = false) {
       // The server cannot mark our own sealed row read: it does not know we sent it. A
       // signed-in "read up to N" milliseconds after row N would tell it, so the marker
       // waits a random 3 to 20 s, like a recipient opening the message, and then reads
-      // up to our own row, whether or not the conversation is still open.
+      // up to our own row, whether or not the conversation is still open. Until then the
+      // server counts the row as unread for us, so it is set aside like a cover row.
+      if (conv) conv.coverUnread = (conv.coverUnread || 0) + 1;
       setTimeout(() => markOwnRead(c.id, message.id), 3000 + Math.random() * 17000);
     }
     Cover.onActivity();
@@ -1885,6 +1887,7 @@ async function markOwnRead(id, ownId) {
   const t = thread(id);
   if (t.messages.some((m) => m.id > ownId && m.sender_id !== me.id && !m.control && !isHidden(m.payload))) return;
   c.readUpTo = ownId;
+  c.coverUnread = 0;
   try { await api(`/api/conversations/${id}/read`, { method: 'POST', body: { message_id: ownId } }); } catch { /* non-critical */ }
 }
 
