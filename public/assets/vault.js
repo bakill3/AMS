@@ -36,11 +36,15 @@ export function clear() {
   try { sessionStorage.removeItem(KEY); } catch { /* ignore */ }
 }
 
-/** Re-derive the unlock key from the password and open the encrypted identity. */
-export function unlockWithPassword(user, vault, password) {
+/**
+ * Re-derive the unlock key from the password and open the encrypted identity.
+ * `onAuthKey` gets the auth key derived alongside, for proving the password to the server.
+ */
+export function unlockWithPassword(user, vault, password, onAuthKey = null) {
   const salt = C.unb64(vault.kdf.salt);
-  const { unlock } = C.deriveKeys(password, salt, vault.kdf.ops, vault.kdf.mem);
+  const { auth, unlock } = C.deriveKeys(password, salt, vault.kdf.ops, vault.kdf.mem);
   const identity = C.openIdentity(C.unb64(vault.identity_ciphertext), unlock, C.identityContext(user.username));
   save(user, identity);
+  onAuthKey?.(auth);
   return load(user.id);
 }

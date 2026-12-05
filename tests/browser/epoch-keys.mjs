@@ -34,6 +34,11 @@ async function login(page, user) {
 }
 
 const step = async (name, fn) => { try { await fn(); ok(name); } catch (e) { fail(name, e); } };
+// Account changes ask for the password again once the sign-in is a few minutes old.
+// Answer the prompt if it shows up; the caller waits for the change itself.
+const answerReauth = (page) => page.waitForSelector('#reauth input[name=password]', { timeout: 15000 })
+  .then(async (input) => { await input.fill('atmospheric'); await page.click('#reauth button[type=submit]'); })
+  .catch(() => {});
 
 // A. Registration: keys generated in the browser
 const E = await session('erin');
@@ -197,6 +202,7 @@ await cdp.send('WebAuthn.enable');
 await cdp.send('WebAuthn.addVirtualAuthenticator', { options: { protocol: 'ctap2', transport: 'internal', hasResidentKey: true, hasUserVerification: true, isUserVerified: true, hasPrf: true, automaticPresenceSimulation: true } });
 await step('passkey registration with PRF-wrapped identity', async () => {
   await A.page.click('#me-button');
+  answerReauth(A.page);
   await A.page.click('.drawer button:has-text("Add a passkey")');
   await A.page.waitForSelector('.member:has-text("unlocks keys")', { timeout: 15000 });
   await A.page.screenshot({ path: `${OUT}/settings.png` });

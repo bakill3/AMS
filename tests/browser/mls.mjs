@@ -20,7 +20,7 @@ const ok = (n) => { results.push(`PASS ${n}`); console.log(`PASS ${n}`); };
 const fail = (n, e) => { const line = `FAIL ${n}: ${e?.message ?? e}`; results.push(line); console.log(line); if (process.env.GITHUB_ACTIONS) console.log(`::error title=mls::${line.split(String.fromCharCode(10)).join(" | ").slice(0, 900)}`); };
 // A failed step still fails; afterwards every tab dismisses panels it may have left open,
 // so the next step reports its own result instead of a click blocked by a backdrop.
-const tidy = async () => { for (const t of tabs) await t.page.evaluate(() => { document.getElementById('modal').hidden = true; document.getElementById('drawer')?.classList.remove('open'); const s = document.getElementById('scrim'); if (s) s.hidden = true; }).catch(() => {}); };
+const tidy = async () => { for (const t of tabs) await t.page.evaluate(() => { document.getElementById('modal').hidden = true; document.getElementById('reauth')?.remove(); document.getElementById('drawer')?.classList.remove('open'); const s = document.getElementById('scrim'); if (s) s.hidden = true; }).catch(() => {}); };
 const tabs = [];
 const step = async (n, fn) => { try { await fn(); ok(n); } catch (e) { fail(n, e); await tidy(); } };
 async function session(label) {
@@ -41,6 +41,11 @@ async function login(s, user) {
   await Promise.all([s.page.waitForURL('**/chat**', { timeout: 30000 }), s.page.click('#auth-submit')]);
   await s.page.waitForSelector('.conversation-list .row', { timeout: 20000 });
 }
+// Account changes ask for the password again once the sign-in is a few minutes old.
+// Answer the prompt if it shows up; the caller waits for the change itself.
+const answerReauth = (page) => page.waitForSelector('#reauth input[name=password]', { timeout: 15000 })
+  .then(async (input) => { await input.fill('atmospheric'); await page.click('#reauth button[type=submit]'); })
+  .catch(() => {});
 const suffix = Math.random().toString(16).slice(2, 8);
 const alice = await session('alice'); const bob = await session('bob'); const carol = await session('carol');
 await step('the page pins every module and the wasm core: altered or unlisted code is refused', async () => {
@@ -796,10 +801,15 @@ await step('every tab agrees on the MLS epoch', async () => {
 
 // Alice signs in on a second browser profile: a brand-new device. Her first tab must
 // add it to the group and hand over what it has read, with no help from Bob or Carol.
+// Her first tab asks before adding a device it did not see registered in this browser
+// (internal review #4); she says yes.
 const alice2 = await session('alice2');
 await step('a second device of alice joins the group and receives history', async () => {
+  let asked = null;
+  alice.page.once('dialog', (d) => { asked = d.message(); d.accept(); });
   await login(alice2, 'alice');
   await alice2.page.waitForSelector(`#conversation-list .row-name:text-is("${groupName}")`, { timeout: 30000 });
+  if (!asked?.includes('new device')) throw new Error(`the first tab added the new device without asking: ${asked}`);
   await alice2.page.click(`#conversation-list .row-name:text-is("${groupName}")`);
   // "bob replies" was sent before this device existed: it can only come from the history sync.
   await alice2.page.waitForSelector(`#messages .msg.peer .bubble:has-text("bob replies ${suffix}")`, { timeout: 30000 });
@@ -855,10 +865,13 @@ await step('revoking the second device blocks sending until a member removes its
   // before counting rows.
   await alice.page.waitForSelector(`.drawer .member:has(.member-main span:has-text("${secondId.slice(0, 8)}")) button`, { timeout: 15000 });
   alice.page.once('dialog', (d) => d.accept());
+  // Revoking is an account change: if her sign-in is more than a few minutes old, she
+  // confirms her password first.
+  answerReauth(alice.page);
   // A locator, not an index into a row count: the list may re-render while we look.
   const rows = alice.page.locator('.drawer .member');
   const row = rows.filter({ hasText: secondId.slice(0, 8) }).filter({ hasNotText: '(this one)' });
-  const clicked = await Promise.all([alice.page.waitForResponse((r) => r.url().includes('/revoke') && r.request().method() === 'POST', { timeout: 15000 }), row.locator('button').click({ timeout: 15000 })]).then(() => true, () => false);
+  const clicked = await Promise.all([alice.page.waitForResponse((r) => r.url().includes('/revoke') && r.request().method() === 'POST' && r.ok(), { timeout: 30000 }), row.locator('button').click({ timeout: 15000 })]).then(() => true, () => false);
   if (!clicked) {
     const listed = await alice.page.evaluate(async () => (await (await fetch('/api/devices')).json()).devices.map((d) => `${d.device_id.slice(0, 8)}${d.revoked_at ? ' revoked' : ''}`));
     const shown = await rows.allTextContents();
