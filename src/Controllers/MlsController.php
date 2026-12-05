@@ -184,8 +184,7 @@ final class MlsController extends Controller
     public function sendSealed(Request $request, array $params): Response
     {
         $id = $this->intParam($params, 'id');
-        $limiter = $this->app->rateLimiter();
-        if (!$limiter->attempt("sealed:{$id}", 300, 10) || !$limiter->attempt('sealed-ip:' . $request->ip(), 120, 10)) {
+        if (!$this->app->rateLimiter()->attempt('sealed-ip:' . $request->ip(), 120, 10)) {
             throw new HttpError(429, 'Slow down a little - this group is receiving messages very quickly.');
         }
 
@@ -211,9 +210,6 @@ final class MlsController extends Controller
         }
         $sealed = $this->app->relayGate()->handle($request->string('sealed'), function (string $path, array $body): array {
             $id = RelayGate::conversationFor($path);
-            if (!$this->app->rateLimiter()->attempt("sealed:{$id}", 300, 10)) {
-                throw new HttpError(429, 'Slow down a little - this group is receiving messages very quickly.');
-            }
 
             return ['status' => 201, 'body' => $this->sealedPost($id, $body)];
         });
@@ -228,8 +224,15 @@ final class MlsController extends Controller
     private function sealedPost(int $id, array $body): array
     {
         $string = static fn (string $key): string => is_string($body[$key] ?? null) ? $body[$key] : throw new HttpError(422, "Missing {$key}.");
+        // The per-group limit is charged only after the tag verifies: anyone can send a
+        // forged tag, and charging those would let a stranger silence the group.
+        $admit = function () use ($id): void {
+            if (!$this->app->rateLimiter()->attempt("sealed:{$id}", 300, 10)) {
+                throw new HttpError(429, 'Slow down a little - this group is receiving messages very quickly.');
+            }
+        };
 
-        return $this->app->mls()->sendSealed($id, (int) ($body['epoch'] ?? 0), $string('message'), $string('tag'));
+        return $this->app->mls()->sendSealed($id, (int) ($body['epoch'] ?? 0), $string('message'), $string('tag'), $admit);
     }
 
     /** @return list<string> */

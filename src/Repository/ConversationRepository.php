@@ -693,17 +693,28 @@ final class ConversationRepository
     }
 
     /**
-     * A remote member's home server reported this device revoked.
+     * A remote member's home server reported this device revoked. With `$originHost`,
+     * only conversations hosted by that server are touched: a mirror takes an origin's
+     * word for its own conversations, not for everyone else's.
      *
      * @return list<int> the conversations it still sits in
      */
-    public function markRemoteDeviceRevoked(string $address, string $deviceId): array
+    public function markRemoteDeviceRevoked(string $address, string $deviceId, ?string $originHost = null): array
     {
-        $stmt = $this->pdo->prepare('SELECT conversation_id FROM conversation_remote_devices WHERE address = ? AND device_id = ? AND removed_epoch IS NULL');
-        $stmt->execute([$address, $deviceId]);
+        $sql = 'SELECT d.conversation_id FROM conversation_remote_devices d JOIN conversations c ON c.id = d.conversation_id
+                WHERE d.address = ? AND d.device_id = ? AND d.removed_epoch IS NULL';
+        $args = [$address, $deviceId];
+        if ($originHost !== null) {
+            $sql .= ' AND c.origin_host = ?';
+            $args[] = $originHost;
+        }
+        $stmt = $this->pdo->prepare($sql);
+        $stmt->execute($args);
         $ids = array_values(array_map('intval', $stmt->fetchAll(PDO::FETCH_COLUMN)));
         if ($ids !== []) {
-            $this->pdo->prepare('UPDATE conversation_remote_devices SET revoked_at = NOW(3) WHERE address = ? AND device_id = ? AND removed_epoch IS NULL')->execute([$address, $deviceId]);
+            $marks = implode(',', array_fill(0, count($ids), '?'));
+            $this->pdo->prepare("UPDATE conversation_remote_devices SET revoked_at = NOW(3) WHERE address = ? AND device_id = ? AND removed_epoch IS NULL AND conversation_id IN ($marks)")
+                ->execute([$address, $deviceId, ...$ids]);
         }
 
         return $ids;

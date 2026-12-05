@@ -283,6 +283,21 @@ final class FederatedConversationTest extends IntegrationTestCase
         $a['mls']->send($s['alice']['id'], $s['aDev']['device_id'], $s['origin'], 2, self::blob());
     }
 
+    public function testAnOriginSpeaksForRevocationsOnlyInItsOwnConversations(): void
+    {
+        $s = $this->openConversation();
+        $repo = $this->appWithDatabase()->conversations();
+        $alice = "{$s['alice']['username']}@a.test";
+        self::assertSame('a.test', $repo->find($s['mirror'])['origin_host']);
+
+        // Another origin reporting alice's device revoked does not reach a.test's conversation.
+        self::assertSame([], $repo->markRemoteDeviceRevoked($alice, $s['aDev']['device_id'], 'c.test'));
+        self::assertFalse($repo->remoteDevices($s['mirror'])[0]['revoked']);
+
+        self::assertSame([$s['mirror']], $repo->markRemoteDeviceRevoked($alice, $s['aDev']['device_id'], 'a.test'));
+        self::assertTrue($repo->remoteDevices($s['mirror'])[0]['revoked']);
+    }
+
     public function testDeliveriesWaitInOrderWhileThePeerIsDown(): void
     {
         $s = $this->openConversation();

@@ -176,7 +176,15 @@ final class MlsDeliveryTest extends IntegrationTestCase
         $this->assertHttpError(403, fn () => $app->mls()->sendSealed($cid, 1, $blob, $tag($cid + 1, 1, $blob)), 'tag for another group');
         $this->assertHttpError(404, fn () => $app->mls()->sendSealed($cid, 2, $blob, $tag($cid, 2, $blob)), 'an epoch with no key');
 
-        $sent = $app->mls()->sendSealed($cid, 1, $blob, $tag($cid, 1, $blob))['message'];
+        // The admission hook (the per-group rate limit) runs only after the tag verifies,
+        // so forged posts from strangers cannot use up a group's allowance.
+        $admitted = 0;
+        $admit = static function () use (&$admitted): void { $admitted++; };
+        $this->assertHttpError(403, fn () => $app->mls()->sendSealed($cid, 1, $blob, base64_encode(random_bytes(32)), $admit), 'random tag, with a hook');
+        self::assertSame(0, $admitted, 'a forged tag never reaches the per-group limit');
+
+        $sent = $app->mls()->sendSealed($cid, 1, $blob, $tag($cid, 1, $blob), $admit)['message'];
+        self::assertSame(1, $admitted, 'a valid post is counted once');
         self::assertNull($sent['sender_id']);
         self::assertNull($sent['device_id']);
         self::assertSame($tag($cid, 1, $blob), $sent['sealed_tag']);

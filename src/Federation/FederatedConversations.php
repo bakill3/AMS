@@ -917,7 +917,10 @@ final class FederatedConversations
         if ($atOrigin && $home !== $host) {
             throw new HttpError(403, 'Only the home server of a device can report it revoked.');
         }
-        foreach ($this->conversations->markRemoteDeviceRevoked($address, $deviceId) as $conversationId) {
+        // At the origin the report came from the device's home server and applies wherever
+        // the device sits. At a mirror it came from an origin, which speaks only for the
+        // conversations it hosts.
+        foreach ($this->conversations->markRemoteDeviceRevoked($address, $deviceId, $atOrigin ? null : $host) as $conversationId) {
             $this->conversations->setRotationRequired($conversationId, true);
             $this->events->publish($this->conversations->memberIds($conversationId), 'conversation.updated', ['conversation_id' => $conversationId]);
             $conversation = $this->conversations->find($conversationId);
