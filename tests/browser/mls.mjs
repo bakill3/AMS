@@ -93,6 +93,31 @@ await step('a key package the server swaps between devices is refused before any
   const after = await alice.page.evaluate(async () => (await (await fetch('/api/conversations')).json()).conversations.length);
   if (after !== before) throw new Error('a conversation was created from swapped key packages');
 });
+await step('a device the server slips into a claim for someone else is refused', async () => {
+  // alice asks for bob only. The server also returns carol's genuine, logged device: once
+  // as a local row and once relabelled as a remote device of an address nobody asked for.
+  for (const variant of ['another account', 'relabelled as remote']) {
+    const inject = async (route) => {
+      const res = await route.fetch({ postData: JSON.stringify({ usernames: ['bob', 'carol'] }) });
+      const body = await res.json();
+      const carolId = body.users.find((u) => u.username === 'carol')?.id;
+      const extra = body.devices.find((d) => d.user_id === carolId && d.key_package);
+      if (!extra) throw new Error('carol has no device with a key package');
+      if (variant === 'relabelled as remote') Object.assign(extra, { remote: true, address: 'bob@elsewhere.example', user_id: 'bob@elsewhere.example', id: 'bob@elsewhere.example/' + extra.device_id });
+      body.devices = body.devices.filter((d) => d.user_id !== carolId || d === extra);
+      await route.fulfill({ response: res, json: body });
+    };
+    await alice.page.route('**/api/mls/key-packages/claim', inject);
+    const before = await alice.page.evaluate(async () => (await (await fetch('/api/conversations')).json()).conversations.length);
+    const outcome = await alice.page.evaluate(async () => {
+      try { await (await import('/assets/mls.js')).create('group', ['bob'], 'should not exist'); return 'created'; } catch (e) { return e.message; }
+    });
+    await alice.page.unroute('**/api/mls/key-packages/claim', inject);
+    if (!/not asked for/.test(outcome)) throw new Error(`${variant}: an unrequested device was not refused: ${outcome}`);
+    const after = await alice.page.evaluate(async () => (await (await fetch('/api/conversations')).json()).conversations.length);
+    if (after !== before) throw new Error(`${variant}: a conversation was created with an unrequested device`);
+  }
+});
 await step('alice creates an MLS group with bob and carol', async () => {
   await alice.page.click('#new-group');
   await alice.page.fill('#modal input[placeholder^="Group name"]', groupName);

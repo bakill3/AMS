@@ -216,7 +216,23 @@ const usable = (d, target = suite()) => {
 //
 // Remote devices: the binding was proven against the person's own server's log by this
 // server during the federated claim; the browser checks the package against that binding.
-async function verified(reply, devices) {
+// The people a claim was for. Names with an @ are people on other servers; only those
+// may come back as remote devices.
+function wantedFrom(usernames) {
+  const local = new Set();
+  const remote = new Set();
+  // Like the server, an address on this server means the local account.
+  const here = `@${location.host.toLowerCase()}`;
+  for (const raw of usernames) {
+    const n = String(raw).trim().toLowerCase();
+    if (!n.includes('@')) local.add(n);
+    else if (n.endsWith(here)) local.add(n.slice(0, -here.length));
+    else remote.add(n);
+  }
+  return { local, remote };
+}
+
+async function verified(reply, devices, wanted) {
   const users = new Map((reply.users ?? []).map((u) => [u.id, u]));
   const localIds = [...new Set(devices.filter((d) => !d.remote).map((d) => d.user_id))];
   let log = null;
@@ -227,13 +243,20 @@ async function verified(reply, devices) {
   const accepted = [];
   const rejected = [];
   for (const d of devices) {
-    const reason = packageProblem(d, users, log);
+    const reason = packageProblem(d, users, log, wanted);
     if (reason) rejected.push({ device: d, reason }); else accepted.push(d);
   }
   return { accepted, rejected };
 }
 
-function packageProblem(d, users, log) {
+function packageProblem(d, users, log, wanted) {
+  // The server chooses which rows a claim returns, so a device for anyone not asked for
+  // is refused, and "remote" counts only for an address that was asked for.
+  if (d.remote) {
+    if (!wanted.remote.has(String(d.address ?? '').toLowerCase())) return 'the server offered a device for someone who was not asked for';
+  } else if (!users.has(d.user_id)) {
+    return 'the server did not say whose device it is';
+  }
   let info;
   try { info = client.keyPackageInfo(d.key_package); } catch { return 'its key package is malformed or badly signed'; }
   if (info.signatureKey !== d.mls_signature_public) return 'its key package is signed by a key other than the device\'s';
@@ -241,22 +264,30 @@ function packageProblem(d, users, log) {
     const name = String(d.address ?? '').split('@')[0];
     return info.identity === `${name}/${d.device_id}` || info.identity === `${d.address}/${d.device_id}` ? null : 'its key package names a different device';
   }
-  const user = users.get(d.user_id);
-  if (!user) return 'the server did not say whose device it is';
-  if (info.identity !== `${user.username}/${d.device_id}`) return 'its key package names a different device';
+  // An account's identity key is logged once, at registration, with its username. The
+  // username therefore comes from the log, not from the server's reply, and an account
+  // showing more than one identity key is refused outright.
+  const identities = log.keys.get(d.user_id) ?? [];
+  if (identities.length !== 1) return identities.length ? 'its account has more than one identity key in the transparency log' : 'its account is not in the transparency log';
+  const [identity] = identities;
+  const username = String(identity.username ?? '');
+  if (!wanted.local.has(username.toLowerCase())) return 'the server offered a device for someone who was not asked for';
+  if (users.get(d.user_id).username !== username) return 'the server named the account differently from the transparency log';
+  if (info.identity !== `${username}/${d.device_id}`) return 'its key package names a different device';
   const bound = (log.devices.get(d.user_id) ?? []).find((b) => b.deviceId === d.device_id);
   if (!bound) return 'its device is not in the transparency log';
   if (bound.revoked != null) return 'its device was revoked';
+  if (bound.username !== username) return 'its device is logged under a different account';
   if (bound.mlsSign !== info.signatureKey) return 'its signature key differs from the one in the transparency log';
   const statement = C.utf8(`ams:device:v1:${d.user_id}:${d.device_id}:${d.mls_signature_public}`);
-  const identities = log.keys.get(d.user_id) ?? [];
-  const signed = identities.some((k) => { try { return C.verifyDetached(C.unb64(d.registration_signature ?? ''), statement, C.unb64(k.sign)); } catch { return false; } });
+  let signed = false;
+  try { signed = C.verifyDetached(C.unb64(d.registration_signature ?? ''), statement, C.unb64(identity.sign)); } catch { signed = false; }
   return signed ? null : 'its device binding is not signed by the account\'s logged identity key';
 }
 
 async function claim(usernames, target = suite()) {
   const reply = await api('/api/mls/key-packages/claim', { method: 'POST', body: { usernames } });
-  const { accepted, rejected } = await verified(reply, reply.devices.filter((d) => usable(d, target)));
+  const { accepted, rejected } = await verified(reply, reply.devices.filter((d) => usable(d, target)), wantedFrom(usernames));
   if (rejected.length) console.warn('AMS: refused key packages', rejected.map((r) => `${r.device.device_id}: ${r.reason}`));
   // A person whose every offered package failed is not quietly left out of the group.
   const refusedOutright = rejected.find((r) => !accepted.some((a) => a.user_id === r.device.user_id));
@@ -302,8 +333,10 @@ export async function create(kind, usernames, title, community = null) {
  * preferred ciphersuite; the old group's messages stay readable from local state.
  */
 export async function migrate(c) {
-  const reply = await api('/api/mls/key-packages/claim', { method: 'POST', body: { usernames: c.members.map((m) => m.username) } });
-  const packages = (await verified(reply, reply.devices.filter((d) => usable(d) && d.device_id !== device.device_id))).accepted;
+  const usernames = c.members.map((m) => m.username);
+  const reply = await api('/api/mls/key-packages/claim', { method: 'POST', body: { usernames } });
+  const { accepted: packages, rejected } = await verified(reply, reply.devices.filter((d) => usable(d) && d.device_id !== device.device_id), wantedFrom(usernames));
+  if (rejected.length) console.warn('AMS: refused key packages', rejected.map((r) => `${r.device.device_id}: ${r.reason}`));
   const missing = c.members.filter((m) => m.username !== device.me && !packages.some((p) => p.user_id === m.id)).map((m) => m.username);
   if (missing.length) throw new Error(`No MLS device yet for ${missing.join(', ')}. They need to sign in once with a current browser first.`);
   const groupId = groupIdFor();
@@ -366,7 +399,8 @@ export async function addOwnDevice(c, row) {
   const groupId = c.group_id;
   const candidate = reply.devices.filter((d) => d.id === row && usable(d, client.groupCiphersuite(groupId)));
   if (!candidate.length) throw new Error('That device has no key package for this group\'s ciphersuite yet.');
-  const { accepted, rejected } = await verified(reply, candidate);
+  // Only a device logged under my own account and signed by my identity key can pass.
+  const { accepted, rejected } = await verified(reply, candidate, wantedFrom([device.me]));
   if (!accepted.length) throw new Error(`That device was not added: ${rejected[0]?.reason ?? 'its key package could not be verified'}.`);
   const mine = accepted[0];
   const { commit, welcome } = client.addMembers(groupId, [mine.key_package]);
