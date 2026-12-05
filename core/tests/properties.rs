@@ -109,7 +109,7 @@ proptest! {
             let _ = client.key_package_info(input);
             let _ = client.key_package_ciphersuite(input);
             let _ = client.join_from_welcome(input);
-            let _ = client.process("g", input);
+            let _ = client.process("g", input, &[]);
             let _ = client.add_members("g", &[input.clone()]);
         }
     }
@@ -171,8 +171,8 @@ proptest! {
     ) {
         let (alice, bob) = mls_pair("g");
         let ct = alice.encrypt("g", &plaintext).unwrap();
-        prop_assert!(bob.process("g", &damaged_b64(&ct, &d)).is_err(), "accepted a message damaged by {d:?}");
-        let got = bob.process("g", &ct).unwrap();
+        prop_assert!(bob.process("g", &damaged_b64(&ct, &d), &[]).is_err(), "accepted a message damaged by {d:?}");
+        let got = bob.process("g", &ct, &[]).unwrap();
         prop_assert_eq!(got.kind, "message");
         prop_assert_eq!(got.sender.as_deref(), Some("alice/a"));
         prop_assert_eq!(got.plaintext.unwrap(), plaintext);
@@ -184,9 +184,9 @@ proptest! {
         let commit = alice.self_update("g").unwrap().commit;
         alice.merge_pending_commit("g").unwrap();
         let before = bob.epoch("g").unwrap();
-        prop_assert!(bob.process("g", &damaged_b64(&commit, &d)).is_err(), "accepted a commit damaged by {d:?}");
+        prop_assert!(bob.process("g", &damaged_b64(&commit, &d), &[alice.leaf()]).is_err(), "accepted a commit damaged by {d:?}");
         prop_assert_eq!(bob.epoch("g").unwrap(), before);
-        prop_assert_eq!(bob.process("g", &commit).unwrap().kind, "commit");
+        prop_assert_eq!(bob.process("g", &commit, &[alice.leaf()]).unwrap().kind, "commit");
         prop_assert_eq!(bob.epoch("g").unwrap(), alice.epoch("g").unwrap());
     }
 
@@ -259,7 +259,7 @@ proptest! {
         prop_assert_eq!(restored.epoch("g").unwrap(), alice.epoch("g").unwrap());
         for m in &messages {
             let ct = alice.encrypt("g", m).unwrap();
-            prop_assert_eq!(restored.process("g", &ct).unwrap().plaintext.unwrap(), m.clone());
+            prop_assert_eq!(restored.process("g", &ct, &[]).unwrap().plaintext.unwrap(), m.clone());
         }
     }
 }
