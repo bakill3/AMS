@@ -307,6 +307,14 @@ function admissionOf(c) {
   const verify = (sig, statement, key) => C.verifyDetached(C.unb64(sig), C.utf8(statement), C.unb64(key));
   return Admission.candidates(c, log, state.remoteProofs, verify);
 }
+/**
+ * Conversation epoch minus the group's own epoch. A group's epochs start at 1 where it began
+ * (group_since: created, converted from v3 or moved to another suite); a mirror of a group on
+ * another server numbers its epochs like the origin, so there the v3 offset is all there is.
+ */
+const groupBase = (c) => (c.origin_host || !c.group_since ? (c.v3_epochs || 0) : c.group_since - 1);
+/** Whether this device's copy of the group is at the conversation's current epoch. */
+const groupCurrent = (c) => Mls.epochOf(c) + groupBase(c) === c.current_epoch;
 const admittedAt = (c, epoch) => Admission.leavesAt(admissionOf(c).candidates, epoch);
 
 /** Look up remote members through this server, which checks their home server's log. */
@@ -376,14 +384,9 @@ function decode(env) {
       // The welcome may still be on its way; leave this one uncached so it is retried.
       msg.status = 'no-key';
       return msg;
-    } else if (env.kind !== 'message' && env.epoch - (c.v3_epochs || 0) < Mls.epochOf(c)) {
+    } else if (env.kind !== 'message' && env.epoch - groupBase(c) < Mls.epochOf(c)) {
       // A commit we already applied: the Welcome put us at this epoch, or we merged it.
       msg.status = 'handshake';
-    } else if (env.epoch - (c.v3_epochs || 0) > Mls.epochOf(c)) {
-      // From an epoch this device has not reached: an earlier commit is still missing or was
-      // refused. Left uncached, so it is tried again once that commit is merged.
-      msg.status = 'no-key';
-      return msg;
     } else {
       // Only a commit can change the tree; application messages need no admitted leaves.
       const out = Mls.process(c, env, env.kind === 'message' ? [] : admittedAt(c, env.epoch + 1));
@@ -391,6 +394,12 @@ function decode(env) {
         msg.status = 'refused';
         msg.reason = `Not admitted: ${out.refused.map((l) => l.identity).join(', ')}`;
         reviewRefused(c);
+        return msg;
+      }
+      if (out.kind === 'ahead') {
+        // From an epoch this device has not reached: an earlier commit is still missing or was
+        // refused. Left uncached, so it is tried again once that commit is merged.
+        msg.status = 'no-key';
         return msg;
       }
       state.refused.delete(c.id);
@@ -401,10 +410,10 @@ function decode(env) {
         attributeMls(msg, who);
         if (refusedInChannel(c, msg)) msg.payload = { ...msg.payload, channelHeld: true };
         Mls.remember(env.id, msg.payload, env.conversation_id, who);
-      } else if (out.kind === 'error' && env.kind === 'message' && env.epoch - (c.v3_epochs || 0) < Mls.epochOf(c)) {
-        // From an earlier epoch: this device joined later, or has already deleted that
-        // epoch's keys. Not evidence of tampering.
-        msg.status = 'no-key'; msg.reason = out.error;
+      } else if (out.kind === 'past') {
+        // This device joined later, or has already deleted that epoch's keys. Not evidence
+        // of tampering.
+        msg.status = 'no-key';
       } else if (out.kind === 'error') { msg.status = 'undecryptable'; msg.reason = out.error; }
       else if (out.kind === 'own') { msg.status = 'undecryptable'; msg.reason = 'Sent from this device, but its text was not kept.'; }
       else msg.status = 'handshake';
@@ -2121,6 +2130,8 @@ function connect() {
   });
   on('conversation.updated', ({ conversation_id: id }) => refreshConversation(id));
   on('device.added', ({ device }) => welcomeOwnDevice(device).catch((e) => console.warn('device sync', e)));
+  // Another member has a new device: the audit finds it in the log and adds it (addMissingDevices).
+  on('member.device', () => runAudit());
   on('device.revoked', ({ device }) => {
     if (device.device_id === Mls.deviceInfo()?.device_id) {
       Calls.endAll('This device was revoked, so the call ended.');
@@ -2210,7 +2221,7 @@ async function resync() {
  */
 function missingDevices(c) {
   if (c.protocol !== 'mls' || c.origin_host || !state.mls || !Mls.haveGroup(c)) return [];
-  if (Mls.epochOf(c) + (c.v3_epochs || 0) !== c.current_epoch) return [];
+  if (!groupCurrent(c)) return [];
   const inTree = new Set((c.devices ?? []).map((d) => d.device_id));
   const out = [];
   for (const m of c.members) {
@@ -2425,7 +2436,7 @@ async function runAudit() {
     // Every leaf in a group this device is up to date with must be admitted now; this also
     // covers trees that arrived whole in a Welcome.
     for (const c of state.conversations.values()) {
-      if (c.protocol !== 'mls' || !state.mls || !Mls.haveGroup(c) || Mls.epochOf(c) + (c.v3_epochs || 0) !== c.current_epoch) continue;
+      if (c.protocol !== 'mls' || !state.mls || !Mls.haveGroup(c) || !groupCurrent(c)) continue;
       const extra = Admission.unadmitted(Mls.membersOf(c), admissionOf(c).candidates, c.current_epoch);
       if (extra.length) problems.push(`${nameOf(c)}: the group holds devices the conversation does not list or the log does not vouch for (${extra.map((m) => m.identity).join(', ')}).`);
     }

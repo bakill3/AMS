@@ -552,6 +552,9 @@ final class ChatService
             'protocol' => $row['protocol'] ?? 'v3',
             'v3_epochs' => (int) ($row['v3_epochs'] ?? 0),
             'group_id' => $row['protocol'] === 'mls' && str_starts_with((string) $row['mls_source'], 'mls:') ? substr((string) $row['mls_source'], 4) : null,
+            // The epoch the current group started at: creating it, converting from v3 and
+            // moving to another suite all start a group whose own epoch is 1 there.
+            'group_since' => $row['protocol'] === 'mls' && $row['mls_since'] !== null ? (int) $row['mls_since'] : null,
             'title' => $row['title'],
             'created_by' => (int) $row['created_by'],
             'current_epoch' => $currentEpoch,

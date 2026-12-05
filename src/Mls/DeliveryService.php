@@ -118,6 +118,8 @@ final class DeliveryService
             // First packages of a device that sits in no group yet: my other sessions can
             // now add it to our groups and hand it history.
             $this->events->publish([$userId], 'device.added', ['device' => ['id' => $device['id'], 'device_id' => $deviceId, 'label' => $device['label']]]);
+            // People who share a conversation with me add it if none of my devices is online.
+            $this->events->publish($this->conversations->peerIds($userId), 'member.device', ['user_id' => $userId]);
         }
         if ($raw !== []) {
             $this->devices->addKeyPackages($device['id'], $raw);

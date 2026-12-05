@@ -167,7 +167,10 @@ fn mls_group_lifecycle() {
 
     let ct = carol.encrypt(gid, b"bob is gone").unwrap();
     assert_eq!(alice.process(gid, &ct, &all).unwrap().plaintext.unwrap(), b"bob is gone");
-    assert!(bob.process(gid, &ct, &all).is_err(), "a removed member cannot read the new epoch");
+    // To bob, who never saw the removal, the message is from an epoch he has not reached.
+    let out = bob.process(gid, &ct, &all).unwrap();
+    assert_eq!(out.kind, "ahead", "a removed member cannot read the new epoch");
+    assert!(out.plaintext.is_none());
 
     // Post-compromise: Carol's self-update rotates her leaf; exported secrets change.
     let before = alice.export_secret(gid, "ams test", 32).unwrap();
@@ -306,4 +309,46 @@ fn mls_refuses_a_path_update_that_is_not_admitted() {
     let out = alice.process(gid, &update.commit, &[alice.leaf()]).unwrap();
     assert_eq!(out.kind, "refused");
     assert_eq!(out.refused, vec![mallory.leaf()]);
+}
+
+#[test]
+fn mls_reports_messages_from_epochs_it_has_not_reached_or_no_longer_holds() {
+    let alice = MlsClient::new("alice/a").unwrap();
+    let bob = MlsClient::new("bob/b").unwrap();
+    let gid = "g";
+    alice.create_group(gid).unwrap();
+    let add = alice.add_members(gid, &[bob.key_package().unwrap()]).unwrap();
+    alice.merge_pending_commit(gid).unwrap();
+    bob.join_from_welcome(add.welcome.as_deref().unwrap()).unwrap();
+    let all = [alice.leaf(), bob.leaf()];
+
+    // A commit bob has not seen, then a message in the epoch it starts.
+    let first = alice.self_update(gid).unwrap();
+    alice.merge_pending_commit(gid).unwrap();
+    let ahead = alice.encrypt(gid, b"next epoch").unwrap();
+    let out = bob.process(gid, &ahead, &[]).unwrap();
+    assert_eq!(out.kind, "ahead");
+    assert_eq!(bob.epoch(gid).unwrap(), 1, "nothing changed");
+
+    // Once the commit is merged, the same message decrypts.
+    assert_eq!(bob.process(gid, &first.commit, &all).unwrap().kind, "commit");
+    let out = bob.process(gid, &ahead, &[]).unwrap();
+    assert_eq!(out.kind, "message");
+    assert_eq!(out.plaintext.as_deref(), Some(&b"next epoch"[..]));
+
+    // The commit again, now behind: an error, so the caller decides whether it applied it.
+    assert!(bob.process(gid, &first.commit, &all).is_err());
+
+    // A message from before carol joined is from an epoch she never had keys for.
+    let carol = MlsClient::new("carol/c").unwrap();
+    let before = alice.encrypt(gid, b"before carol").unwrap();
+    let add = alice.add_members(gid, &[carol.key_package().unwrap()]).unwrap();
+    alice.merge_pending_commit(gid).unwrap();
+    carol.join_from_welcome(add.welcome.as_deref().unwrap()).unwrap();
+    assert_eq!(carol.process(gid, &before, &[]).unwrap().kind, "past");
+
+    // A message of another group is still an error, not "past".
+    alice.create_group("other").unwrap();
+    let elsewhere = alice.encrypt("other", b"x").unwrap();
+    assert!(bob.process(gid, &elsewhere, &[]).is_err());
 }

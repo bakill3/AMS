@@ -55,6 +55,20 @@ fn unb64(s: &str) -> Result<Vec<u8>> {
     base64::prelude::BASE64_STANDARD.decode(s).map_err(|e| Error::Input(format!("base64: {e}")))
 }
 
+/// The message is from an epoch this device holds no keys for: it joined later, or has
+/// deleted them. Failures to decrypt or verify with keys it does hold are not included.
+fn no_keys_for_epoch<E>(e: &ProcessMessageError<E>) -> bool {
+    use openmls::framing::errors::{MessageDecryptionError, SecretTreeError};
+    matches!(
+        e,
+        ProcessMessageError::ValidationError(
+            ValidationError::WrongEpoch
+                | ValidationError::NoPastEpochData
+                | ValidationError::UnableToDecrypt(MessageDecryptionError::SecretTreeError(SecretTreeError::TooDistantInThePast))
+        )
+    )
+}
+
 fn leaf_of(node: &LeafNode) -> Leaf {
     Leaf {
         identity: BasicCredential::try_from(node.credential().clone())
@@ -112,7 +126,10 @@ pub struct CommitOut {
 pub struct Processed {
     /// "message", "commit", "proposal", "own" (our own message echoed back),
     /// "own-commit", or "refused" (a commit that would put a leaf in the tree that the
-    /// caller did not admit; the group is left exactly as it was).
+    /// caller did not admit; the group is left exactly as it was), "ahead" (from an epoch
+    /// of this group that this device has not reached yet) or "past" (an application
+    /// message from an earlier epoch whose keys this device never had or has deleted). The
+    /// last two change nothing.
     pub kind: String,
     pub sender: Option<String>,
     #[serde(with = "serde_bytes")]
@@ -328,7 +345,23 @@ impl MlsClient {
         let mut group = self.group(group_id)?;
         let msg = MlsMessageIn::tls_deserialize_exact(unb64(message)?).map_err(mls)?;
         let protocol = msg.try_into_protocol_message().map_err(mls)?;
-        let processed = group.process_message(&self.provider, protocol).map_err(mls)?;
+        // The group id and epoch are in the clear in every handshake and application message,
+        // so the caller does not have to map its own epoch numbers onto the group's.
+        let current = group.epoch().as_u64();
+        let at = protocol.epoch().as_u64();
+        let ours = protocol.group_id() == group.group_id();
+        let application = protocol.content_type() == ContentType::Application;
+        let unchanged = |kind: &str| Processed { kind: kind.into(), sender: None, plaintext: None, epoch: current, refused: Vec::new() };
+        if ours && at > current {
+            return Ok(unchanged("ahead"));
+        }
+        let processed = match group.process_message(&self.provider, protocol) {
+            Ok(p) => p,
+            // Only for application messages: a commit from an old epoch cannot be checked
+            // either, but the caller decides whether it was one it applied.
+            Err(e) if ours && application && at < current && no_keys_for_epoch(&e) => return Ok(unchanged("past")),
+            Err(e) => return Err(mls(e)),
+        };
         let sender = match processed.credential().credential_type() {
             CredentialType::Basic => BasicCredential::try_from(processed.credential().clone())
                 .ok()
