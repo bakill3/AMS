@@ -44,11 +44,13 @@ final class ApiController extends Controller
 
     public function recoverySetup(Request $request): Response
     {
+        $this->requireRecentAuth();
         return Response::json(['recovery' => $this->app->accounts()->setRecovery($this->userId(), $request->all())], 201);
     }
 
     public function recoveryRemove(Request $request): Response
     {
+        $this->requireRecentAuth();
         return Response::json(['recovery' => $this->app->accounts()->removeRecovery($this->userId())]);
     }
 
@@ -311,6 +313,7 @@ final class ApiController extends Controller
 
     public function passkeyOptions(Request $request): Response
     {
+        $this->requireRecentAuth();
         $user = $this->app->users()->findById($this->userId()) ?? throw new HttpError(401, 'Unknown user.');
 
         return Response::json(['options' => $this->app->passkeys($request->host())->registrationOptions($user)]);
@@ -318,6 +321,7 @@ final class ApiController extends Controller
 
     public function addPasskey(Request $request): Response
     {
+        $this->requireRecentAuth();
         $id = $this->app->passkeys($request->host())->register($this->userId(), $request->all());
 
         return Response::json(['id' => $id, 'passkeys' => $this->app->passkeyRepository()->forUser($this->userId())], 201);
@@ -326,6 +330,7 @@ final class ApiController extends Controller
     /** @param array<string, string> $params */
     public function deletePasskey(Request $request, array $params): Response
     {
+        $this->requireRecentAuth();
         $this->app->passkeyRepository()->delete($this->intParam($params, 'id'), $this->userId());
 
         return Response::json(['passkeys' => $this->app->passkeyRepository()->forUser($this->userId())]);
