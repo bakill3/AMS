@@ -726,6 +726,36 @@ final class ConversationRepository
     }
 
     /**
+     * How much of the legacy v3 protocol is still in use, for planning its retirement.
+     * A v3 conversation is ready to move to MLS when every member has an active device
+     * (the upgrade refuses otherwise); waiting ones need someone to sign in first.
+     *
+     * @return array{v3: int, ready: int, waiting: int, members_without_device: int, mls_with_v3_history: int}
+     */
+    public function legacyCensus(): array
+    {
+        $noDevice = 'NOT EXISTS (SELECT 1 FROM devices d WHERE d.user_id = m.user_id AND d.revoked_at IS NULL)';
+        $rows = $this->pdo->query(
+            "SELECT c.id, (SELECT COUNT(*) FROM conversation_members m WHERE m.conversation_id = c.id AND $noDevice) AS without_device
+             FROM conversations c WHERE c.protocol = 'v3'"
+        );
+        $counts = $rows === false ? [] : array_map('intval', $rows->fetchAll(PDO::FETCH_KEY_PAIR));
+        $people = $this->pdo->query(
+            "SELECT COUNT(DISTINCT m.user_id) FROM conversation_members m JOIN conversations c ON c.id = m.conversation_id WHERE c.protocol = 'v3' AND $noDevice"
+        );
+        $history = $this->pdo->query("SELECT COUNT(*) FROM conversations WHERE protocol = 'mls' AND v3_epochs > 0");
+        $ready = count(array_filter($counts, static fn (int $n) => $n === 0));
+
+        return [
+            'v3' => count($counts),
+            'ready' => $ready,
+            'waiting' => count($counts) - $ready,
+            'members_without_device' => $people === false ? 0 : (int) $people->fetchColumn(),
+            'mls_with_v3_history' => $history === false ? 0 : (int) $history->fetchColumn(),
+        ];
+    }
+
+    /**
      * @param array{source: string, serial: int|null, index: int|null} $entropy
      * @param array<int, string>                                    $sealedKeys
      */
