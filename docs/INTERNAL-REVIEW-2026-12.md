@@ -29,7 +29,7 @@ this document, with a test where one is noted.
 | 1 | The key-package check did not tie claimed devices to the people asked for | Critical | Server | Fixed |
 | 2 | A group member can add leaves with any credential | High | Member | Open |
 | 3 | The server chooses which log entries each user sees | High | Server | Partly fixed |
-| 4 | A session plus the identity key survives device revocation and recovery | High | Thief | Open |
+| 4 | A session plus the identity key survives device revocation and recovery | High | Thief | Fixed |
 | 5 | Device-sync blobs are not signed | High | Server | Fixed |
 | 6 | The sender's own read marker revealed the author of a sealed post | Medium | Server | Fixed |
 | 7 | The server decides which MLS group a conversation uses | Medium | Server | Partly fixed |
@@ -75,14 +75,45 @@ account, so the key-package check now refuses any account with more than one log
 identity key. Open: a user does not scan the full log for entries about themselves,
 so an omitted `device-revoked` entry is not detected.
 
-### 4. Sessions outlive device revocation and recovery (open)
+### 4. Sessions outlive device revocation and recovery (fixed)
 
-Sessions are per account and last seven days. Revoking a device does not end sessions,
-account recovery does not end them, and recovery, passkey and device changes need only
-a session. With a session and the identity key from an unlocked tab, a thief can
-register new devices, which the owner's open tabs add to their groups. SECURITY.md is
-corrected to say this. Fix needed: sessions bound to devices and ended on revocation
-and recovery, and re-authentication for account changes.
+Sessions were per account and lasted seven days. Revoking a device did not end
+sessions, account recovery did not end them, and recovery, passkey and device changes
+needed only a session. With a session and the identity key from an unlocked tab, a
+thief could register new devices, which the owner's open tabs added to their groups.
+
+Fix: every signed-in session now has a server-side record in Redis
+(`src/Auth/SessionRegistry.php`). The PHP session holds the user id and a random token;
+a request whose token has no record is signed out, and the realtime server checks the
+record when a stream opens and on every heartbeat.
+
+- A session is bound to each device it registers or uses. Revoking a device ends the
+  sessions bound to it, and also those bound to no device, because a copied cookie
+  need not touch any device endpoint. The session doing the revoking stays.
+- Recovery ends every session of the account, then signs in the recovering browser.
+  Signing in again ends the browser's previous session, and signing out ends the
+  record, so copies of the cookie stop working too. There is no password change
+  endpoint; recovery is the only way to change the password.
+- Adding a device other than the one the browser already has, revoking a device,
+  setting or removing the recovery code, and adding or removing a passkey need the
+  password or a passkey proved on this session in the last five minutes. Signing in
+  counts, so the first device right after sign-in needs nothing more, and unlocking a
+  new tab with the password proves it too. Otherwise the client asks
+  (`public/assets/reauth.js`) and sends the auth key or a passkey assertion to
+  `POST /api/reauth`, which has the sign-in throttles.
+- Client side, an open tab adds a new device of the same account to its groups
+  without asking only if another tab of the same browser registered it. Any other new
+  device needs the user to confirm it is theirs.
+
+Tests: `tests/Integration/SessionBindingTest.php` (revocation, recovery, sign-out,
+re-authentication and its throttle); `tests/browser/mls.mjs` now confirms the prompt
+before a second device is added and answers the password prompt when revoking.
+
+Left as is: a session that has not used any device yet (a tab still locked, or one
+where MLS cannot load) ends whenever any device of the account is revoked. A thief who
+holds the password itself is not stopped by any of this. Devices registered by "extra
+tab" sessions stay listed until revoked, and revoking one from another browser signs
+out the browser that used it.
 
 ### 5. Device-sync blobs are not signed (fixed)
 

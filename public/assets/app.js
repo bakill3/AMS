@@ -17,6 +17,7 @@ import * as Crdt from './crdt.js';
 import * as Folders from './folders.js';
 import * as Model from './thread-model.js';
 import * as Ai from './ai.js';
+import * as Reauth from './reauth.js';
 import { api, apiBytes, setCsrf, startSignOut } from './api.js';
 import {
   $, h, icon, avatar, toast, debounce, timeFmt, dateTimeFmt, shortTime, dayLabel, number, bytes, fpFormat, scramble,
@@ -2123,11 +2124,20 @@ async function resync() {
 /* -------------------------------------------------------------------------- */
 
 // A new device of mine registered. The tab that owns a ratchet adds it to every group
-// it is in and hands over what it has read, sealed to our own account key.
+// it is in and hands over what it has read, sealed to our own account key. A device
+// from another tab of this browser goes in directly; any other only once the user says
+// it is theirs: a device added by someone else (internal review #4) must not be let into
+// conversations silently. The answer holds for this tab.
+const ownDeviceAnswers = new Map();
 async function welcomeOwnDevice(device) {
   if (!state.mls || device.device_id === Mls.deviceInfo()?.device_id) return;
-  for (const c of [...state.conversations.values()]) {
-    if (c.protocol !== 'mls' || !Mls.haveGroup(c)) continue;
+  const mlsGroups = [...state.conversations.values()].filter((c) => c.protocol === 'mls' && Mls.haveGroup(c));
+  if (!mlsGroups.length) return;
+  if (!ownDeviceAnswers.has(device.id)) {
+    ownDeviceAnswers.set(device.id, Mls.isLocalDevice(device.device_id) || confirm(`A new device signed in to your account: "${device.label}" (${device.device_id.slice(0, 8)}).\n\nAdd it to your conversations and give it what this browser has read? Only say yes if you just signed in or opened AMS somewhere else. If not, revoke it in Settings and change your password.`));
+  }
+  if (!ownDeviceAnswers.get(device.id)) return;
+  for (const c of mlsGroups) {
     const fresh = await api(`/api/conversations/${c.id}`).then((r) => r.conversation).catch(() => null);
     if (!fresh || fresh.devices?.some((d) => d.id === device.id)) continue;
     if (fresh.group_id !== c.group_id) continue; // not the group pinned for it; upsert judges the record
@@ -3569,7 +3579,12 @@ async function unlockFlow() {
       await new Promise((r) => setTimeout(r, 30));
       try {
         const { vault } = await api('/api/me');
-        resolve(Vault.unlockWithPassword(me, vault, els.unlockForm.elements.password.value));
+        let authKey = null;
+        const identity = Vault.unlockWithPassword(me, vault, els.unlockForm.elements.password.value, (auth) => { authKey = auth; });
+        // The password is right: prove it to the server as well, so this tab can register
+        // its device without asking for it again. Unlocking does not depend on it.
+        await Reauth.withAuthKey(authKey).catch(() => {});
+        resolve(identity);
       } catch {
         fail('That password does not unlock your keys.');
       }
@@ -3681,6 +3696,7 @@ function wire() {
     toast('Warning: the server reports different public keys than the ones you unlocked.');
   }
 
+  Reauth.install();
   wire();
   try { if (localStorage.getItem('ams.cipher') === '1') setCipher(true, false); } catch { /* ignore */ }
   Cover.start({ candidates: coverCandidates, transmit: coverTransmit });

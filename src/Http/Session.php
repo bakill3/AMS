@@ -14,7 +14,9 @@ final class Session
 {
     public static function start(Request $request): void
     {
-        if (session_status() === PHP_SESSION_ACTIVE) {
+        // The command line has no cookies to carry a session: tests drive the kernel
+        // in-process with $_SESSION filled in directly.
+        if (session_status() === PHP_SESSION_ACTIVE || PHP_SAPI === 'cli') {
             return;
         }
 
@@ -62,6 +64,14 @@ final class Session
         }
         session_abort();
         header_remove('Set-Cookie');
+    }
+
+    /** A fresh session id for the same data, so a copied cookie stops working. */
+    public static function regenerate(): void
+    {
+        if (session_status() === PHP_SESSION_ACTIVE) {
+            session_regenerate_id(true);
+        }
     }
 
     /** Release the session lock early (long-lived requests such as the event stream). */

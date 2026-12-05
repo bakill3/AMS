@@ -11,6 +11,7 @@ use Deost\Ams\Community\CommunityService;
 use Deost\Ams\Repository\CommunityRepository;
 use Deost\Ams\Auth\LoginThrottle;
 use Deost\Ams\Auth\PasskeyService;
+use Deost\Ams\Auth\SessionRegistry;
 use Deost\Ams\Chat\ChatService;
 use Deost\Ams\Chat\LegacyProtocol;
 use Deost\Ams\Crypto\Vault;
@@ -163,6 +164,11 @@ final class App
     public function accounts(): AccountService
     {
         return $this->once(AccountService::class, fn () => new AccountService($this->users(), $this->transparency(), $this->vault()));
+    }
+
+    public function sessions(): SessionRegistry
+    {
+        return $this->once(SessionRegistry::class, fn () => new SessionRegistry($this->redis()));
     }
 
     public function passkeys(string $rpId): PasskeyService

@@ -6,6 +6,7 @@ namespace Deost\Ams\Realtime\Server;
 
 use Clue\React\Redis\Client as RedisClient;
 use Clue\React\Redis\Factory as RedisFactory;
+use Deost\Ams\Auth\SessionRegistry;
 use Deost\Ams\Realtime\EventBus;
 use Psr\Http\Message\ServerRequestInterface;
 use React\EventLoop\Loop;
@@ -145,21 +146,31 @@ final class RealtimeServer
 
         $lastEventId = $request->getHeaderLine('Last-Event-ID') ?: ($request->getQueryParams()['last_event_id'] ?? '');
 
-        return $this->command('get', ['ams:sess:' . $sessionId])->then(function ($raw) use ($lastEventId) {
+        $signedOut = static fn () => Response::json(['error' => 'You are not signed in.'])->withStatus(401);
+
+        return $this->command('get', ['ams:sess:' . $sessionId])->then(function ($raw) use ($lastEventId, $signedOut) {
             $session = is_string($raw) ? @unserialize($raw, ['allowed_classes' => false]) : null;
             $userId = is_array($session) && is_int($session['uid'] ?? null) ? $session['uid'] : null;
+            $token = is_array($session) && is_string($session['sid'] ?? null) ? $session['sid'] : null;
 
-            if ($userId === null) {
-                return Response::json(['error' => 'You are not signed in.'])->withStatus(401);
+            if ($userId === null || $token === null) {
+                return $signedOut();
             }
 
-            $resume = is_string($lastEventId) && EventBus::isValidId($lastEventId) ? $lastEventId : null;
+            // The PHP session must still have a live record in the session registry
+            // (see SessionRegistry): revocation, recovery and sign-out end that record.
+            return $this->command('hget', [SessionRegistry::KEY . $token, 'uid'])->then(function ($uid) use ($userId, $token, $lastEventId, $signedOut) {
+                if ($uid !== (string) $userId) {
+                    return $signedOut();
+                }
+                $resume = is_string($lastEventId) && EventBus::isValidId($lastEventId) ? $lastEventId : null;
 
-            return $this->open($userId, $resume);
-        }, fn (\Throwable $e) => Response::json(['error' => 'Realtime is temporarily unavailable.'])->withStatus(503));
+                return $this->open($userId, $token, $resume);
+            });
+        })->then(null, fn (\Throwable $e) => Response::json(['error' => 'Realtime is temporarily unavailable.'])->withStatus(503));
     }
 
-    private function open(int $userId, ?string $lastEventId): Response
+    private function open(int $userId, string $token, ?string $lastEventId): Response
     {
         $stream = new ThroughStream();
         $id = $this->nextId++;
@@ -193,9 +204,15 @@ final class RealtimeServer
             $connection->finishReplay();
         });
 
-        $timer = Loop::addPeriodicTimer($this->heartbeatSeconds, function () use ($connection, $userId) {
+        $timer = Loop::addPeriodicTimer($this->heartbeatSeconds, function () use ($connection, $userId, $token) {
             $connection->write("id: {$connection->cursor}\n: ping\n\n");
             $this->heartbeat($userId);
+            // A session ended elsewhere stops receiving events within one heartbeat.
+            $this->command('exists', [SessionRegistry::KEY . $token])->then(function ($exists) use ($connection) {
+                if ((int) $exists === 0) {
+                    $connection->stream->end();
+                }
+            }, fn () => null);
         });
 
         $stream->on('close', function () use ($userId, $id, $timer, $flusher) {
