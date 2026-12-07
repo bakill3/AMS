@@ -31,6 +31,8 @@ final class ChatController extends Controller
             'title' => 'AMS',
             'me' => $user,
             'csrf' => Csrf::token(),
+            // MLS groups of conversations on this server are bound to this host.
+            'host' => strtolower((string) Env::get('AMS_HOST', '')),
             'streamUrl' => Env::get('REALTIME_PUBLIC_URL', '/api/stream'),
             'bodyClass' => 'page-chat',
             'scripts' => ['vendor/libsodium.js', 'vendor/libsodium-wrappers.js'],

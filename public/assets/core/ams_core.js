@@ -208,6 +208,37 @@ export class MlsClient {
         }
     }
     /**
+     * A group bound to a conversation: `uid` is 32 lowercase hex characters, `host` the
+     * conversation's server ("" for a server without federation).
+     * @param {string} group_id
+     * @param {string} suite
+     * @param {string} uid
+     * @param {string} host
+     */
+    createBoundGroup(group_id, suite, uid, host) {
+        let ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3;
+        try {
+            ptr0 = passStringToWasm0(group_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passStringToWasm0(suite, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len1 = WASM_VECTOR_LEN;
+            ptr2 = passStringToWasm0(uid, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len2 = WASM_VECTOR_LEN;
+            ptr3 = passStringToWasm0(host, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len3 = WASM_VECTOR_LEN;
+        } catch (e) {
+            if (ptr3) { wasm.__wbindgen_free(ptr3, len3 * 1, 1); }
+            if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 1, 1); }
+            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+            throw e;
+        }
+        const ret = wasm.mlsclient_createBoundGroup(this.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
      * @param {string} group_id
      * @param {string} suite
      */
@@ -325,6 +356,21 @@ export class MlsClient {
             throw takeFromExternrefTable0(ret[1]);
         }
         return MlsClient.__wrap(ret[0]);
+    }
+    /**
+     * `{uid, host}` for a bound group, null for one made without a binding. Throws if
+     * the binding is malformed.
+     * @param {string} group_id
+     * @returns {any}
+     */
+    groupBinding(group_id) {
+        const ptr0 = passStringToWasm0(group_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.mlsclient_groupBinding(this.__wbg_ptr, ptr0, len0);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
     }
     /**
      * @param {string} group_id

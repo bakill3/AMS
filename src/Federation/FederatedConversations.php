@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Deost\Ams\Federation;
 
 use Deost\Ams\Http\HttpError;
+use Deost\Ams\Mls\ConversationUid;
 use Deost\Ams\Mls\DeliveryService;
 use Deost\Ams\Mls\KeyPackageThrottle;
 use Deost\Ams\Realtime\EventBus;
@@ -231,8 +232,9 @@ final class FederatedConversations
      * @param list<array{address: string, host: string, username: string, display_name: string, box_public: string, sign_public: string, devices: list<array<string, mixed>>}> $remote
      * @param array<string, string> $remoteWelcomes address/device_id => raw welcome
      * @param array<string, mixed> $commit the stored founding commit row
+     * @param ?string $conversationUid the uid the creator bound the group to, if any
      */
-    public function announce(int $conversationId, string $kind, ?string $title, string $groupId, int $creatorId, array $remote, array $remoteWelcomes, array $commit): void
+    public function announce(int $conversationId, string $kind, ?string $title, string $groupId, int $creatorId, array $remote, array $remoteWelcomes, array $commit, ?string $conversationUid = null): void
     {
         $this->conversations->addRemoteMembers($conversationId, $remote, 1, true);
         foreach (self::devicesByAddress($remoteWelcomes) as $address => $deviceIds) {
@@ -244,6 +246,7 @@ final class FederatedConversations
             'kind' => $kind,
             'title' => $title,
             'group_id' => $groupId,
+            'conversation_uid' => $conversationUid,
             'epoch' => 1,
             'created_by' => $this->addressOf($creator['username']),
             'members' => $this->snapshot($conversationId),
@@ -495,6 +498,8 @@ final class FederatedConversations
         if ($originId < 1 || preg_match('/^[0-9a-f]{32}$/', $groupId) !== 1 || !is_array($body['members'] ?? null) || !is_array($body['commit'] ?? null)) {
             throw new HttpError(422, 'Malformed conversation announcement.');
         }
+        // Servers from before the binding send no uid: their clients make unbound groups.
+        $conversationUid = ConversationUid::parse($body['conversation_uid'] ?? null);
         if (($existing = $this->conversations->findByOrigin($host, $originId)) !== null) {
             return ['id' => $existing];
         }
@@ -509,8 +514,8 @@ final class FederatedConversations
         $blob = self::blob($body['commit']['blob'] ?? null, 'commit');
         $creator = is_string($body['created_by'] ?? null) ? strtolower($body['created_by']) : null;
         $localIds = array_keys($members['local']);
-        $id = $this->conversations->transaction(function () use ($kind, $title, $localIds, $groupId, $host, $originId, $epoch, $members, $body, $blob, $creator): int {
-            $id = $this->conversations->createMls($kind, $title, $localIds[0], $localIds, $groupId, $host, $originId, $epoch);
+        $id = $this->conversations->transaction(function () use ($kind, $title, $localIds, $groupId, $host, $originId, $epoch, $members, $body, $blob, $creator, $conversationUid): int {
+            $id = $this->conversations->createMls($kind, $title, $localIds[0], $localIds, $groupId, $host, $originId, $epoch, $conversationUid);
             $this->addRemote($id, $members['remote'], $epoch);
             // Founding commits are made before anyone else exists: stored, never replayed.
             $this->messages->createFederated($id, $epoch - 1, 'commit', $blob, null, null, $creator, (int) ($body['commit']['id'] ?? 0) ?: null);

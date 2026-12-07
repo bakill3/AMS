@@ -8,6 +8,7 @@ use Deost\Ams\Http\Auth;
 use Deost\Ams\Http\HttpError;
 use Deost\Ams\Http\Request;
 use Deost\Ams\Http\Response;
+use Deost\Ams\Mls\ConversationUid;
 use Deost\Ams\Mls\RelayGate;
 
 /** HTTP face of the MLS delivery service. Blobs travel as base64; the service decodes and validates them. */
@@ -107,6 +108,7 @@ final class MlsController extends Controller
             self::welcomeMap($request->input('welcome'), $request->input('welcome_to')),
             $request->input('community_id') === null ? null : (int) $request->input('community_id'),
             $request->input('broadcast') === true,
+            ConversationUid::parse($request->input('conversation_uid')),
         );
         $this->bindTo($request->string('device_id'));
 
@@ -129,6 +131,7 @@ final class MlsController extends Controller
             $request->string('group_id'),
             $request->string('commit'),
             self::welcomeMap($request->input('welcome'), $request->input('welcome_to')),
+            ConversationUid::parse($request->input('conversation_uid')),
         );
         $this->bindTo($request->string('device_id'));
 

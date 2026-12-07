@@ -390,6 +390,7 @@ function decode(env) {
     } else {
       // Only a commit can change the tree; application messages need no admitted leaves.
       const out = Mls.process(c, env, env.kind === 'message' ? [] : admittedAt(c, env.epoch + 1));
+      if (out.kind === 'refused' && out.problem) { msg.status = 'rebound'; msg.reason = out.problem; return msg; }
       if (out.kind === 'refused') {
         msg.status = 'refused';
         msg.reason = `Not admitted: ${out.refused.map((l) => l.identity).join(', ')}`;
@@ -533,14 +534,18 @@ function withRemoteMembers(c) {
   return { ...c, members: [...local, ...remote] };
 }
 
-// The MLS group a conversation runs on is pinned on this device (group-pins.js). A
-// record that names another group without a verified re-keying is refused: its group id
-// is dropped, so nothing is decrypted or sent with it, and the problem is shown.
+// The MLS group a conversation runs on is pinned on this device (group-pins.js), and a
+// bound group must carry the record's conversation uid. A record that names another
+// group without a verified re-keying, or a group bound to another conversation, is
+// refused: its group id is dropped, so nothing is decrypted or sent with it, and the
+// problem is shown.
 const groupPinsKey = () => `ams.mls.${me.id}.pins`;
 const groupRefusals = new Map();
 const groupView = {
   holds: (g) => Mls.haveGroup({ group_id: g }),
   membersOf: (g) => { try { return Mls.membersOf({ group_id: g }); } catch { return null; } },
+  bindingOf: (g) => Mls.bindingOf(g),
+  get host() { return Mls.ownHost(); },
 };
 // Kept next to the device state (sessionStorage in a tab that does not own the device).
 const pinStore = () => Mls.deviceStore() ?? localStorage;
@@ -551,7 +556,7 @@ function checkGroupPin(c) {
   const mine = state.mls ? Mls.deviceInfo() : null;
   if (c.protocol !== 'mls' || !c.group_id || !mine) return c;
   const pins = loadPins(mine);
-  const verdict = GroupPins.judge(pins, c.id, c.group_id, groupView);
+  const verdict = GroupPins.judge(pins, c.id, c.group_id, groupView, c);
   if (verdict.ok) {
     if (verdict.changed) { try { pinStore().setItem(groupPinsKey(), JSON.stringify(pins)); } catch { /* checked again next load */ } }
     groupRefusals.delete(c.id);
@@ -568,29 +573,31 @@ function checkGroupPin(c) {
 }
 
 // Join pending Welcomes and pin each new group to the conversation it was delivered
-// for, before any conversation record can name it for another one. A conflict is only
-// logged here; the record check in upsert() refuses it and tells the user.
+// for, before any conversation record can name it for another one. A group bound to
+// another conversation than the one it was delivered for is not pinned; the record check
+// in upsert() refuses it again and locks the conversation.
 async function drainWelcomes() {
   const joined = await Mls.drainWelcomes();
   const mine = Mls.deviceInfo();
   if (!mine || !joined.length) return joined;
   const pins = loadPins(mine);
   let changed = false;
-  for (const { conversation_id: cid, group_id: gid } of joined) {
-    const verdict = GroupPins.judge(pins, cid, gid, groupView);
-    if (verdict.ok) changed ||= verdict.changed;
-    else console.warn('AMS: joined an MLS group whose conversation does not match its pin', cid, gid, verdict.problem);
+  for (const { conversation_id: cid, group_id: gid, record } of joined) {
+    const verdict = GroupPins.judge(pins, cid, gid, groupView, record);
+    if (verdict.ok) { changed ||= verdict.changed; continue; }
+    console.warn('AMS: refused the MLS group of a Welcome', cid, gid, verdict.problem);
+    if (groupRefusals.get(cid) !== verdict.problem) { groupRefusals.set(cid, verdict.problem); toast(verdict.problem); }
   }
   if (changed) { try { pinStore().setItem(groupPinsKey(), JSON.stringify(pins)); } catch { /* pinned on the next record check */ } }
   return joined;
 }
 
 // A group this device just created for a conversation (re-keying) is pinned directly.
-function pinOwnGroup(conversationId, groupId) {
+function pinOwnGroup(conversationId, groupId, uid) {
   const mine = Mls.deviceInfo();
   if (!mine || !groupId) return;
   try {
-    pinStore().setItem(groupPinsKey(), JSON.stringify(GroupPins.pin(loadPins(mine), conversationId, groupId)));
+    pinStore().setItem(groupPinsKey(), JSON.stringify(GroupPins.pin(loadPins(mine), conversationId, groupId, uid)));
   } catch { /* storage unavailable: judged as a migration on the next load */ }
 }
 
@@ -1024,6 +1031,7 @@ const STATUS_TEXT = {
   undecryptable: '⚠ Failed authentication: tampered with or corrupted.',
   'no-key': '🔒 Encrypted to an epoch you were not part of.',
   refused: '⛔ Refused: a change from a member would add a device this conversation does not list, or that the transparency log does not vouch for. It was not applied, so later messages wait until it can be verified.',
+  rebound: '⛔ Refused: a change from a member would bind this MLS group to another conversation. It was not applied, so later changes to the group cannot be read.',
   downgrade: '⛔ Refused: this message uses a different protocol than the conversation. The server may be trying a downgrade.',
   'unknown-sender': '⚠ From a sender whose key could not be verified.',
   replayed: '⚠ Replayed: this message was already delivered once.',
@@ -1687,8 +1695,8 @@ async function send(retried = false) {
  * suite the policy has deprecated.
  */
 async function rekey(c) {
-  const { conversation, made_group: made } = await Mls.migrate(c);
-  pinOwnGroup(c.id, made);
+  const { conversation, made_group: made, made_uid: uid } = await Mls.migrate(c);
+  pinOwnGroup(c.id, made, GroupPins.uidKey({ conversation_uid: uid, origin_host: c.origin_host }));
   upsert(conversation);
   const checked = state.conversations.get(conversation.id);
   if (checked.groupProblem) throw new Error(checked.groupProblem);
@@ -3337,6 +3345,10 @@ function openMlsDrawer(c, reaudited = false) {
   const suite = inTree ? Mls.suiteOf(c) : null;
   const suiteState = suite ? Mls.suiteStatus(suite) : null;
   const policy = Mls.policyInfo();
+  // The conversation the group is bound to inside MLS (null: made before bindings).
+  let binding = null;
+  try { binding = inTree ? Mls.bindingOf(c.group_id) : null; } catch { /* refused by checkGroupPin already */ }
+  const canRebind = inTree && !binding && !c.origin_host;
   // Each leaf's signature key is compared with the device binding the transparency log
   // holds for that account. A leaf the log never saw means the server, or someone with
   // the account's identity key, slipped a device into the tree without logging it.
@@ -3373,14 +3385,14 @@ function openMlsDrawer(c, reaudited = false) {
         try { await rotate(c); toast(stale.length ? 'Stale devices removed; new epoch' : 'Fresh leaf keys; new epoch', 'ok'); openKeyDrawer(); } catch (err) { toast(err.message); }
       },
     }, icon('rotate'), stale.length ? 'Remove stale devices' : 'Rotate my keys'),
-    inTree && suiteState !== 'preferred' ? h('button', {
+    inTree && (suiteState !== 'preferred' || canRebind) ? h('button', {
       class: 'btn btn-ghost', id: 'rekey-mls', type: 'button',
       onclick: async (e) => {
-        if (!confirm('Re-key this conversation onto the preferred ciphersuite? Everyone gets a fresh group; one device per member must have signed in since.')) return;
+        if (!confirm('Re-key this conversation onto a fresh group on the preferred ciphersuite, bound to this conversation? Everyone gets a fresh group; one device per member must have signed in since.')) return;
         e.currentTarget.disabled = true;
         try { const conversation = await rekey(c); await refreshConversation(conversation.id); toast('Re-keyed onto a fresh group.', 'ok'); openKeyDrawer(); } catch (err) { toast(err.message); e.currentTarget.disabled = false; }
       },
-    }, icon('shield'), 'Re-key to preferred suite') : null,
+    }, icon('shield'), suiteState !== 'preferred' ? 'Re-key to preferred suite' : 'Re-key to bind it') : null,
     c.kind === 'group' ? h('button', { class: 'btn btn-ghost', type: 'button', onclick: () => { closeDrawer(); openAddPeople(c); } }, icon('plus'), 'Add people') : null,
     c.kind === 'group' ? h('button', {
       class: 'btn btn-danger', type: 'button',
@@ -3416,7 +3428,10 @@ function openMlsDrawer(c, reaudited = false) {
               : suiteState === 'deprecated' ? 'Deprecated by the ciphersuite policy. The next message re-keys the group onto the preferred suite.'
                 : suiteState === 'unknown' ? 'Not in the ciphersuite policy. The next message re-keys the group onto the preferred suite.'
                   : 'Join the group to see which suite it runs on.'),
-        policy?.problem ? h('span', { class: 'fine warn' }, policy.problem) : null)),
+        policy?.problem ? h('span', { class: 'fine warn' }, policy.problem) : null,
+        inTree ? h('span', { class: `fine${binding ? '' : ' warn'}`, id: 'group-binding' }, binding
+          ? `Bound inside MLS to conversation ${binding.uid.slice(0, 8)}… on ${binding.host || 'this server'}: no device accepts this group under another conversation.`
+          : `Not bound to this conversation inside MLS (made before bindings), so which conversation it shows under rests on this device's first sighting.${canRebind ? ' Re-key to bind it.' : ''}`) : null)),
     h('div', { class: 'section-title' }, `Devices in the tree · ${leaves.length}`),
     h('div', { class: 'members' }, ...(leaves.length ? leafRows : [h('span', { class: 'fine' }, 'This device has not joined the group.')])),
     stale.length ? h('p', { class: 'fine warn' }, `${stale.length} stale device${stale.length === 1 ? '' : 's'} must be removed before anyone can send.`) : null,

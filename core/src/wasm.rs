@@ -297,6 +297,21 @@ impl MlsClient {
         Ok(self.0.create_group(group_id)?)
     }
 
+    /// A group bound to a conversation: `uid` is 32 lowercase hex characters, `host` the
+    /// conversation's server ("" for a server without federation).
+    #[wasm_bindgen(js_name = createBoundGroup)]
+    pub fn create_bound_group(&self, group_id: &str, suite: &str, uid: &str, host: &str) -> JsResult<()> {
+        let binding = crate::mls::Binding::new(uid, host)?;
+        Ok(self.0.create_bound_group(group_id, crate::mls::ciphersuite_by_name(suite)?, &binding)?)
+    }
+
+    /// `{uid, host}` for a bound group, null for one made without a binding. Throws if
+    /// the binding is malformed.
+    #[wasm_bindgen(js_name = groupBinding)]
+    pub fn group_binding(&self, group_id: &str) -> JsResult<JsValue> {
+        js(&self.0.group_binding(group_id)?)
+    }
+
     /// Returns an object with commit and welcome (both base64 MLS messages).
     #[wasm_bindgen(js_name = keyPackageCiphersuite)]
     pub fn key_package_ciphersuite(&self, key_package: &str) -> JsResult<String> {

@@ -570,6 +570,7 @@ final class ChatService
             'stale_devices' => ($row['protocol'] ?? 'v3') === 'mls' ? [...$this->conversations->staleDevices($id), ...$remote['stale']] : [],
             // Conversations that span servers: where it is hosted, and who lives elsewhere.
             'origin_host' => $row['origin_host'] ?? null,
+            'conversation_uid' => $row['conversation_uid'] ?? null,
             // Community conversations; in a broadcast one only these people post, which each
             // member's client enforces against the MLS-authenticated sender.
             'community_id' => isset($row['community_id']) ? (int) $row['community_id'] : null,

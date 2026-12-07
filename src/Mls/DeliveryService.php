@@ -173,13 +173,15 @@ final class DeliveryService
     /**
      * Create an MLS conversation. The creator has already built the group locally and
      * committed the first members; we store the Welcome for each added device and the
-     * commit as the first entry of the transcript.
+     * commit as the first entry of the transcript. `$conversationUid` is the random id the
+     * creator bound the group to (see ConversationUid); clients from before the binding
+     * send none.
      *
      * @param list<string>          $usernames
      * @param array<int|string, string> $welcomes device row id => base64 Welcome
      * @return array<string, mixed>
      */
-    public function create(int $userId, string $deviceId, string $kind, array $usernames, ?string $title, string $groupId, string $commit, array $welcomes, ?int $communityId = null, bool $broadcast = false): array
+    public function create(int $userId, string $deviceId, string $kind, array $usernames, ?string $title, string $groupId, string $commit, array $welcomes, ?int $communityId = null, bool $broadcast = false, ?string $conversationUid = null): array
     {
         $device = $this->requireDevice($userId, $deviceId);
         if (!in_array($kind, ['direct', 'group'], true)) {
@@ -187,6 +189,10 @@ final class DeliveryService
         }
         if (preg_match('/^[0-9a-f]{32}$/', $groupId) !== 1) {
             throw new HttpError(422, 'Malformed group id.');
+        }
+        $conversationUid = ConversationUid::parse($conversationUid);
+        if ($conversationUid !== null && $this->conversations->findByUid($conversationUid) !== null) {
+            throw new HttpError(409, 'Another conversation already has that uid.');
         }
         [$usernames, $addresses] = $this->splitNames($usernames);
         $others = $usernames === [] ? [] : $this->users->findManyByUsername($usernames);
@@ -227,8 +233,8 @@ final class DeliveryService
         $welcomeRows = $this->validateWelcomes($localWelcomes, $memberIds, $device['id']);
         $commitRaw = self::blob($commit, 'commit');
 
-        $id = $this->conversations->transaction(function () use ($kind, $title, $userId, $memberIds, $groupId, $welcomeRows, $device, $commitRaw, $remote, $remoteWelcomes, $communityId, $broadcast): int {
-            $id = $this->conversations->createMls($kind, $title, $userId, $memberIds, $groupId);
+        $id = $this->conversations->transaction(function () use ($kind, $title, $userId, $memberIds, $groupId, $welcomeRows, $device, $commitRaw, $remote, $remoteWelcomes, $communityId, $broadcast, $conversationUid): int {
+            $id = $this->conversations->createMls($kind, $title, $userId, $memberIds, $groupId, conversationUid: $conversationUid);
             if ($communityId !== null) {
                 $this->communities?->attach($id, $communityId, $broadcast);
             }
@@ -240,7 +246,7 @@ final class DeliveryService
             if ($remote !== [] && $this->federated !== null) {
                 // Queued in the same transaction: the conversation and its announcement
                 // to the other servers exist together or not at all.
-                $this->federated->announce($id, $kind, $title, $groupId, $userId, $remote, $remoteWelcomes, $commitRow);
+                $this->federated->announce($id, $kind, $title, $groupId, $userId, $remote, $remoteWelcomes, $commitRow, $conversationUid);
             }
 
             return $id;
@@ -255,12 +261,14 @@ final class DeliveryService
      * Move a v3 conversation onto MLS. The caller built a fresh group and added every
      * other member's devices; the server records the group, keeps the v3 epochs for the
      * history and refuses v3 traffic from now on. Every member needs at least one device
-     * in the new tree, otherwise they would lose the conversation.
+     * in the new tree, otherwise they would lose the conversation. The new group is bound
+     * to the conversation's uid; a conversation without one (from before the binding)
+     * takes the uid the caller sends, and keeps it from then on.
      *
      * @param array<int|string, string> $welcomes device row id => Welcome
      * @return array<string, mixed>
      */
-    public function migrate(int $userId, string $deviceId, int $conversationId, int $epoch, string $groupId, string $commit, array $welcomes): array
+    public function migrate(int $userId, string $deviceId, int $conversationId, int $epoch, string $groupId, string $commit, array $welcomes, ?string $conversationUid = null): array
     {
         $device = $this->requireDevice($userId, $deviceId);
         $conversation = $this->conversations->find($conversationId);
@@ -275,6 +283,14 @@ final class DeliveryService
         }
         if ($conversation['protocol'] === 'mls' && $groupId === $this->chat->conversation($userId, $conversationId)['group_id']) {
             throw new HttpError(409, 'That is the group this conversation already runs on.');
+        }
+        $conversationUid = ConversationUid::parse($conversationUid);
+        $currentUid = $conversation['conversation_uid'] ?? null;
+        if ($currentUid !== null && $conversationUid !== null && $conversationUid !== $currentUid) {
+            throw new HttpError(422, 'The new group must be bound to the conversation uid it already has.');
+        }
+        if ($currentUid === null && $conversationUid !== null && $this->conversations->findByUid($conversationUid) !== null) {
+            throw new HttpError(409, 'Another conversation already has that uid.');
         }
         $memberIds = $this->conversations->memberIds($conversationId);
         $commitRaw = self::blob($commit, 'commit');
@@ -296,7 +312,10 @@ final class DeliveryService
 
         try {
             $wasMls = $conversation['protocol'] === 'mls';
-            [$newEpoch, $row] = $this->conversations->transaction(function () use ($conversationId, $epoch, $groupId, $userId, $device, $welcomeRows, $commitRaw, $wasMls): array {
+            [$newEpoch, $row] = $this->conversations->transaction(function () use ($conversationId, $epoch, $groupId, $userId, $device, $welcomeRows, $commitRaw, $wasMls, $currentUid, $conversationUid): array {
+                if ($currentUid === null && $conversationUid !== null) {
+                    $this->conversations->bindUid($conversationId, $conversationUid);
+                }
                 $newEpoch = $wasMls
                     ? $this->conversations->rekeyMls($conversationId, $epoch, $groupId, $userId)
                     : $this->conversations->convertToMls($conversationId, $epoch, $groupId, $userId);

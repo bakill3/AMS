@@ -143,7 +143,7 @@ final class FederatedConversationTest extends IntegrationTestCase
      *
      * @return array{alice: array<string, mixed>, bob: array<string, mixed>, aDev: array{id: int, device_id: string, row: int}, bDev: array{id: int, device_id: string, row: int}, origin: int, mirror: int}
      */
-    private function openConversation(): array
+    private function openConversation(?string $conversationUid = null): array
     {
         $alice = $this->makeUser('alice');
         $bob = $this->makeUser('bob');
@@ -157,7 +157,7 @@ final class FederatedConversationTest extends IntegrationTestCase
         self::assertSame(["{$address}/{$bDev['device_id']}"], array_column($claim['devices'], 'id'));
         self::assertNotNull($claim['devices'][0]['key_package']);
 
-        $created = $a['mls']->create($alice['id'], $aDev['device_id'], 'direct', [$address], null, bin2hex(random_bytes(16)), self::blob(), ["{$address}/{$bDev['device_id']}" => self::blob(200)]);
+        $created = $a['mls']->create($alice['id'], $aDev['device_id'], 'direct', [$address], null, bin2hex(random_bytes(16)), self::blob(), ["{$address}/{$bDev['device_id']}" => self::blob(200)], null, false, $conversationUid);
         $origin = (int) $created['conversation']['id'];
         $mirror = $this->appWithDatabase()->conversations()->findByOrigin('a.test', $origin);
         self::assertNotNull($mirror, 'the announcement reached b.test');
@@ -197,6 +197,41 @@ final class FederatedConversationTest extends IntegrationTestCase
         self::assertSame('a.test', $seen['origin_host']);
         self::assertSame(["{$s['alice']['username']}@a.test"], array_column($seen['remote_members'], 'address'));
         self::assertSame(0, $app->pdo()->query('SELECT COUNT(*) FROM federation_outbox')->fetchColumn() + 0, 'nothing left queued');
+    }
+
+    public function testTheMirrorKeepsTheConversationUidAndHandsItToTheJoiningDevice(): void
+    {
+        $uid = bin2hex(random_bytes(16));
+        $s = $this->openConversation($uid);
+        $app = $this->appWithDatabase();
+        self::assertSame($uid, $app->chat()->conversation($s['alice']['id'], $s['origin'])['conversation_uid']);
+        $seen = $app->chat()->conversation($s['bob']['id'], $s['mirror']);
+        self::assertSame($uid, $seen['conversation_uid']);
+        self::assertSame('a.test', $seen['origin_host'], 'the group is bound to the origin host');
+        $welcome = $this->server('b.test')['mls']->welcomes($s['bob']['id'], $s['bDev']['device_id'])[0];
+        self::assertSame($uid, $welcome['conversation_uid']);
+        self::assertSame('a.test', $welcome['origin_host']);
+    }
+
+    public function testAnAnnouncementFromAnOlderServerHasNoUidAndAMalformedOneIsRefused(): void
+    {
+        $alice = $this->makeUser('alice');
+        $bob = $this->makeUser('bob');
+        $this->addDevice($bob);
+        $b = $this->server('b.test')['federated'];
+        $this->server('a.test');
+        $announce = fn (array $extra) => $b->receiveConversation('a.test', [
+            'origin_id' => random_int(900000, 2000000000), 'kind' => 'direct', 'group_id' => bin2hex(random_bytes(16)), 'epoch' => 1, 'created_by' => "{$alice['username']}@a.test",
+            'members' => [
+                ['address' => "{$alice['username']}@a.test", 'display_name' => 'Alice', 'box_public' => base64_encode($alice['box_public']), 'sign_public' => base64_encode($alice['sign_public']), 'joined_epoch' => 1],
+                ['address' => "{$bob['username']}@b.test", 'display_name' => 'Bob', 'box_public' => base64_encode($bob['box_public']), 'sign_public' => base64_encode($bob['sign_public']), 'joined_epoch' => 1],
+            ],
+            'commit' => ['id' => 1, 'blob' => self::blob()],
+        ] + $extra)['id'];
+
+        $legacy = $announce([]);
+        self::assertNull($this->appWithDatabase()->chat()->conversation($bob['id'], $legacy)['conversation_uid']);
+        $this->assertHttpError(422, fn () => $announce(['conversation_uid' => 'not-a-uid']));
     }
 
     public function testMessagesTravelBothWaysThroughTheOrigin(): void

@@ -207,7 +207,7 @@ final class ConversationRepository
      */
     public function inbox(int $userId, ?int $onlyConversationId = null): array
     {
-        $sql = 'SELECT c.id, c.kind, c.protocol, c.v3_epochs, c.title, c.created_by, c.origin_host, c.origin_id, c.community_id, c.broadcast, c.current_epoch, c.rotation_required, c.created_at,
+        $sql = 'SELECT c.id, c.kind, c.protocol, c.v3_epochs, c.title, c.created_by, c.origin_host, c.origin_id, c.conversation_uid, c.community_id, c.broadcast, c.current_epoch, c.rotation_required, c.created_at,
                        me.last_read_message_id AS my_last_read, me.joined_epoch AS my_joined_epoch,
                        (SELECT key_source FROM conversation_epochs WHERE conversation_id = c.id AND key_source LIKE ' . "'mls:%'" . ' ORDER BY epoch DESC LIMIT 1) AS mls_source,
                        (SELECT epoch FROM conversation_epochs WHERE conversation_id = c.id AND key_source LIKE ' . "'mls:%'" . ' ORDER BY epoch DESC LIMIT 1) AS mls_since,
@@ -250,7 +250,7 @@ final class ConversationRepository
      *
      * @param list<int> $memberIds including the creator
      */
-    public function createMls(string $kind, ?string $title, int $creatorId, array $memberIds, string $groupId, ?string $originHost = null, ?int $originId = null, int $epoch = 1): int
+    public function createMls(string $kind, ?string $title, int $creatorId, array $memberIds, string $groupId, ?string $originHost = null, ?int $originId = null, int $epoch = 1, ?string $conversationUid = null): int
     {
         // Two local people share one direct conversation. One that crosses servers is
         // keyed by its origin instead, so no direct key.
@@ -258,8 +258,8 @@ final class ConversationRepository
 
         $own = $this->begin();
         try {
-            $this->pdo->prepare('INSERT INTO conversations (kind, protocol, title, direct_key, created_by, origin_host, origin_id, current_epoch) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
-                ->execute([$kind, 'mls', $title, $directKey, $creatorId, $originHost, $originId, $epoch]);
+            $this->pdo->prepare('INSERT INTO conversations (kind, protocol, title, direct_key, created_by, origin_host, origin_id, conversation_uid, current_epoch) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+                ->execute([$kind, 'mls', $title, $directKey, $creatorId, $originHost, $originId, $conversationUid, $epoch]);
             $id = (int) $this->pdo->lastInsertId();
             $this->pdo->prepare('INSERT INTO conversation_epochs (conversation_id, epoch, key_source, created_by) VALUES (?, ?, ?, ?)')
                 ->execute([$id, $epoch, 'mls:' . $groupId, $creatorId]);
@@ -604,7 +604,7 @@ final class ConversationRepository
     public function welcomesFor(int $deviceId): array
     {
         $stmt = $this->pdo->prepare(
-            'SELECT w.conversation_id, w.epoch, w.welcome, c.kind, c.title FROM mls_welcomes w JOIN conversations c ON c.id = w.conversation_id
+            'SELECT w.conversation_id, w.epoch, w.welcome, c.kind, c.title, c.conversation_uid, c.origin_host FROM mls_welcomes w JOIN conversations c ON c.id = w.conversation_id
              WHERE w.device_id = ? ORDER BY w.created_at'
         );
         $stmt->execute([$deviceId]);
@@ -614,6 +614,8 @@ final class ConversationRepository
             'epoch' => (int) $r['epoch'],
             'kind' => $r['kind'],
             'title' => $r['title'],
+            'conversation_uid' => $r['conversation_uid'],
+            'origin_host' => $r['origin_host'],
             'welcome' => base64_encode($r['welcome']),
         ], $stmt->fetchAll()));
     }
@@ -624,6 +626,35 @@ final class ConversationRepository
     }
 
     /** The mirror of a conversation another server hosts, if this server holds one. */
+    /** The local conversation (not a mirror of another server's) with this uid, if any. */
+    public function findByUid(string $conversationUid): ?int
+    {
+        $stmt = $this->pdo->prepare('SELECT id FROM conversations WHERE conversation_uid = ? AND origin_host IS NULL LIMIT 1');
+        $stmt->execute([$conversationUid]);
+        $id = $stmt->fetchColumn();
+
+        return $id === false ? null : (int) $id;
+    }
+
+    /**
+     * Give a conversation created before uids existed its uid (when it moves onto a new,
+     * bound group). A uid once set never changes.
+     *
+     * @throws \DomainException when the conversation already has another uid
+     */
+    public function bindUid(int $conversationId, string $conversationUid): void
+    {
+        $stmt = $this->pdo->prepare('UPDATE conversations SET conversation_uid = ? WHERE id = ? AND conversation_uid IS NULL');
+        $stmt->execute([$conversationUid, $conversationId]);
+        if ($stmt->rowCount() === 0) {
+            $check = $this->pdo->prepare('SELECT conversation_uid FROM conversations WHERE id = ?');
+            $check->execute([$conversationId]);
+            if ($check->fetchColumn() !== $conversationUid) {
+                throw new \DomainException('This conversation already has another uid.');
+            }
+        }
+    }
+
     public function findByOrigin(string $originHost, int $originId): ?int
     {
         $stmt = $this->pdo->prepare('SELECT id FROM conversations WHERE origin_host = ? AND origin_id = ?');

@@ -28,12 +28,22 @@ export class MlsClient {
     [Symbol.dispose](): void;
     addMembers(group_id: string, key_packages: string[]): any;
     clearPendingCommit(group_id: string): void;
+    /**
+     * A group bound to a conversation: `uid` is 32 lowercase hex characters, `host` the
+     * conversation's server ("" for a server without federation).
+     */
+    createBoundGroup(group_id: string, suite: string, uid: string, host: string): void;
     createGroupWith(group_id: string, suite: string): void;
     createGroup(group_id: string): void;
     encrypt(group_id: string, plaintext: Uint8Array | number[]): string;
     epoch(group_id: string): bigint;
     exportSecret(group_id: string, label: string, length: number): Uint8Array;
     static fromSnapshot(bytes: Uint8Array | number[]): MlsClient;
+    /**
+     * `{uid, host}` for a bound group, null for one made without a binding. Throws if
+     * the binding is malformed.
+     */
+    groupBinding(group_id: string): any;
     groupCiphersuite(group_id: string): string;
     joinFromWelcome(welcome: string): string;
     /**
@@ -160,12 +170,14 @@ export interface InitOutput {
     readonly inboundresult_session: (a: number) => [number, number, number];
     readonly mlsclient_addMembers: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
     readonly mlsclient_clearPendingCommit: (a: number, b: number, c: number) => [number, number];
+    readonly mlsclient_createBoundGroup: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number];
     readonly mlsclient_createGroup: (a: number, b: number, c: number) => [number, number];
     readonly mlsclient_createGroupWith: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly mlsclient_encrypt: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
     readonly mlsclient_epoch: (a: number, b: number, c: number) => [bigint, number, number];
     readonly mlsclient_exportSecret: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
     readonly mlsclient_fromSnapshot: (a: number, b: number) => [number, number, number];
+    readonly mlsclient_groupBinding: (a: number, b: number, c: number) => [number, number, number];
     readonly mlsclient_groupCiphersuite: (a: number, b: number, c: number) => [number, number, number, number];
     readonly mlsclient_joinFromWelcome: (a: number, b: number, c: number) => [number, number, number, number];
     readonly mlsclient_keyPackage: (a: number) => [number, number, number, number];

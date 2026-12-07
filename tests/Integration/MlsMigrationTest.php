@@ -141,4 +141,67 @@ final class MlsMigrationTest extends IntegrationTestCase
         self::assertSame(3, $after['current_epoch']);
         self::assertSame($new, $after['group_id']);
     }
+
+    public function testTheConversationUidIsStoredReturnedAndKeptAcrossARekey(): void
+    {
+        $app = $this->appWithDatabase();
+        $alice = $this->makeUser('alice');
+        $bob = $this->makeUser('bob');
+        $aDev = $this->addDevice($alice);
+        $bDev = $this->addDevice($bob);
+        $uid = bin2hex(random_bytes(16));
+
+        // Malformed uids are refused before anything is stored.
+        foreach (['abc', strtoupper($uid), $uid . '00'] as $bad) {
+            $this->assertHttpError(422, fn () => $app->mls()->create($alice['id'], $aDev['device_id'], 'direct', [$bob['username']], null, bin2hex(random_bytes(16)), self::blob(), [(string) $bDev['row'] => self::blob()], null, false, $bad));
+        }
+
+        $c = $app->mls()->create($alice['id'], $aDev['device_id'], 'direct', [$bob['username']], null, bin2hex(random_bytes(16)), self::blob(), [(string) $bDev['row'] => self::blob()], null, false, $uid)['conversation'];
+        self::assertSame($uid, $c['conversation_uid']);
+        self::assertSame($uid, $app->chat()->conversation($bob['id'], $c['id'])['conversation_uid'], 'every member sees it');
+        // The Welcome carries it, so the joining device can check the group before using it.
+        $welcome = $app->mls()->welcomes($bob['id'], $bDev['device_id'])[0];
+        self::assertSame($uid, $welcome['conversation_uid']);
+        self::assertNull($welcome['origin_host']);
+
+        // A uid names one conversation.
+        $carol = $this->makeUser('carol');
+        $cDev = $this->addDevice($carol);
+        $this->assertHttpError(409, fn () => $app->mls()->create($alice['id'], $aDev['device_id'], 'direct', [$carol['username']], null, bin2hex(random_bytes(16)), self::blob(), [(string) $cDev['row'] => self::blob()], null, false, $uid));
+
+        // A re-key keeps the uid: another one is refused, the same one (or none) is fine.
+        $new = bin2hex(random_bytes(16));
+        $this->assertHttpError(422, fn () => $app->mls()->migrate($alice['id'], $aDev['device_id'], $c['id'], 1, $new, self::blob(), [(string) $bDev['row'] => self::blob()], bin2hex(random_bytes(16))));
+        $after = $app->mls()->migrate($alice['id'], $aDev['device_id'], $c['id'], 1, $new, self::blob(), [(string) $bDev['row'] => self::blob()], $uid)['conversation'];
+        self::assertSame($new, $after['group_id']);
+        self::assertSame($uid, $after['conversation_uid']);
+    }
+
+    public function testAConversationFromBeforeUidsTakesOneWhenItMovesToABoundGroup(): void
+    {
+        $app = $this->appWithDatabase();
+        $alice = $this->makeUser('alice');
+        $bob = $this->makeUser('bob');
+        $aDev = $this->addDevice($alice);
+        $bDev = $this->addDevice($bob);
+
+        // An older client sends no uid: the conversation has none.
+        $c = $app->mls()->create($alice['id'], $aDev['device_id'], 'direct', [$bob['username']], null, bin2hex(random_bytes(16)), self::blob(), [(string) $bDev['row'] => self::blob()])['conversation'];
+        self::assertNull($c['conversation_uid']);
+
+        // Its uid cannot be one another conversation has.
+        $taken = bin2hex(random_bytes(16));
+        $carol = $this->makeUser('carol');
+        $cDev = $this->addDevice($carol);
+        $app->mls()->create($alice['id'], $aDev['device_id'], 'direct', [$carol['username']], null, bin2hex(random_bytes(16)), self::blob(), [(string) $cDev['row'] => self::blob()], null, false, $taken);
+        $this->assertHttpError(409, fn () => $app->mls()->migrate($alice['id'], $aDev['device_id'], $c['id'], 1, bin2hex(random_bytes(16)), self::blob(), [(string) $bDev['row'] => self::blob()], $taken));
+
+        // A re-key onto a bound group gives it the uid, and from then on it stays.
+        $uid = bin2hex(random_bytes(16));
+        $moved = $app->mls()->migrate($alice['id'], $aDev['device_id'], $c['id'], 1, bin2hex(random_bytes(16)), self::blob(), [(string) $bDev['row'] => self::blob()], $uid)['conversation'];
+        self::assertSame($uid, $moved['conversation_uid']);
+        $this->assertHttpError(422, fn () => $app->mls()->migrate($bob['id'], $bDev['device_id'], $c['id'], 2, bin2hex(random_bytes(16)), self::blob(), [(string) $aDev['row'] => self::blob()], bin2hex(random_bytes(16))));
+        $kept = $app->mls()->migrate($bob['id'], $bDev['device_id'], $c['id'], 2, bin2hex(random_bytes(16)), self::blob(), [(string) $aDev['row'] => self::blob()])['conversation'];
+        self::assertSame($uid, $kept['conversation_uid'], 'a re-key without a uid does not clear it');
+    }
 }

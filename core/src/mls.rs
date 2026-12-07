@@ -34,6 +34,74 @@ pub const SUPPORTED_CIPHERSUITES: [(&str, Ciphersuite); 3] = [
     ("MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519", Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519),
 ];
 
+/// Group context extension that binds a group to the conversation it was made for. The
+/// type is from the private-use range (RFC 9420, section 17.3). The extension data is
+/// `0x01 || conversation_uid (16 bytes) || origin_host`, where the uid is chosen at
+/// random by the device that creates the conversation and `origin_host` is the lowercase
+/// federation host of the server the conversation lives on (empty if that server has
+/// none). The GroupContext is authenticated by every epoch's key schedule, so all
+/// members agree on it, and only a GroupContextExtensions proposal could change it.
+pub const BINDING_EXTENSION: u16 = 0xff0a;
+const BINDING_VERSION: u8 = 1;
+
+/// The conversation a group is bound to: `uid` as 32 lowercase hex characters.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Binding {
+    pub uid: String,
+    pub host: String,
+}
+
+impl Binding {
+    pub fn new(uid: &str, host: &str) -> Result<Binding> {
+        let valid_uid = uid.len() == 32 && uid.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        if !valid_uid {
+            return Err(Error::Input("conversation uid must be 32 lowercase hex characters".into()));
+        }
+        let host = host.to_ascii_lowercase();
+        let valid_host = host.len() <= 253 && host.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-.:[]".contains(&b));
+        if !valid_host {
+            return Err(Error::Input("origin host has characters a host name cannot have".into()));
+        }
+        Ok(Binding { uid: uid.to_owned(), host })
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let mut out = vec![BINDING_VERSION];
+        out.extend((0..16).map(|i| u8::from_str_radix(&self.uid[2 * i..2 * i + 2], 16).unwrap_or(0)));
+        out.extend_from_slice(self.host.as_bytes());
+        out
+    }
+
+    fn decode(data: &[u8]) -> Result<Binding> {
+        let bad = || Error::Mls("the group's conversation binding is malformed".into());
+        if data.len() < 17 || data[0] != BINDING_VERSION {
+            return Err(bad());
+        }
+        let uid: String = data[1..17].iter().map(|b| format!("{b:02x}")).collect();
+        let host = std::str::from_utf8(&data[17..]).map_err(|_| bad())?;
+        Binding::new(&uid, host).map_err(|_| bad())
+    }
+
+    fn extension(&self) -> Extension {
+        Extension::Unknown(BINDING_EXTENSION, UnknownExtension(self.encode()))
+    }
+}
+
+/// The raw binding extension data in a set of group context extensions, if any.
+fn binding_data(extensions: &Extensions<GroupContext>) -> Option<&[u8]> {
+    extensions.iter().find_map(|e| match e {
+        Extension::Unknown(t, UnknownExtension(data)) if *t == BINDING_EXTENSION => Some(data.as_slice()),
+        _ => None,
+    })
+}
+
+/// Leaf capabilities for this device: OpenMLS's defaults plus the binding extension. A
+/// leaf must list every non-default group context extension, or OpenMLS refuses to add
+/// it to (or let it join) a group that has one.
+fn capabilities() -> Capabilities {
+    Capabilities::new(None, None, Some(&[ExtensionType::Unknown(BINDING_EXTENSION)]), None, None)
+}
+
 pub fn ciphersuite_by_name(name: &str) -> Result<Ciphersuite> {
     SUPPORTED_CIPHERSUITES
         .iter()
@@ -94,12 +162,18 @@ fn join_config() -> MlsGroupJoinConfig {
         .build()
 }
 
-fn create_config(suite: Ciphersuite) -> MlsGroupCreateConfig {
-    MlsGroupCreateConfig::builder()
+fn create_config(suite: Ciphersuite, binding: Option<&Binding>) -> Result<MlsGroupCreateConfig> {
+    let builder = MlsGroupCreateConfig::builder()
         .ciphersuite(suite)
+        .capabilities(capabilities())
         .use_ratchet_tree_extension(true)
-        .sender_ratchet_configuration(SenderRatchetConfiguration::new(50, 2000))
-        .build()
+        .sender_ratchet_configuration(SenderRatchetConfiguration::new(50, 2000));
+    let Some(binding) = binding else { return Ok(builder.build()) };
+    // Listed in the required capabilities too, so every member must support it, as RFC
+    // 9420 (section 11.1) expects of a group context extension.
+    let required = RequiredCapabilitiesExtension::new(&[ExtensionType::Unknown(BINDING_EXTENSION)], &[], &[]);
+    let extensions = Extensions::from_vec(vec![Extension::RequiredCapabilities(required), binding.extension()]).map_err(mls)?;
+    Ok(builder.with_group_context_extensions(extensions).build())
 }
 
 #[derive(Serialize, Deserialize)]
@@ -186,6 +260,8 @@ pub struct Processed {
     pub epoch: u64,
     /// For "refused": the leaves that were not admitted.
     pub refused: Vec<Leaf>,
+    /// For "refused" for another reason than unadmitted leaves: what was wrong.
+    pub problem: Option<String>,
 }
 
 /// A leaf that a commit adds to the tree or replaces, as `identity` (the basic
@@ -212,6 +288,9 @@ pub struct KeyPackageInfo {
     pub ciphersuite: String,
     pub identity: String,
     pub signature_key: String,
+    /// Whether its leaf lists the conversation binding extension, which a bound group
+    /// requires of every member.
+    pub binds: bool,
 }
 
 impl MlsClient {
@@ -248,26 +327,48 @@ impl MlsClient {
 
     pub fn key_package_for(&self, suite: Ciphersuite) -> Result<String> {
         let bundle = KeyPackage::builder()
+            .leaf_node_capabilities(capabilities())
             .build(suite, &self.provider, &self.signer, self.credential())
             .map_err(mls)?;
         let out: MlsMessageOut = bundle.key_package().clone().into();
         Ok(b64(&out.tls_serialize_detached().map_err(mls)?))
     }
 
+    /// A group without a conversation binding, as clients made them before the binding
+    /// existed. Kept for tests of how such groups are still handled; the application
+    /// creates bound groups with `create_bound_group`.
     pub fn create_group(&self, group_id: &str) -> Result<()> {
         self.create_group_with(group_id, CIPHERSUITE)
     }
 
     pub fn create_group_with(&self, group_id: &str, suite: Ciphersuite) -> Result<()> {
+        self.new_group(group_id, suite, None)
+    }
+
+    /// A group whose GroupContext binds it to the conversation `binding` names. Every
+    /// member added to it must list the binding extension in its leaf capabilities.
+    pub fn create_bound_group(&self, group_id: &str, suite: Ciphersuite, binding: &Binding) -> Result<()> {
+        self.new_group(group_id, suite, Some(binding))
+    }
+
+    fn new_group(&self, group_id: &str, suite: Ciphersuite, binding: Option<&Binding>) -> Result<()> {
         MlsGroup::new_with_group_id(
             &self.provider,
             &self.signer,
-            &create_config(suite),
+            &create_config(suite, binding)?,
             GroupId::from_slice(group_id.as_bytes()),
             self.credential(),
         )
         .map_err(mls)?;
         Ok(())
+    }
+
+    /// The conversation a group is bound to, or None for a group made without a binding.
+    /// A binding that cannot be read is an error, never None.
+    pub fn group_binding(&self, group_id: &str) -> Result<Option<Binding>> {
+        let mut group = self.group(group_id)?;
+        group.keep();
+        binding_data(group.extensions()).map(Binding::decode).transpose()
     }
 
     /// The group from the cache, or read from the key store on first use (or after a
@@ -304,7 +405,8 @@ impl MlsClient {
         let identity = BasicCredential::try_from(leaf.credential().clone())
             .map(|c| String::from_utf8_lossy(c.identity()).into_owned())
             .map_err(|_| Error::Input("not a basic credential".into()))?;
-        Ok(KeyPackageInfo { ciphersuite: format!("{:?}", kp.ciphersuite()), identity, signature_key: b64(leaf.signature_key().as_slice()) })
+        let binds = leaf.capabilities().extensions().contains(&ExtensionType::Unknown(BINDING_EXTENSION));
+        Ok(KeyPackageInfo { ciphersuite: format!("{:?}", kp.ciphersuite()), identity, signature_key: b64(leaf.signature_key().as_slice()), binds })
     }
 
     /// Add members by their KeyPackages. Returns `{commit, welcome}`; the caller
@@ -414,7 +516,7 @@ impl MlsClient {
         let at = protocol.epoch().as_u64();
         let ours = protocol.group_id() == group.group_id();
         let application = protocol.content_type() == ContentType::Application;
-        let unchanged = |kind: &str| Processed { kind: kind.into(), sender: None, plaintext: None, epoch: current, refused: Vec::new() };
+        let unchanged = |kind: &str| Processed { kind: kind.into(), sender: None, plaintext: None, epoch: current, refused: Vec::new(), problem: None };
         if ours && at > current {
             group.keep(); // not touched
             return Ok(unchanged("ahead"));
@@ -436,9 +538,15 @@ impl MlsClient {
         let (kind, plaintext) = match processed.into_content() {
             ProcessedMessageContent::ApplicationMessage(m) => ("message", Some(m.into_bytes())),
             ProcessedMessageContent::StagedCommitMessage(staged) => {
+                // A GroupContextExtensions proposal replaces the whole extension list, so a
+                // member could drop or rewrite the binding. OpenMLS accepts that; AMS does not.
+                if binding_data(staged.group_context().extensions()) != binding_data(group.extensions()) {
+                    let problem = Some("This commit would change which conversation the MLS group is bound to. It was not applied.".to_owned());
+                    return Ok(Processed { kind: "refused".into(), sender, plaintext: None, epoch, refused: Vec::new(), problem });
+                }
                 let refused: Vec<Leaf> = new_leaves(&staged).into_iter().filter(|l| !admitted.contains(l)).collect();
                 if !refused.is_empty() {
-                    return Ok(Processed { kind: "refused".into(), sender, plaintext: None, epoch, refused });
+                    return Ok(Processed { kind: "refused".into(), sender, plaintext: None, epoch, refused, problem: None });
                 }
                 group.merge_staged_commit(&self.provider, *staged).map_err(mls)?;
                 ("commit", None)
@@ -453,7 +561,7 @@ impl MlsClient {
             }
         };
         group.keep();
-        Ok(Processed { kind: kind.into(), sender, plaintext, epoch: group.epoch().as_u64().max(epoch), refused: Vec::new() })
+        Ok(Processed { kind: kind.into(), sender, plaintext, epoch: group.epoch().as_u64().max(epoch), refused: Vec::new(), problem: None })
     }
 
     // The readers below change nothing, so they keep the group cached whatever happens.
@@ -547,5 +655,103 @@ mod tests {
         alice.merge_pending_commit(gid).unwrap();
         assert_eq!(alice.members(gid).unwrap().len(), 2, "the proposal was not committed");
         assert!(update.welcome.is_none());
+    }
+
+    const UID: &str = "00112233445566778899aabbccddeeff";
+
+    /// alice and bob in a group bound to UID on "a.example", bob joined from the welcome.
+    fn bound_pair(gid: &str) -> (MlsClient, MlsClient) {
+        let alice = MlsClient::new("alice/a").unwrap();
+        let bob = MlsClient::new("bob/b").unwrap();
+        alice.create_bound_group(gid, CIPHERSUITE, &Binding::new(UID, "a.example").unwrap()).unwrap();
+        let add = alice.add_members(gid, &[bob.key_package().unwrap()]).unwrap();
+        alice.merge_pending_commit(gid).unwrap();
+        bob.join_from_welcome(add.welcome.as_deref().unwrap()).unwrap();
+        (alice, bob)
+    }
+
+    /// Bob commits a GroupContextExtensions proposal setting `extensions`; alice processes it.
+    fn commit_extensions(alice: &MlsClient, bob: &MlsClient, gid: &str, extensions: Vec<Extension>) -> Processed {
+        let mut group = bob.group(gid).unwrap();
+        let (commit, _, _) = group
+            .update_group_context_extensions(&bob.provider, Extensions::from_vec(extensions).unwrap(), &bob.signer)
+            .unwrap();
+        // Bob's own new leaf is admitted, so only the binding check can refuse it.
+        let bob_leaf = Leaf { identity: "bob/b".into(), signature_key: bob.signature_public_key() };
+        alice.process(gid, &b64(&commit.tls_serialize_detached().unwrap()), &[bob_leaf]).unwrap()
+    }
+
+    /// OpenMLS lets any member replace the group context extensions. A commit that would
+    /// rewrite or drop the binding is refused and leaves the group as it was.
+    #[test]
+    fn a_commit_changing_the_binding_is_refused() {
+        let gid = "g";
+        let (alice, bob) = bound_pair(gid);
+        let epoch = alice.epoch(gid).unwrap();
+        let required = Extension::RequiredCapabilities(RequiredCapabilitiesExtension::new(&[ExtensionType::Unknown(BINDING_EXTENSION)], &[], &[]));
+        let other = Binding::new("ffeeddccbbaa99887766554433221100", "a.example").unwrap();
+
+        let out = commit_extensions(&alice, &bob, gid, vec![required.clone(), other.extension()]);
+        assert_eq!(out.kind, "refused");
+        assert!(out.problem.unwrap().contains("bound to"));
+        assert_eq!(alice.epoch(gid).unwrap(), epoch, "the commit was not merged");
+        assert_eq!(alice.group_binding(gid).unwrap().unwrap().uid, UID);
+
+        bob.clear_pending_commit(gid).unwrap();
+        let out = commit_extensions(&alice, &bob, gid, vec![required]);
+        assert_eq!(out.kind, "refused", "dropping the binding is refused too");
+        assert_eq!(alice.group_binding(gid).unwrap().unwrap().uid, UID);
+
+        // Staging the refused commits must not have cost alice the epoch's secrets.
+        bob.clear_pending_commit(gid).unwrap();
+        let ct = bob.encrypt(gid, b"still here").unwrap();
+        let out = alice.process(gid, &ct, &[]).unwrap();
+        assert_eq!(out.plaintext.as_deref(), Some(&b"still here"[..]));
+    }
+
+    /// A commit that keeps the binding as it is goes through.
+    #[test]
+    fn a_commit_keeping_the_binding_is_applied() {
+        let gid = "g";
+        let (alice, bob) = bound_pair(gid);
+        let required = Extension::RequiredCapabilities(RequiredCapabilitiesExtension::new(&[ExtensionType::Unknown(BINDING_EXTENSION)], &[], &[]));
+        let same = Binding::new(UID, "a.example").unwrap();
+        let out = commit_extensions(&alice, &bob, gid, vec![required, same.extension()]);
+        assert_eq!(out.kind, "commit");
+        assert_eq!(alice.group_binding(gid).unwrap(), Some(same));
+    }
+
+    /// A key package from a client that predates the binding has default capabilities. It
+    /// can still join groups without a binding, but OpenMLS will not add it to a bound one.
+    #[test]
+    fn a_key_package_without_the_extension_fits_only_unbound_groups() {
+        let alice = MlsClient::new("alice/a").unwrap();
+        let old = MlsClient::new("old/o").unwrap();
+        let bundle = KeyPackage::builder()
+            .build(CIPHERSUITE, &old.provider, &old.signer, old.credential())
+            .unwrap();
+        let package = b64(&MlsMessageOut::from(bundle.key_package().clone()).tls_serialize_detached().unwrap());
+        assert!(!alice.key_package_info(&package).unwrap().binds);
+        assert!(alice.key_package_info(&old.key_package().unwrap()).unwrap().binds);
+
+        alice.create_bound_group("bound", CIPHERSUITE, &Binding::new(UID, "").unwrap()).unwrap();
+        assert!(alice.add_members("bound", &[package.clone()]).is_err());
+        alice.create_group("legacy").unwrap();
+        assert!(alice.add_members("legacy", &[package]).is_ok());
+    }
+
+    /// An extension of the binding's type that does not decode is an error, never "unbound".
+    #[test]
+    fn a_malformed_binding_is_an_error() {
+        let alice = MlsClient::new("alice/a").unwrap();
+        let required = RequiredCapabilitiesExtension::new(&[ExtensionType::Unknown(BINDING_EXTENSION)], &[], &[]);
+        let garbage = Extension::Unknown(BINDING_EXTENSION, UnknownExtension(vec![1, 2, 3]));
+        let config = MlsGroupCreateConfig::builder()
+            .ciphersuite(CIPHERSUITE)
+            .capabilities(capabilities())
+            .with_group_context_extensions(Extensions::from_vec(vec![Extension::RequiredCapabilities(required), garbage]).unwrap())
+            .build();
+        MlsGroup::new_with_group_id(&alice.provider, &alice.signer, &config, GroupId::from_slice(b"g"), alice.credential()).unwrap();
+        assert!(alice.group_binding("g").is_err());
     }
 }

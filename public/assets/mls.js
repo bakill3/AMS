@@ -14,6 +14,9 @@ import { audit } from './transparency.js';
 import * as PqSeal from './pq-seal.js';
 
 const MIN_KEY_PACKAGES = 10;
+// Bumped when published key packages must be replaced: 2 added the conversation binding
+// extension to the leaf capabilities, which bound groups require of every member.
+const KEY_PACKAGE_FORMAT = 2;
 
 let core = null;
 let client = null;
@@ -180,10 +183,12 @@ export async function init(me, identity) {
     // The server may have revoked us while we were away.
     const mine = await api('/api/devices').catch(() => null);
     if (mine && mine.devices.some((d) => d.device_id === device.device_id)) {
-      if (device.suite !== suite()) {
-        // Packages published under the old suite would make every add fail; replace them.
+      if (device.suite !== suite() || device.packages !== KEY_PACKAGE_FORMAT) {
+        // Packages published under the old suite, or without the binding extension, would
+        // make adds fail; replace them.
         await topUpKeyPackages(true).catch(() => {});
         device.suite = suite();
+        device.packages = KEY_PACKAGE_FORMAT;
         persist();
       } else {
         await topUpKeyPackages().catch(() => {});
@@ -203,7 +208,7 @@ export async function init(me, identity) {
     method: 'POST',
     body: { device_id: deviceId, label, mls_signature_public: mlsPublic, registration_signature: signature },
   });
-  device = { device_id: deviceId, row: registered.id, label, mlsSign: mlsPublic, suite: suite(), me: me.username };
+  device = { device_id: deviceId, row: registered.id, label, mlsSign: mlsPublic, suite: suite(), packages: KEY_PACKAGE_FORMAT, me: me.username };
   // Tell the other tabs of this browser before the server announces the device, so they
   // add it to their groups without asking (see isLocalDevice).
   sameBrowser?.postMessage(deviceId);
@@ -257,7 +262,7 @@ function wantedFrom(usernames) {
   return { local, remote };
 }
 
-async function verified(reply, devices, wanted) {
+async function verified(reply, devices, wanted, forBound = true) {
   const users = new Map((reply.users ?? []).map((u) => [u.id, u]));
   const localIds = [...new Set(devices.filter((d) => !d.remote).map((d) => d.user_id))];
   let log = null;
@@ -268,13 +273,13 @@ async function verified(reply, devices, wanted) {
   const accepted = [];
   const rejected = [];
   for (const d of devices) {
-    const reason = packageProblem(d, users, log, wanted);
+    const reason = packageProblem(d, users, log, wanted, forBound);
     if (reason) rejected.push({ device: d, reason }); else accepted.push(d);
   }
   return { accepted, rejected };
 }
 
-function packageProblem(d, users, log, wanted) {
+function packageProblem(d, users, log, wanted, forBound) {
   // The server chooses which rows a claim returns, so a device for anyone not asked for
   // is refused, and "remote" counts only for an address that was asked for.
   if (d.remote) {
@@ -285,6 +290,9 @@ function packageProblem(d, users, log, wanted) {
   let info;
   try { info = client.keyPackageInfo(d.key_package); } catch { return 'its key package is malformed or badly signed'; }
   if (info.signatureKey !== d.mls_signature_public) return 'its key package is signed by a key other than the device\'s';
+  // A bound group needs every leaf to support the binding extension. A package without it
+  // comes from an app that predates the binding (or is one the server kept from before).
+  if (forBound && !info.binds) return 'its app predates conversation bindings, so it cannot join this conversation until it runs a current version';
   if (d.remote) {
     const name = String(d.address ?? '').split('@')[0];
     return info.identity === `${name}/${d.device_id}` || info.identity === `${d.address}/${d.device_id}` ? null : 'its key package names a different device';
@@ -310,9 +318,9 @@ function packageProblem(d, users, log, wanted) {
   return signed ? null : 'its device binding is not signed by the account\'s logged identity key';
 }
 
-async function claim(usernames, target = suite()) {
+async function claim(usernames, target = suite(), forBound = true) {
   const reply = await api('/api/mls/key-packages/claim', { method: 'POST', body: { usernames } });
-  const { accepted, rejected } = await verified(reply, reply.devices.filter((d) => usable(d, target)), wantedFrom(usernames));
+  const { accepted, rejected } = await verified(reply, reply.devices.filter((d) => usable(d, target)), wantedFrom(usernames), forBound);
   if (rejected.length) console.warn('AMS: refused key packages', rejected.map((r) => `${r.device.device_id}: ${r.reason}`));
   // A person whose every offered package failed is not quietly left out of the group.
   const refusedOutright = rejected.find((r) => !accepted.some((a) => a.user_id === r.device.user_id));
@@ -324,6 +332,14 @@ async function claim(usernames, target = suite()) {
 }
 
 const groupIdFor = () => C.hex(C.random(16));
+const conversationUid = () => C.hex(C.random(16));
+
+/** This server's federation host as the page states it ('' without federation). */
+export const ownHost = () => String(document.getElementById('app')?.dataset.host ?? '').toLowerCase();
+
+/** The conversation a group is bound to ({uid, host}), or null for a group without a binding. Throws if malformed. */
+export const bindingOf = (groupId) => client.groupBinding(groupId) ?? null;
+const isBound = (groupId) => { try { return bindingOf(groupId) !== null; } catch { return true; } };
 
 /**
  * Start an MLS conversation. Server allocates the conversation; we build the group.
@@ -332,13 +348,16 @@ const groupIdFor = () => C.hex(C.random(16));
 export async function create(kind, usernames, title, community = null) {
   const packages = await claim(usernames);
   const groupId = groupIdFor();
-  client.createGroupWith(groupId, suite());
+  // A new conversation is always bound, never created without a binding when some device
+  // cannot take one: the server could replay old key packages to force that.
+  const uid = conversationUid();
+  client.createBoundGroup(groupId, suite(), uid, ownHost());
   const { commit, welcome } = client.addMembers(groupId, packages.map((p) => p.key_package));
   const welcomeTo = packages.map((p) => p.id);
   try {
     const result = await api('/api/mls/conversations', {
       method: 'POST',
-      body: { device_id: device.device_id, kind, usernames, title, group_id: groupId, commit, welcome, welcome_to: welcomeTo,
+      body: { device_id: device.device_id, kind, usernames, title, group_id: groupId, conversation_uid: uid, commit, welcome, welcome_to: welcomeTo,
         ...(community ? { community_id: community.id, broadcast: community.broadcast === true } : {}) },
     });
     client.mergePendingCommit(groupId);
@@ -360,21 +379,26 @@ export async function create(kind, usernames, title, community = null) {
 export async function migrate(c) {
   const usernames = c.members.map((m) => m.username);
   const reply = await api('/api/mls/key-packages/claim', { method: 'POST', body: { usernames } });
-  const { accepted: packages, rejected } = await verified(reply, reply.devices.filter((d) => usable(d) && d.device_id !== device.device_id), wantedFrom(usernames));
+  const { accepted: packages, rejected } = await verified(reply, reply.devices.filter((d) => usable(d) && d.device_id !== device.device_id), wantedFrom(usernames), true);
   if (rejected.length) console.warn('AMS: refused key packages', rejected.map((r) => `${r.device.device_id}: ${r.reason}`));
   const missing = c.members.filter((m) => m.username !== device.me && !packages.some((p) => p.user_id === m.id)).map((m) => m.username);
   if (missing.length) throw new Error(`No MLS device yet for ${missing.join(', ')}. They need to sign in once with a current browser first.`);
+  // The new group carries the old group's binding. A conversation without one (created
+  // before bindings, or still on v3) keeps the uid its record has, or gets a new one,
+  // which the server stores with the migration.
+  const old = c.group_id && haveGroup(c) ? bindingOf(c.group_id) : null;
+  const binding = old ?? { uid: c.conversation_uid ?? conversationUid(), host: ownHost() };
   const groupId = groupIdFor();
-  client.createGroupWith(groupId, suite());
+  client.createBoundGroup(groupId, suite(), binding.uid, binding.host);
   try {
     const { commit, welcome } = client.addMembers(groupId, packages.map((p) => p.key_package));
     const result = await api(`/api/mls/conversations/${c.id}/migrate`, {
       method: 'POST',
-      body: { device_id: device.device_id, epoch: c.current_epoch, group_id: groupId, commit, welcome, welcome_to: packages.map((p) => p.id) },
+      body: { device_id: device.device_id, epoch: c.current_epoch, group_id: groupId, conversation_uid: binding.uid, commit, welcome, welcome_to: packages.map((p) => p.id) },
     });
     client.mergePendingCommit(groupId);
     persist();
-    return { ...result, made_group: groupId }; // the caller pins it to the conversation
+    return { ...result, made_group: groupId, made_uid: binding.uid }; // the caller pins it to the conversation
   } catch (e) {
     try { client.clearPendingCommit(groupId); } catch { /* nothing pending */ }
     throw e;
@@ -390,7 +414,7 @@ export async function commitMembership(c, { add = [], remove = [], removeDevices
   const groupId = c.group_id;
   let commit; let welcome = null; let packages = [];
   if (add.length) {
-    packages = await claim(add, client.groupCiphersuite(groupId));
+    packages = await claim(add, client.groupCiphersuite(groupId), isBound(groupId));
     ({ commit, welcome } = client.addMembers(groupId, packages.map((p) => p.key_package)));
   }
   if (remove.length || removeDevices.length) {
@@ -434,7 +458,7 @@ export async function addDevices(c, usernames, rows) {
   // A device is named by its row id or its device id (a hex string), so the two never collide.
   const candidate = reply.devices.filter((d) => (rows.includes(d.id) || rows.includes(d.device_id)) && usable(d, client.groupCiphersuite(groupId)));
   if (!candidate.length) throw new Error('That device has no key package for this group\'s ciphersuite yet.');
-  const { accepted, rejected } = await verified(reply, candidate, wantedFrom(usernames));
+  const { accepted, rejected } = await verified(reply, candidate, wantedFrom(usernames), isBound(groupId));
   if (!accepted.length) throw new Error(`That device was not added: ${rejected[0]?.reason ?? 'its key package could not be verified'}.`);
   const { commit, welcome } = client.addMembers(groupId, accepted.map((d) => d.key_package));
   try {
@@ -527,13 +551,15 @@ export function postSealed(c, message, tag) {
  *   {kind: 'commit'|'proposal'|'own'|'own-commit'} for handshake traffic,
  *   {kind: 'refused', refused} for a commit that would add or replace a leaf not in
  *     `admitted` (see admission.js); nothing is merged and the group is unchanged,
+ *   {kind: 'refused', problem} for a commit that would change the group's conversation
+ *     binding; likewise not merged,
  *   {kind: 'error', error} when the group rejects it.
  */
 export function process(c, env, admitted = []) {
   if (!client || !c.group_id) return { kind: 'error', error: 'no group state' };
   try {
     const out = client.process(c.group_id, env.ciphertext, admitted);
-    if (out.kind === 'refused') return { kind: 'refused', refused: out.refused ?? [] };
+    if (out.kind === 'refused') return { kind: 'refused', refused: out.refused ?? [], problem: out.problem ?? null };
     persist();
     if (out.kind === 'message' && out.plaintext) {
       // Messages from before padding end in the JSON's closing brace, not in 0x80 0x00….
@@ -570,7 +596,7 @@ async function drainOnce() {
   for (const w of welcomes) {
     try {
       const groupId = client.joinFromWelcome(w.welcome);
-      joined.push({ conversation_id: w.conversation_id, group_id: groupId });
+      joined.push({ conversation_id: w.conversation_id, group_id: groupId, record: { conversation_uid: w.conversation_uid ?? null, origin_host: w.origin_host ?? null } });
       persist(); // joining spent the key package; the ack must not outrun the save
     } catch (e) {
       console.warn('welcome rejected', w.conversation_id, e);

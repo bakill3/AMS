@@ -32,7 +32,7 @@ this document, with a test where one is noted.
 | 4 | A session plus the identity key survives device revocation and recovery | High | Thief | Fixed |
 | 5 | Device-sync blobs are not signed | High | Server | Fixed |
 | 6 | The sender's own read marker revealed the author of a sealed post | Medium | Server | Fixed |
-| 7 | The server decides which MLS group a conversation uses | Medium | Server | Partly fixed |
+| 7 | The server decides which MLS group a conversation uses | Medium | Server | Fixed for new groups |
 | 8 | A peer could mark third-party devices revoked everywhere | Medium | Peer | Fixed |
 | 9 | Forged sealed posts could use up a group's rate limit | Medium | Anyone | Fixed |
 | 10 | Key-package claims were not rate limited | Low | Account, peer | Fixed |
@@ -229,7 +229,7 @@ Two other session-carrying requests sat next to sealed posts.
   notice followed within seconds by a sealed post still points at its author.
   SECURITY.md says so.
 
-### 7. The server binds conversations to groups (partly fixed)
+### 7. The server binds conversations to groups (fixed for new groups)
 
 The MLS group id comes from the server's conversation record, and nothing pins it
 locally. The server could show one group's messages in another conversation and route
@@ -250,26 +250,60 @@ kept next to the MLS snapshot and ignored once the device is re-registered.
 Unit tests (`tests/js/group-pins.test.mjs`) and a browser test where the server
 points a channel at another group of the same member.
 
-Still open: the first pin is trust on first use, so a server could deliver a Welcome
-under the wrong conversation id the first time. Closing that needs the binding inside
-MLS, which needs a core change (not made here, since `core/src/mls.rs` is being changed
-for finding 2):
+Binding inside MLS (`core/src/mls.rs`, `mls.js`, `group-pins.js`, the server's
+`conversation_uid`): the conversation id is allocated by the server in the request that
+carries the founding Commit, so the creating device picks a random 16-byte
+`conversation_uid` instead and creates the group with a group context extension of
+type `0xff0a` (private-use range) holding `0x01 ‖ uid ‖ origin_host`, plus a
+RequiredCapabilities extension that lists `0xff0a`. `origin_host` is the `AMS_HOST` of
+the conversation's server, empty without federation. The server stores the uid (32
+lowercase hex characters, validated, unique among local conversations, not secret),
+returns it in conversation records and with each pending Welcome, and passes it to
+federated peers in the conversation announcement. A device checks the group's binding
+against the record before pinning or using it, also when it joins from a Welcome: a
+record with a uid needs a group bound to that uid and host, and a group bound to
+another conversation is refused with a toast and a locked composer, as for a pin
+conflict. A migration carries the old group's binding into the new group (also on a
+ciphersuite move), the server refuses a migration that would give a conversation
+another uid, and the pin check for a migration requires the new group to be bound to
+the same conversation.
 
-- `create_group_with` would set a group context extension at creation, e.g.
-  `Extension::Unknown(0xff0a, UnknownExtension(bytes))` with
-  `bytes = "ams:group-binding:v1:" ‖ origin_host ‖ ":" ‖ conversation_uid`, through
-  `MlsGroupCreateConfig::builder().with_group_context_extensions(..)`, and list that
-  extension type in the required capabilities. Key packages would have to advertise it
-  in their leaf capabilities, so `key_package` changes too and old packages are
-  replaced.
-- The wasm API would expose the group's extensions (`MlsGroup::extensions()`) after
-  `join_from_welcome`, so the joiner checks the binding against the conversation
-  before pinning. Group context extensions are part of the authenticated GroupContext
-  and change only through a proposal every member sees.
-- The conversation id is allocated by the server in the same request that carries the
-  founding Commit, so the creator cannot know it in advance. The binding would use a
-  client-chosen `conversation_uid` (16 random bytes) that the server stores and returns
-  in the record, plus the origin host for federated conversations.
+Checked against OpenMLS 0.9.2, the proposed design needed three changes. A leaf must
+list every non-default group context extension in its capabilities, or OpenMLS refuses
+to add it or let it join (`WelcomeError::UnsupportedExtensions`); key packages now list
+`0xff0a`, devices replace their published packages once, and the claimer drops a package
+without it when adding to a bound group, with a message saying the device's app is too
+old. Second, OpenMLS accepts a GroupContextExtensions proposal from any member, and it
+replaces the whole list, so a member could drop or rewrite the binding; the core now
+refuses any commit after which the binding differs from the current one, before it is
+merged. Third, the binding is read from the joined group's GroupContext
+(`MlsGroup::extensions()`), and its format is checked strictly.
+
+Downgrade. A binding-capable device always creates bound groups and never falls back to
+an unbound one, even when some invitee's packages lack the extension, since the server
+could replay old packages to force that. The server's remaining lever is to show a
+device an unbound group under a record without a uid: a record without a uid accepts
+only an unbound group, a bound group under it is refused (the server cannot strip a
+binding by dropping the uid), and a uid once pinned for a conversation cannot be dropped
+or changed, nor given to a second conversation. What remains trust on first use is the
+first sighting of an unbound group: the server can deliver the Welcome of an unbound
+group the device has not joined yet (one made before this change, or by a client of an
+older federated server, whose announcements carry no uid) under the record of another
+conversation without a uid, and hide the real one. There is no server-independent way
+to tell a legitimately old record from a relabelled one, so a server "legacy" marker
+would not help, and none is used. Conversations already pinned on a device are not
+affected, and a local unbound conversation can be bound by re-keying it from the
+inspector. A bound group's uid is only as meaningful as the record that carries it: the
+server can still give a bound group's uid to a record with another numeric id and title
+and hide the original, which amounts to renaming the conversation.
+
+Tests: `core/tests/binding.rs` and unit tests in `core/src/mls.rs` (binding present
+after create and join, a Welcome for a group bound to another conversation, migration
+keeps the binding, a commit that changes the binding is refused, packages without the
+extension fit only unbound groups), `tests/js/group-pins.test.mjs`, PHPUnit
+(`ConversationUidTest`, `MlsMigrationTest`, `FederatedConversationTest`), and a browser
+test where the server delivers a group's Welcome under another conversation on first
+contact.
 
 ### 8. Peers could revoke third-party devices everywhere (fixed)
 

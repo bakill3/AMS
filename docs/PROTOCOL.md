@@ -443,6 +443,17 @@ on other servers, the claiming server has already checked the binding against th
 server's log (§9); the browser checks the package against the binding it returns.
 The MLS inspector still runs its own comparison for every leaf.
 
+Every package lists the conversation binding extension (`0xff0a`, below) in its leaf
+capabilities, since OpenMLS refuses to add a leaf, or to let it join, if it does not
+list every non-default group context extension of the group. A device whose stored
+packages predate this (format 2 of the client's package bookkeeping) replaces all of
+them on its next visit. When the group being added to is bound, the claimer also drops
+a package that does not list the extension, with the reason "its app predates
+conversation bindings", so a person whose devices all run older software cannot be
+added to a bound group until one of them signs in with a current version; the add
+fails with that message rather than with an OpenMLS error. Unbound groups accept
+packages with or without it.
+
 **Re-keying.** A group on a suite the policy no longer allows is moved, by whichever
 member sends next, onto a fresh group on the preferred suite through the same request
 that upgrades a v3 conversation (below): a new group id, a founding commit, and a Welcome
@@ -458,6 +469,29 @@ The server allocates the conversation, records `protocol = "mls"` and
 `key_source = "mls:" ‖ group_id` for epoch 1, stores the founding Commit in epoch 0,
 and queues the Welcome for each invited device. Direct conversations are two-member
 groups.
+
+**Conversation binding.** The conversation id is allocated by the server in the same
+request that carries the founding Commit, so the creator cannot bind the group to it.
+Instead the creator picks a random `conversation_uid` (16 bytes, sent as 32 lowercase
+hex characters) and creates the group with two group context extensions:
+RequiredCapabilities listing extension type `0xff0a`, and extension `0xff0a` itself
+(private-use range, RFC 9420 §17.3) with the data
+
+```
+0x01 ‖ conversation_uid (16 bytes) ‖ origin_host (UTF-8, lowercase, may be empty)
+```
+
+where `origin_host` is the `AMS_HOST` of the server the conversation lives on, empty
+on a server without federation. The GroupContext is an input to every epoch's key
+schedule, so all members agree on it, and only a GroupContextExtensions proposal can
+change it. OpenMLS accepts such a proposal from any member; the core refuses any
+commit after which the binding differs from the current one (missing, altered or
+added) and reports it as `refused`, so the device stays on its epoch. The server
+stores the uid with the conversation (`conversations.conversation_uid`, unique among
+local conversations, validated as 32 lowercase hex characters, not secret) and returns
+it in conversation records and with each pending Welcome, together with the record's
+`origin_host`. A device checks a group against the record it is shown under
+(group pins, below) before pinning or using it.
 
 **Envelopes.** An MLS envelope has `version = 4`, `kind` of `message`, `commit` or
 `proposal`, the sender's `device_id`, and `ciphertext` holding one serialised
@@ -551,10 +585,37 @@ record that names a group pinned to another conversation, or moves a pinned
 conversation to another group, is refused: the client drops the group id, locks the
 composer and says why. The only accepted move is a re-keying (`migrate`, below): this
 device holds both groups, the new group's first leaf (its creator) has the credential
-and signature key of a leaf in the old group, and every person with a leaf in the new
-group had one in the old group. A re-keying the device only sees after its creator's
-leaf was removed is refused (fails closed). The first pin is trust on first use; the
-group id is not yet bound to the conversation inside MLS.
+and signature key of a leaf in the old group, every person with a leaf in the new
+group had one in the old group, and the new group is bound (to the old group's binding
+if the old group had one). A re-keying the device only sees after its creator's leaf
+was removed is refused (fails closed).
+
+Before pinning, and on every record, the group's binding must fit the record:
+
+- a record with a `conversation_uid` needs a group bound to that uid, with
+  `origin_host` equal to the record's `origin_host` for a conversation on another
+  server, or to this server's host (or empty) for a local one. A group without a
+  binding, or bound to another conversation, is refused, also on first contact. When
+  the mismatch is found on a Welcome, the group is joined but not pinned, so it can
+  still be used under the record it is bound to;
+- a record without a uid is accepted only with a group that has no binding, and only if
+  this device has not pinned a uid for that conversation. A bound group under a record
+  without a uid is refused, so the server cannot strip the binding by dropping the uid;
+- `origin_host|uid` is pinned to the conversation it was first seen with: one uid is
+  never accepted for two conversations, and a pinned uid cannot be changed or dropped.
+
+Unbound groups are those made before the binding existed, and new ones made by clients
+of federated servers that run older software (their announcements carry no uid). For
+them the first pin is still trust on first use: the server can label a record as one
+without a uid, and a device that joins such a group from a Welcome takes the server's
+word for which conversation it belongs to. A device that already holds the group has it
+pinned to its conversation, so this is limited to the first sighting. A bound group's
+conversation uid is also only as meaningful as the record that carries it: the server
+can still show a group under another numeric id and title if it gives that record the
+group's uid and hides the original record from the device, which amounts to renaming
+the conversation, something the server can do anyway. A local unbound conversation is
+bound by re-keying it (the inspector offers this); the new group takes the uid the
+server stores with the migration.
 
 **Backups.** A user can download the history a browser has opened as a file:
 
@@ -652,12 +713,15 @@ fresh group, adds them all and posts the founding commit:
 
 ```
 POST /api/mls/conversations/{id}/migrate
-  device_id, epoch (the current v3 epoch), group_id, commit, welcome, welcome_to
+  device_id, epoch (the current v3 epoch), group_id, conversation_uid, commit, welcome, welcome_to
 ```
 
 The server refuses with 409 unless the conversation is v3, the epoch is current
 and every member owns at least one device in `welcome_to`; a member without a
-device would otherwise lose the conversation. It then flips `protocol` to `mls`,
+device would otherwise lose the conversation. A malformed `conversation_uid` is refused with
+422, as is one that differs from the uid the conversation already has; a conversation
+without one (from before the binding) takes the uid sent, unless another conversation
+has it (409). The same endpoint re-keys an MLS conversation (above). It then flips `protocol` to `mls`,
 records `v3_epochs = epoch` and opens epoch `epoch + 1` with `key_source
 "mls:<group_id>"`. The commit is stored under the last v3 epoch, like a founding
 commit under epoch 0, so members learn the group from their Welcome and skip it.
@@ -741,8 +805,10 @@ traffic as described above.
   browser builds the group and addresses each Welcome to that key.
 - *Announcing.* The origin stores the conversation and the remote members with the keys
   it verified, then queues `POST /api/federation/conversations` for each member's
-  server with the group id, the member list (addresses and public keys), the first
-  commit and the Welcomes for that server's devices. The mirror creates its row, stores
+  server with the group id, the conversation uid if the creator bound the group, the
+  member list (addresses and public keys), the first commit and the Welcomes for that
+  server's devices. A malformed uid is refused; an announcement without one (an older
+  origin) creates a mirror without a uid. The mirror creates its row, stores
   the Welcomes for its own devices and announces the conversation to them. It records
   the other members unverified and checks their keys against their own logs when a
   local member opens the conversation, at most once a minute per member. A member

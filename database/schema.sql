@@ -415,3 +415,9 @@ CREATE TABLE IF NOT EXISTS attachment_chunks (
     PRIMARY KEY (attachment_id, idx),
     CONSTRAINT fk_attachment_chunks_attachment FOREIGN KEY (attachment_id) REFERENCES attachments (id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- The random id a client picks for a new MLS conversation and binds its group to (see
+-- core/src/mls.rs, BINDING_EXTENSION). Not secret. NULL for conversations created before
+-- it. A mirror keeps the origin's uid; uniqueness is enforced among local conversations.
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS conversation_uid CHAR(32) NULL AFTER origin_id;
+ALTER TABLE conversations ADD KEY IF NOT EXISTS idx_conversations_uid (conversation_uid);

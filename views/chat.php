@@ -2,9 +2,10 @@
 /**
  * @var array<string, mixed> $me
  * @var string $csrf
+ * @var string $host
  */
 ?>
-<div class="app" id="app" data-me="<?= e(json_encode($me, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)) ?>">
+<div class="app" id="app" data-me="<?= e(json_encode($me, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)) ?>" data-host="<?= e($host) ?>">
     <aside class="sidebar" aria-label="Conversations">
         <header class="sidebar-head">
             <a class="brand" href="/chat">

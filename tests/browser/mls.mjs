@@ -640,6 +640,80 @@ await step('a conversation the server points at another of the device\'s groups 
   const problem = await bob.page.evaluate(() => document.querySelector('#composer-input')?.placeholder ?? '');
   if (problem.includes('refused')) throw new Error('the channel is still refused after the true record came back');
 });
+await step('a Welcome the server delivers under another conversation on first contact is refused by its MLS binding', async () => {
+  // Alice starts two groups with Carol. Carol's server hands her the Welcome of the
+  // first one under the second one's conversation id and record, and says that record
+  // runs on the first group: on first contact there is no pin yet, so only the binding
+  // inside the group can tell. The second group's own Welcome is held back.
+  const realName = `Bound ${suffix}`;
+  const decoyName = `Decoy ${suffix}`;
+  const startGroup = async (title) => {
+    await alice.page.click('#new-group');
+    await alice.page.fill('#modal input[placeholder^="Group name"]', title);
+    await alice.page.fill('#modal input[placeholder^="Search people"]', 'carol');
+    await alice.page.waitForSelector('#modal .picker-results .row-sub:text-is("@carol")', { timeout: 15000 });
+    await alice.page.click('#modal .picker-results .row-sub:text-is("@carol")');
+    await alice.page.click('#modal button.btn-primary:has-text("Create encrypted group")');
+    await alice.page.waitForSelector(`#peer-name:text-is("${title}")`, { timeout: 30000 });
+    return alice.page.evaluate(async (t) => (await (await fetch('/api/conversations')).json()).conversations.find((c) => c.title === t), title);
+  };
+  const ids = {};
+  const relabel = async (route) => {
+    const res = await route.fetch();
+    const body = await res.json();
+    if (ids.real && ids.decoy) {
+      body.welcomes = (body.welcomes ?? []).filter((w) => w.conversation_id !== ids.decoy.id).map((w) => (w.conversation_id === ids.real.id
+        ? { ...w, conversation_id: ids.decoy.id, conversation_uid: ids.decoy.conversation_uid, title: ids.decoy.title }
+        : w));
+    } else {
+      body.welcomes = [];
+    }
+    await route.fulfill({ response: res, json: body });
+  };
+  const repoint = async (route) => {
+    const res = await route.fetch();
+    let body;
+    try { body = await res.json(); } catch { return route.fulfill({ response: res }); }
+    for (const c of body.conversations ?? [body.conversation]) if (c && ids.decoy && ids.real && c.id === ids.decoy.id) c.group_id = ids.real.group_id;
+    await route.fulfill({ response: res, json: body });
+  };
+  await carol.page.route('**/api/devices/*/welcomes', relabel);
+  await carol.page.route('**/api/conversations', repoint);
+  await carol.page.route('**/api/conversations/*', repoint);
+  try {
+    ids.decoy = await startGroup(decoyName);
+    ids.real = await startGroup(realName);
+    if (!ids.real.conversation_uid || !ids.decoy.conversation_uid || ids.real.conversation_uid === ids.decoy.conversation_uid) throw new Error('expected two conversation uids ' + JSON.stringify([ids.real.conversation_uid, ids.decoy.conversation_uid]));
+    await carol.page.reload();
+    await carol.page.waitForSelector('.toast:has-text("bound to another conversation")', { timeout: 30000 });
+    await carol.page.click(`#conversation-list .row-name:text-is("${decoyName}")`);
+    await carol.page.waitForSelector(`#peer-name:text-is("${decoyName}")`, { timeout: 15000 });
+    await carol.page.waitForSelector('#composer-input[disabled]', { timeout: 15000 });
+    const pinned = await carol.page.evaluate((gid) => {
+      for (const store of [localStorage, sessionStorage]) for (let i = 0; i < store.length; i++) {
+        const k = store.key(i);
+        if (k.endsWith('.pins')) { const p = JSON.parse(store.getItem(k)); if (gid in p.byGroup) return p.byGroup[gid]; }
+      }
+      return null;
+    }, ids.real.group_id);
+    if (pinned === ids.decoy.id) throw new Error('the relabelled group was pinned to the decoy conversation');
+  } finally {
+    await carol.page.unroute('**/api/devices/*/welcomes', relabel);
+    await carol.page.unroute('**/api/conversations', repoint);
+    await carol.page.unroute('**/api/conversations/*', repoint);
+  }
+  // With the true records back, the group shows under its own conversation and works.
+  await carol.page.reload();
+  await carol.page.waitForSelector(`#conversation-list .row-name:text-is("${realName}")`, { timeout: 30000 });
+  const text = `Only in the bound group ${suffix}`;
+  await alice.page.click(`#conversation-list .row-name:text-is("${realName}")`);
+  await alice.page.fill('#composer-input', text);
+  await alice.page.click('#send-btn');
+  await carol.page.click(`#conversation-list .row-name:text-is("${realName}")`);
+  await carol.page.waitForSelector(`#messages .msg.peer .bubble:has-text("${text}")`, { timeout: 30000 });
+  // Back to the community channel for the step that follows.
+  for (const s of [alice, carol]) await s.page.click(`#conversation-list .row-name:text-is("${channelName}")`);
+});
 await step('leaving a community leaves its channels', async () => {
   await carol.page.click('#communities-btn');
   await carol.page.click(`.drawer .community-row:has-text("${communityName}")`);
