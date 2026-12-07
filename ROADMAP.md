@@ -48,8 +48,9 @@ been independently audited.
 - Large files up to 2 GB in MLS conversations: sealed 1 MiB chunks bound to their
   position, uploads that resume after a reload or a dropped connection, and
   downloads decrypted chunk by chunk.
-- Encrypted backup files of MLS history, sealed to the account key and signed by
-  it, restorable after account recovery on a new device.
+- Encrypted backup files of MLS history, sealed with HPKE and the X-Wing hybrid KEM to
+  a key derived from the account identity and signed by it, restorable after account
+  recovery on a new device. History handed to a new device uses the same seal.
 - Shared documents: plain text edited by several members at once, merged with an
   RGA CRDT in each browser, every edit an end-to-end encrypted message.
 - Chat folders: built-in views plus custom folders, encrypted in the browser and

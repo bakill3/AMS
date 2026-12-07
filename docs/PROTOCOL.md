@@ -499,23 +499,49 @@ new device with a normal Add commit, then hands over the plaintexts it has opene
 that group through `POST /api/devices/{device}/sync`:
 
 ```
-blob = crypto_box_seal(sig₆₄ ‖ json, account X25519 key)
-sig  = Ed25519("ams:device-sync:v2:" ‖ json, account signing key)
-json = {v: 2, id: 16 random bytes in hex, from: {row, device_id}, to: {row, device_id},
+blob = pq_seal(purpose 1, sig₆₄ ‖ json)
+sig  = Ed25519("ams:device-sync:v3:" ‖ json, account signing key)
+json = {v: 3, id: 16 random bytes in hex, from: {row, device_id}, to: {row, device_id},
         conversation_id, created, messages: {message_id: {p: payload, s: sender}}}
 ```
 
-A sealed box alone does not say who made it, and the server holds the account's
-public box key, so the JSON is signed the way backups are. The server routes the blob
-and deletes it once the recipient fetches it; it cannot open it. The receiving device
-opens it with its identity key and applies it only if the signature verifies under
-the account's own signing key (the key the transparency audit compares with the log),
-`to` names this device, and `conversation_id` and `from.row` match what the server
-says it is delivering. Applying is insert-only: a message the device already keeps is
-never replaced, expired entries are skipped and a blob `id` is applied once. Blobs from
-clients before this format (the bare sealed JSON) cannot be told apart from forgeries
-and are ignored. A device fetches pending Welcomes and sync blobs as soon as its event
-stream opens, so nothing published before it connected is lost.
+`pq_seal` is the account's own post-quantum seal (`core/src/pq_seal.rs`, wrapped by
+`pq-seal.js`): HPKE (RFC 9180) base mode with the X-Wing KEM
+(draft-connolly-cfrg-xwing-kem-06, ML-KEM-768 + X25519, KEM id 0x647A), HKDF-SHA256 and
+ChaCha20-Poly1305, as implemented by `openmls_rust_crypto` 0.6 / `hpke-rs` 0.7:
+
+```
+pq_seal(purpose, m) = "AMS-PQ" ‖ 0x01 ‖ purpose ‖ enc₁₁₂₀ ‖ HPKE.Seal(pk, info, "", m)
+info = "ams:pq-seal:" ‖ the 8 header bytes
+(pk, sk) = DeriveKeyPair(BLAKE2b-256("ams:pq-seal:v1:" ‖ identity sign secret))
+```
+
+Every device of the account derives the same key pair from the identity secret it
+unwrapped at sign-in, so the public key is never sent or published and needs no
+binding: only holders of the account identity secret can seal to it or open it. The
+purpose byte (1 history, 2 backup) and the version are in `info`, so a blob cannot be
+reused as the other kind or relabelled.
+
+A seal alone does not say who made it, so the JSON is signed the way backups are. The
+server routes the blob and deletes it once the recipient fetches it; it cannot open it.
+The receiving device opens it and applies it only if the signature verifies under the
+account's own signing key (the key the transparency audit compares with the log), `to`
+names this device, and `conversation_id` and `from.row` match what the server says it
+is delivering. Applying is insert-only: a message the device already keeps is never
+replaced, expired entries are skipped and a blob `id` is applied once.
+
+Older clients wrote version 2: `crypto_box_seal(sig₆₄ ‖ json, account X25519 key)` with
+the label `ams:device-sync:v2:` and `v: 2`. A blob that starts with the `AMS-PQ` header
+is opened only with `pq_seal` and must hold a v3 body under the v3 label; a blob
+without the header is read only while classical blobs are allowed and must hold a v2
+body under the v2 label. Whether they are allowed is the server's `CLASSICAL_SEALS`
+(`allow` by default), returned as `classical_seals` with `GET
+/api/devices/{device}/sync`; with `refuse` the server answers 422 to a history blob
+without the header and drops queued ones instead of handing them out, and a browser
+that has seen `refuse` keeps refusing. Blobs from before signing (the bare sealed JSON)
+cannot be told apart from forgeries and are ignored. A device fetches pending Welcomes
+and sync blobs as soon as its event stream opens, so nothing published before it
+connected is lost.
 
 **Group pins.** The group id in a conversation record comes from the server. Each
 device pins the first group it holds for a conversation, in both directions, in the
@@ -533,20 +559,24 @@ group id is not yet bound to the conversation inside MLS.
 **Backups.** A user can download the history a browser has opened as a file:
 
 ```
-file = "AMS-BACKUP-1\n" ‖ crypto_box_seal(sig₆₄ ‖ gzip(json), account X25519 key)
-sig  = Ed25519("ams:backup:v1:" ‖ gzip(json), account signing key)
+file = "AMS-BACKUP-2\n" ‖ pq_seal(purpose 2, sig₆₄ ‖ gzip(json))
+sig  = Ed25519("ams:backup:v2:" ‖ gzip(json), account signing key)
 ```
 
-`json` holds the username and, per message id, the conversation, payload and
-sender. The seal keeps the file unreadable without the account key. A sealed box does
-not authenticate its sender, so restore also checks the signature: a file not signed
-by this account is refused, and nobody can plant forged history. Restoring puts the
-messages back into the kept history (under the device's own snapshot key) for MLS
-conversations the account is still in, skipping messages that have expired. The file
-never goes to the server. Because the account key survives account recovery, a user
-who loses every device recovers the account with a recovery code and restores the
-file. Backups do not include scheduled messages, which stay in the browser that
-queued them.
+`json` holds `v: 2`, the username and, per message id, the conversation, payload and
+sender. The seal keeps the file unreadable without the account identity secret, also to
+someone who can break X25519. A seal does not authenticate its sender, so restore also
+checks the signature: a file not signed by this account is refused, and nobody can
+plant forged history. Files written before this format (`"AMS-BACKUP-1\n" ‖
+crypto_box_seal(sig₆₄ ‖ gzip(json), account X25519 key)`, label `ams:backup:v1:`,
+`v: 1`) still restore. The first line selects the only way the file is opened: a
+version 2 line over a body without the `AMS-PQ` header is refused, and the signature
+label and `v` must match the line. Restoring puts the messages back into the kept
+history (under the device's own snapshot key) for MLS conversations the account is
+still in, skipping messages that have expired. The file never goes to the server.
+Because the account identity survives account recovery, a user who loses every device
+recovers the account with a recovery code and restores the file. Backups do not include
+scheduled messages, which stay in the browser that queued them.
 
 **Sealed sender.** An application message in an MLS group is posted without a
 session: no cookie, no CSRF token, no `device_id`. The row the server stores has
@@ -929,10 +959,13 @@ settings, and it is offered only when the server has the models installed.
   keys per epoch, and an identity key compromise exposes the epoch keys sealed to it.
   New conversations use MLS when every participant has a device with key packages;
   older ones stay on v3 until they are recreated.
-- **Post-quantum only for MLS key establishment.** New MLS groups use the hybrid
-  X-Wing KEM (ML-KEM-768 + X25519) from draft-ietf-mls-pq-ciphersuites, through
-  OpenMLS. Signatures are still Ed25519, v3 conversations seal epoch keys with X25519
-  only, history sync between an account's devices and backup files are sealed to the
+- **Post-quantum only for key establishment, and only in MLS, history sync and
+  backups.** New MLS groups use the hybrid X-Wing KEM (ML-KEM-768 + X25519) from
+  draft-ietf-mls-pq-ciphersuites, through OpenMLS; history-sync blobs and new backup
+  files use HPKE with X-Wing to a key derived from the identity secret (§8).
+  Signatures are still Ed25519, v3 conversations seal epoch keys with X25519
+  only, history-sync blobs and backup files made before the post-quantum seal (and
+  v2 blobs older clients still send while `CLASSICAL_SEALS=allow`) are sealed to the
   account X25519 key ([POST-QUANTUM.md](POST-QUANTUM.md)), and a group stays on its suite until a member re-keys it (§8). The draft's
   ciphersuite number may change before it is an RFC. Post-quantum *authentication*
   (ML-DSA credentials) is deliberately not attempted yet; [PQ-AUTH.md](PQ-AUTH.md)

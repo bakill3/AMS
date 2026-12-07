@@ -6,11 +6,13 @@
 //! primitive to use for what, and gives every client the same API whether it runs
 //! as WebAssembly in a browser or natively inside a desktop or mobile app.
 //!
-//! The `olm` and `mls` modules are plain Rust. `wasm` is the JavaScript face of
-//! them and only exists on wasm32.
+//! The `olm` and `mls` modules are plain Rust. `pq_seal` is the account's own
+//! post-quantum seal (HPKE with X-Wing) for history sync and backups. `wasm` is the
+//! JavaScript face of them and only exists on wasm32.
 
 pub mod mls;
 pub mod olm;
+pub mod pq_seal;
 
 #[cfg(target_arch = "wasm32")]
 pub mod wasm;
@@ -23,6 +25,8 @@ pub enum Error {
     Mls(String),
     #[error("bad input: {0}")]
     Input(String),
+    #[error("seal: {0}")]
+    Seal(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

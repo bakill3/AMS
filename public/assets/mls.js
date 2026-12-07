@@ -11,6 +11,7 @@ import * as C from './crypto.js';
 import * as Relay from './relay.js';
 import { api } from './api.js';
 import { audit } from './transparency.js';
+import * as PqSeal from './pq-seal.js';
 
 const MIN_KEY_PACKAGES = 10;
 
@@ -22,6 +23,7 @@ let store = null;       // localStorage for the owning tab, sessionStorage other
 let keys = null;        // {snapshot, device} storage keys, per account
 let policy = null;      // {allowed, preferred, deprecated, version, problem?} as last verified
 const POLICY_KEY = 'ams.mls.policy';
+const SEALS_KEY = 'ams.mls.classical-seals';
 
 export const available = () => client !== null;
 export const deviceInfo = () => device;
@@ -37,6 +39,7 @@ async function loadCore() {
   if (!pinned?.startsWith('sha384-')) throw new Error('This page does not pin the MLS core, so it was not loaded.');
   await mod.default({ module_or_path: fetch(new URL('./core/ams_core_bg.wasm', import.meta.url), { integrity: pinned }) });
   core = mod;
+  PqSeal.use(core);
   return core;
 }
 
@@ -453,11 +456,21 @@ export async function pushHistory(c, toRow, sealedB64) {
   await api(`/api/devices/${device.device_id}/sync`, { method: 'POST', body: { to_device: toRow, conversation_id: c.id, blob: sealedB64 } });
 }
 
-/** Sealed history blobs waiting for this device. Each comes once. */
+/**
+ * Sealed history blobs waiting for this device (each comes once), and whether blobs
+ * sealed with X25519 only may still be read. That follows the server's CLASSICAL_SEALS
+ * and only ever tightens: once this browser has seen "refuse" it keeps refusing, the way
+ * it never goes back to an older ciphersuite policy. Resolves to {items, classical}.
+ */
 export async function pullSync() {
-  if (!client) return [];
-  const { sync } = await api(`/api/devices/${device.device_id}/sync`);
-  return sync;
+  if (!client) return { items: [], classical: false };
+  const { sync, classical_seals: seals } = await api(`/api/devices/${device.device_id}/sync`);
+  let refused = false;
+  try {
+    if (seals !== 'allow') localStorage.setItem(SEALS_KEY, 'refuse');
+    refused = localStorage.getItem(SEALS_KEY) === 'refuse';
+  } catch { refused = seals !== 'allow'; }
+  return { items: sync, classical: seals === 'allow' && !refused };
 }
 
 /** Every plaintext this device kept for a conversation, keyed by message id. */

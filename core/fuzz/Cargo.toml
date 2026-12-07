@@ -46,3 +46,10 @@ path = "fuzz_targets/stored_state.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "pq_seal"
+path = "fuzz_targets/pq_seal.rs"
+test = false
+doc = false
+bench = false

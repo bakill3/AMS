@@ -33,8 +33,8 @@ one that verifies against today's public key.
 | Counting what still uses v3 (`php bin/ams protocol:stats`) | CLI | Done (this change) |
 | Transparency log Merkle proofs | SHA-256 hashes | Not affected by known quantum attacks |
 | Identity wrapping (password, recovery code, passkey PRF) | Symmetric (Argon2id / BLAKE2b, AEAD) | Not affected beyond Grover; no action |
-| History handed to a new device of the same account | `crypto_box_seal` to the account X25519 key, via the server | Gap. Deferred, plan below |
-| Backup files | `crypto_box_seal` to the account X25519 key | Gap. Deferred, plan below |
+| History handed to a new device of the same account | HPKE with X-Wing (ML-KEM-768 + X25519) to a key derived from the identity secret; v2 X25519 blobs from older clients read unless `CLASSICAL_SEALS=refuse` | Done for new blobs (this change); blobs sent before stay classical |
+| Backup files | Version 2: HPKE with X-Wing, same key derivation; version 1 (X25519) files still restore | Done for new files (this change); existing v1 files stay classical |
 | v3 conversations | X25519 sealed epoch keys | Being retired, plan below |
 | Call media (WebRTC DTLS-SRTP) | Whatever the browser negotiates; usually classical | Deferred, depends on browsers |
 | TLS to the server and between servers | Whatever the TLS terminator negotiates | Operator configuration, implementable now |
@@ -42,7 +42,7 @@ one that verifies against today's public key.
 | MLS credentials and device bindings | Ed25519 | Deferred (PQ-AUTH.md) |
 | Transparency log heads, witness cosignatures | Ed25519 | Deferred, highest priority among signatures |
 | Federation request and document signatures | Ed25519 | Deferred, low urgency |
-| Backup signature | Ed25519 | Deferred, fix together with the backup format |
+| Backup and history-sync signatures | Ed25519 | Deferred (section 3) |
 | Release signing | Sigstore (upstream) | Upstream, nothing to do in this repo |
 | Signed randomness | random.org RSA-4096 | No PQ work needed, see below |
 | Olm / Megolm in `core/src/olm.rs` | Classical, compiled into the wasm core, no JavaScript caller | Implementable now: remove |
@@ -80,58 +80,170 @@ so the DTLS fingerprints a browser checks are protected by the group.
 These matter more than anything on the signature side, because the exposure is
 happening now.
 
-### 2.1 History sync to a new device
+### 2.1 History sync, and the hybrid seal it shares with backups
+
+History handed to a new device and backup files have one thing in common: the sender
+and the recipient are the same account. As of this change both are sealed with one
+primitive in the Rust core, `core/src/pq_seal.rs`, exposed to the browser through the
+existing wasm module (`pqPublicKey`, `pqSeal`, `pqOpen`, `pqVersion`) and wrapped by
+`public/assets/pq-seal.js`.
+
+**Construction.** HPKE (RFC 9180) in base mode, single shot, with
+
+- KEM: X-Wing as specified in draft-connolly-cfrg-xwing-kem-06 (ML-KEM-768 combined
+  with X25519), HPKE KEM id 0x647A,
+- KDF: HKDF-SHA256 (0x0001),
+- AEAD: ChaCha20-Poly1305 (0x0003).
+
+The implementation is the one the MLS hybrid ciphersuite already runs on:
+`openmls_rust_crypto` 0.6.0 (its `OpenMlsCrypto::hpke_seal` / `hpke_open`) over
+`hpke-rs` 0.7.0, `hpke-rs-rust-crypto` 0.7.0 and the RustCrypto `x-wing` 0.1.1 and
+`ml-kem` 0.3.4 crates, all already in `core/Cargo.lock`. No dependency was added and
+no new primitive was written: the module fixes the parameters and a versioned wire
+format, nothing else. libsodium's `crypto_kem_*` (option 2 of the earlier plan) is not
+used because the vendored libsodium.js does not expose it.
+
+**Wire format, version 1:**
+
+```
+sealed = "AMS-PQ" ‖ version (0x01) ‖ purpose (0x01 history, 0x02 backup)
+         ‖ enc (1120 bytes: ML-KEM-768 ciphertext ‖ X25519 ephemeral key)
+         ‖ AEAD ciphertext (plaintext length + 16)
+info   = "ams:pq-seal:" ‖ the 8 header bytes
+```
+
+The header is bound into the HPKE key schedule through `info`, so an object whose
+version or purpose byte is changed does not open, and a history blob cannot be opened
+as a backup or the other way round. The reader asks for exactly one version and one
+purpose. Every other byte is covered by the KEM (enc) or the AEAD tag.
+
+**Where the recipient key comes from, and why it needs no new binding.** The X-Wing
+key pair is HPKE `DeriveKeyPair(ikm)` (for X-Wing in hpke-rs 0.7:
+`GenerateKeyPairDerand(SHAKE256(ikm, 32))`), with
+
+```
+ikm = BLAKE2b-256("ams:pq-seal:v1:" ‖ identity sign secret)
+```
+
+where the identity sign secret is libsodium's 64-byte Ed25519 secret key (32-byte seed
+‖ public key). This is the same pattern the client already uses for the MLS snapshot
+key (`ams:mls-snapshot:v1:`) and upload keys (`ams:uploads:v1:`). Every device of the
+account holds that secret (it is unwrapped at sign-in from the password, recovery code
+or passkey wraps, all symmetric), so the sealing device derives the recipient public
+key itself. The public key is never sent, stored or published, so there is no key for
+the server to substitute and nothing to sign or put in the transparency log: the
+"recipient" is whoever holds the account identity secret, which is exactly the set of
+parties that could already read the account's history. This only works because sender
+and recipient are the same account; sealing to someone else would need a published,
+authenticated X-Wing key (see "Not done" below).
+
+The X25519 box secret is deliberately not used as the input. Shor's algorithm recovers
+it from the published box public key. From the published Ed25519 public key it
+recovers the signing scalar, which is the clamped first half of SHA-512(seed), not the
+seed, so the input above stays out of reach unless SHA-512 or BLAKE2b is inverted.
+
+**Tests.** `core/tests/pq_seal.rs` (property tests: round trip, wrong key, wrong
+purpose, any changed byte, truncation and extension, unknown versions, a classical
+body behind the hybrid header; plus a stored object and public key that must keep
+opening and deriving after dependency upgrades) and unit tests in `pq_seal.rs`.
+
+**Upgrade risk.** X-Wing is still an Internet-Draft, and OpenMLS 0.10 changed its
+post-quantum KEM encodings to follow draft-ietf-hpke-pq (section 1). A backup can be kept
+for years, so version 1 must keep opening after any dependency upgrade. The stored
+object and public key in `core/tests/pq_seal_vector.hex` and `pq_seal_public.hex` make
+`cargo test` fail if an upgrade changes key derivation, encapsulation or the key
+schedule. If that happens, the old behaviour has to stay available for reading
+version 1 and the new one gets version 2; the header already carries the version.
+
+#### History sync to a new device
 
 When a device of mine registers, an open session adds it to each MLS group and then
-hands over the plaintexts it has read, sealed with `crypto_box_seal` to the account's
-X25519 key, through `POST /api/devices/{device}/sync` (`welcomeOwnDevice` in
-`public/assets/app.js`, PROTOCOL.md "My other devices"). The account box public key
-is public (it is in the transparency log), and the server stores the blob until the
-new device fetches it. A server operator, or anyone who copies the database or the
-blob in transit, can keep it and open it with a quantum computer later. That would
-expose MLS history that the hybrid suite otherwise protects.
+hands over the plaintexts it has read through `POST /api/devices/{device}/sync`
+(`welcomeOwnDevice` in `public/assets/app.js`, `public/assets/device-sync.js`,
+PROTOCOL.md "My other devices").
 
-Fix options, in order of preference:
+**Done.** Every current client writes version 3 blobs: the signed JSON is sealed with
+the hybrid seal (purpose 1) and signed under the label `ams:device-sync:v3:`. There is
+no classical fallback; if the core is not loaded, nothing is sealed. A server
+operator, or anyone who copies the database or a blob in transit, now needs to break
+ML-KEM-768 as well as X25519 to read a new blob.
 
-1. Carry the history inside MLS. The new device is already a member of the group by
-   the time the history is sent, but sending it as a group message would show it to
-   every member, including people who joined after those messages. Send it instead
-   in a group that contains only the account's own devices ("self group"), created
-   with the same hybrid suite and the same device bindings. No new primitive, no new
-   key type in the log. It needs core and `mls.js` work and a self-group lifecycle
-   (devices added and revoked), so it is a design change, not a patch.
-2. Seal with X-Wing instead of X25519. libsodium 1.0.22 (April 2026) has
-   `crypto_kem_*` with X-Wing as the default, but the vendored libsodium.js build in
-   `public/assets/vendor` exposes no `crypto_kem_*` function, and an X-Wing seal
-   would also need a new per-account KEM public key in the transparency log plus a
-   symmetric layer on top of the KEM output. HPKE with X-Wing is available in the
-   core through `hpke-rs` 0.7, but OpenMLS 0.10 just changed those KEM encodings
-   (draft-ietf-hpke-pq), so its wire format is still moving.
+**Compatibility and downgrade.** Version 2 blobs (`crypto_box_seal` to the account
+X25519 key, label `ams:device-sync:v2:`) can only come from a tab still running an
+older client. The rules:
 
-Status: deferred. Not implementable safely as a small change; option 1 is the
-recommended design. Until then, PROTOCOL.md and SECURITY.md should say that history
-sync is protected by X25519 only.
+- A blob that starts with the hybrid header is opened only with the hybrid seal and
+  must carry a `v: 3` body signed under the v3 label. A classical box with the header
+  put in front is refused, also where classical blobs are allowed.
+- A blob without the header is read only while classical blobs are allowed, and must
+  carry a `v: 2` body signed under the v2 label. Each label names its seal, so a body
+  cannot be moved from one seal to the other.
+- `CLASSICAL_SEALS` (server, default `allow`, the V3_CONVERSATIONS pattern,
+  `src/Mls/SealPolicy.php`): `refuse` makes `POST .../sync` reject (422) any history
+  blob without the hybrid history header, drops queued classical blobs at fetch
+  instead of handing them out, and tells the browser in the `GET .../sync` reply.
+  Once a browser has seen `refuse` it keeps refusing classical blobs even if the
+  server later says `allow` (the way it never accepts an older ciphersuite policy).
+
+What the policy does and does not protect. The confidentiality of a new blob does not
+depend on it: the sender always seals with the hybrid seal. Accepting a v2 blob is a
+question of integrity: a quantum attacker who can forge the account's Ed25519
+signature could make a v2 blob, and the browser would apply it (insert-only, never
+replacing kept history) where classical is still allowed. That is the same Ed25519
+dependency every signature in AMS has today (section 3). The server is trusted to
+publish the policy, as it is for the ciphersuite policy floor beyond what the browser
+hard-codes; the sticky rule stops it from loosening the policy later.
+
+**Not done.** Version 2 blobs already delivered or still stored stay classical: a
+copy taken before this change can be opened by a future quantum computer. The server
+deletes a blob when the recipient fetches it, so the exposure is copies made in that
+window. The signature inside the blob is still Ed25519.
 
 ### 2.2 Backup files
 
-`public/assets/backup.js` writes `"AMS-BACKUP-1\n" || crypto_box_seal(sig || gzip(json),
-account X25519 key)`. A backup is a long-lived file the user keeps, often in cloud
-storage. Anyone who gets a copy can open it with a quantum computer later, since the
-recipient key is public.
+**Done.** New backups are version 2:
 
-Fix: a version 2 backup format encrypted with XChaCha20-Poly1305 under a symmetric
-key. The simplest choice is a key derived from the account's secret identity key with
-`crypto_kdf_derive_from_key` and a backup label: the identity key is itself only ever
-stored under symmetric wraps (password via Argon2id, recovery code, passkey PRF), so
-the existing "recover the account, then restore the file" flow keeps working and no
-X25519 step remains. A user-chosen passphrase (`crypto_pwhash`) is the alternative.
-Symmetric encryption with a 256-bit key is not practically affected by known quantum
-attacks. Version 1 files stay restorable. The
-Ed25519 signature inside the backup (it proves the file was made by this account)
-can stay as it is for now; see section 3.
+```
+file = "AMS-BACKUP-2\n" ‖ hybrid seal(purpose 2, sig₆₄ ‖ gzip(json))
+sig  = Ed25519("ams:backup:v2:" ‖ gzip(json), account signing key), json.v = 2
+```
 
-Status: deferred to a separate change (new file format and UI). Implementable with
-libsodium today; nothing in it needs a new primitive.
+The key is derived from the identity secret as in 2.1, so the restore flow is
+unchanged: someone who loses every device recovers the account with a recovery code
+and restores the file. Breaking X25519 alone no longer opens a new backup.
+
+**Compatibility and downgrade.** Version 1 files (`"AMS-BACKUP-1\n" ‖
+crypto_box_seal(...)`, label `ams:backup:v1:`) still restore. The first line selects
+exactly one way to open the file; a `AMS-BACKUP-2` file whose body does not start with
+the hybrid header is refused before anything is opened, a version 2 body behind a
+`AMS-BACKUP-1` line does not open, and the signature label and the JSON `v` must both
+match the first line. Version 1 restore is not tied to `CLASSICAL_SEALS`: a backup is
+the user's own file, possibly the only copy of their history, and a fresh browser
+restoring after account recovery has not seen the server policy yet. A quantum
+attacker who forges the account's Ed25519 signature could make a v1 file the user
+would accept; doing so needs both a quantum computer and the user restoring a file the
+attacker gave them.
+
+**Not done.** Existing version 1 files are still sealed to the X25519 key; users who
+want them protected should make a new backup and delete the old files. The app does
+not prompt for that. The Ed25519 signature inside the backup is unchanged (section 3).
+A user-chosen backup passphrase was not added.
+
+#### Not done: sealing to another account
+
+The construction above is safe without a new binding only because it seals to
+oneself. Anything that seals to *another* account or to a specific device with a
+long-term key (an X-Wing equivalent of the account box key) would need a new public
+key bound the way existing keys are: signed by the account identity key and recorded
+in the transparency log, with the browser checking it like device bindings. Nothing
+in AMS needs that today (MLS covers messages between people), so no such key exists
+and none was added. The privacy relay envelope and v3 conversations remain the
+X25519 uses of that kind (table above, section 5).
+
+The earlier preferred option for history, a "self group" in MLS containing only the
+account's own devices, remains a valid later design: it would give history forward
+secrecy and per-device revocation (the seal above cannot exclude a revoked device that
+kept the identity secret, but neither could the X25519 seal it replaces).
 
 ### 2.3 Legacy v3 conversations
 
@@ -205,7 +317,9 @@ Status: operator configuration, implementable now, no code change.
 `public/assets/relay.js` seals the request path and a reply key to the relay gate's
 X25519 key. The body inside is an MLS ciphertext already, so a future decryption
 reveals which endpoint was called through the relay, not message content. Low
-priority; it would follow whichever KEM the history sync ends up using.
+priority. Moving it to X-Wing would need a published X-Wing key for the relay gate,
+authenticated like the gate's current key; the hybrid seal in 2.1 is for sealing to
+oneself only.
 
 ## 3. Signatures, per component
 
@@ -246,7 +360,7 @@ Common facts for all rows (details and citations in [PQ-AUTH.md](PQ-AUTH.md)):
 | Transparency log heads | Long: a client that pins a head trusts the history behind it | Highest among signatures | Dual-sign heads (Ed25519 + ML-DSA-44). C2SP updated its tlog signature spec to allow ML-DSA, and TrustFabric's staging witnesses return ML-DSA-44 cosignatures ([transparency.dev blog](https://blog.transparency.dev/trustfabric-and-post-quantum)) | No: server-side signing needs the FFI path to `ams-core` and an audited `ml-dsa` |
 | Witness cosignatures | As log heads | Highest among signatures | Same as log heads; follow C2SP tlog-cosignature if AMS moves to that format | No, same reason |
 | Federation documents and request signatures | Seconds to minutes; checked on receipt, over TLS | Low | Dual signatures once both servers have the FFI verifier | No |
-| Backup signature (proves the file came from this account) | As long as the file is kept | Medium | Fix with the backup v2 format (section 2.2); an ML-DSA signature needs the account PQ key above | No |
+| Backup signature (proves the file came from this account) | As long as the file is kept | Medium | The version 2 format (section 2.2) changed the seal, not the signature: still Ed25519. A forged file must also be sealed, which for version 2 needs the identity secret; version 1 files are still accepted, so a quantum forger could make one. An ML-DSA signature needs the account PQ key above | No |
 | Release signing (Sigstore, `.github/workflows/release.yml`) | As long as a release is verified | Upstream | Sigstore added ML-DSA to its protobuf specs; Fulcio, Rekor and the public instance wait for vetted ML-DSA in Go's `crypto` ([Sigstore blog](https://blog.sigstore.dev/post-quantum-2025/)) | Nothing to do here until upstream ships |
 
 Why log heads come first among signatures: the Merkle tree, inclusion proofs and
@@ -371,19 +485,19 @@ every new conversation gets hybrid key establishment.
    server-side history loses it for any device that has not opened it, so this needs
    an explicit user action.
 
-Removing the v3 protocol does not remove X25519 sealing from AMS: history sync and
-backups also use the account X25519 key (section 2). Those have to be fixed on their
-own.
+Removing the v3 protocol does not remove every X25519 seal from AMS: the privacy relay
+envelope still uses one (metadata only), and history-sync blobs and backup files
+written before the hybrid seal (sections 2.1, 2.2) stay classical.
 
 ## 6. Recommended order
 
 1. Operators: terminate TLS with X25519MLKEM768 (section 2.5). Configuration only.
 2. Deploy this change; measure with `protocol:stats`; set `V3_CONVERSATIONS=no-new`.
-3. History sync and backups off X25519 (sections 2.1, 2.2). These are live
-   harvest-now-decrypt-later exposures of MLS history. Backups: symmetric v2 format
-   with libsodium. History sync: a self group in MLS, or a symmetric key derived from
-   the account identity secret (every device of the account holds it), using libsodium
-   only. Either needs browser tests run against the full stack.
+3. History sync and backups off X25519 (sections 2.1, 2.2): done for new objects in
+   this change (HPKE with X-Wing to a key derived from the identity secret). Left:
+   set `CLASSICAL_SEALS=refuse` once no older client is in use; prompt users to
+   replace version 1 backup files; consider a self group in MLS for history (forward
+   secrecy, revocation).
 4. Client nudge or automatic upgrade of v3 conversations (section 5, step 2), then
    `no-new` by default, then `read-only`.
 5. Remove the unused Olm/Megolm exports from the wasm core (smaller attack surface and
@@ -404,10 +518,14 @@ Checked between 2026-12-04 and 2026-12-05 unless dated otherwise.
 
 - draft-ietf-mls-pq-ciphersuites-08 and its datatracker status:
   https://datatracker.ietf.org/doc/draft-ietf-mls-pq-ciphersuites/
+- HPKE: RFC 9180, https://www.rfc-editor.org/rfc/rfc9180 . X-Wing:
+  draft-connolly-cfrg-xwing-kem-06 (the version `x-wing` 0.1.1 and hpke-rs 0.7 implement),
+  https://datatracker.ietf.org/doc/html/draft-connolly-cfrg-xwing-kem-06
 - OpenMLS changelog (0.9.0 2026-08-25, 0.10.0 2026-11-23):
   https://github.com/openmls/openmls/blob/main/CHANGELOG.md
 - Crate versions in use: `core/Cargo.lock` (openmls 0.9.2, openmls_rust_crypto 0.6.0,
   openmls_traits 0.6.0, x-wing 0.1.1, ml-kem 0.3.4, ml-dsa 0.1.2, hpke-rs 0.7.0,
+  hpke-rs-crypto 0.7.0, hpke-rs-rust-crypto 0.7.0, libcrux-sha3 0.0.10,
   libcrux-ml-kem 0.0.10, vodozemac 0.12.0)
 - RustCrypto ml-dsa: https://docs.rs/ml-dsa/ ; CVE-2026-24850:
   https://nvd.nist.gov/vuln/detail/CVE-2026-24850

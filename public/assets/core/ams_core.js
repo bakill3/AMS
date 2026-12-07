@@ -1029,6 +1029,93 @@ export function ciphersuiteName() {
 }
 
 /**
+ * Open a version 1 object for `purpose` with the key pair derived from `ikm`; throws otherwise.
+ * @param {Uint8Array | number[]} ikm
+ * @param {number} purpose
+ * @param {Uint8Array | number[]} sealed
+ * @returns {Uint8Array}
+ */
+export function pqOpen(ikm, purpose, sealed) {
+    const val3 = +purpose;
+    let ptr0, len0, ptr1, len1;
+    try {
+        ptr0 = passArray8ToWasm0(ikm, wasm.__wbindgen_malloc);
+        len0 = WASM_VECTOR_LEN;
+        ptr1 = passArray8ToWasm0(sealed, wasm.__wbindgen_malloc);
+        len1 = WASM_VECTOR_LEN;
+    } catch (e) {
+        if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+        if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+        throw e;
+    }
+    const ret = wasm.pqOpen(ptr0, len0, val3, ptr1, len1);
+    if (ret[3]) {
+        throw takeFromExternrefTable0(ret[2]);
+    }
+    var v4 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+    wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+    return v4;
+}
+
+/**
+ * X-Wing public key for 32 bytes of key material (see `pq_seal`).
+ * @param {Uint8Array | number[]} ikm
+ * @returns {Uint8Array}
+ */
+export function pqPublicKey(ikm) {
+    const ptr0 = passArray8ToWasm0(ikm, wasm.__wbindgen_malloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.pqPublicKey(ptr0, len0);
+    if (ret[3]) {
+        throw takeFromExternrefTable0(ret[2]);
+    }
+    var v2 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+    wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+    return v2;
+}
+
+/**
+ * HPKE (X-Wing, HKDF-SHA256, ChaCha20-Poly1305) seal for one purpose (1 history, 2 backup).
+ * @param {Uint8Array | number[]} public_key
+ * @param {number} purpose
+ * @param {Uint8Array | number[]} plaintext
+ * @returns {Uint8Array}
+ */
+export function pqSeal(public_key, purpose, plaintext) {
+    const val3 = +purpose;
+    let ptr0, len0, ptr1, len1;
+    try {
+        ptr0 = passArray8ToWasm0(public_key, wasm.__wbindgen_malloc);
+        len0 = WASM_VECTOR_LEN;
+        ptr1 = passArray8ToWasm0(plaintext, wasm.__wbindgen_malloc);
+        len1 = WASM_VECTOR_LEN;
+    } catch (e) {
+        if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+        if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+        throw e;
+    }
+    const ret = wasm.pqSeal(ptr0, len0, val3, ptr1, len1);
+    if (ret[3]) {
+        throw takeFromExternrefTable0(ret[2]);
+    }
+    var v4 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+    wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+    return v4;
+}
+
+/**
+ * The seal version an object claims (0 when it carries no post-quantum header).
+ * @param {Uint8Array | number[]} sealed
+ * @returns {number}
+ */
+export function pqVersion(sealed) {
+    const ptr0 = passArray8ToWasm0(sealed, wasm.__wbindgen_malloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.pqVersion(ptr0, len0);
+    return ret;
+}
+
+/**
  * Ciphersuites this build can create groups for, most preferred first.
  * @returns {string[]}
  */

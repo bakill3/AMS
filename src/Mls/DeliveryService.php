@@ -49,6 +49,7 @@ final class DeliveryService
         private readonly ?CommunityService $communities = null,
         private readonly ?KeyPackageThrottle $claims = null,
         private readonly ?RateLimiter $limiter = null,
+        private readonly SealPolicy $seals = SealPolicy::Allow,
     ) {
     }
 
@@ -707,8 +708,9 @@ final class DeliveryService
 
     /**
      * Encrypted history from one of my devices to another. The blob is sealed in the
-     * browser to the account's X25519 key; the server checks only that both devices
-     * are mine and that I am in the conversation.
+     * browser with the hybrid post-quantum seal (older clients: to the account's X25519
+     * key only, which CLASSICAL_SEALS=refuse turns away). The server checks that both
+     * devices are mine, that I am in the conversation, and under that policy the label.
      */
     public function pushSync(int $userId, string $fromDeviceId, int $toDeviceRow, int $conversationId, string $blob): void
     {
@@ -718,16 +720,34 @@ final class DeliveryService
             throw new HttpError(422, 'History can only be handed to another one of your own devices.');
         }
         $this->requireMlsMembership($userId, $conversationId);
-        $this->devices->storeSync($to['id'], $from['id'], $conversationId, self::blob($blob, 'sync'));
+        $raw = self::blob($blob, 'sync');
+        if (!$this->seals->acceptsClassical() && !SealPolicy::labelledHybridHistory($raw)) {
+            throw new HttpError(422, 'This server takes history sealed with the post-quantum seal only. Reload the page to update AMS.');
+        }
+        $this->devices->storeSync($to['id'], $from['id'], $conversationId, $raw);
         $this->events->publish([$userId], 'device.sync', ['device' => $to['id'], 'conversation_id' => $conversationId]);
     }
 
-    /** @return list<array<string, mixed>> blobs waiting for this device; each is handed out once */
+    /**
+     * Blobs waiting for this device; each is handed out once. Under CLASSICAL_SEALS=refuse
+     * a classical blob still queued from before is dropped, not handed out.
+     *
+     * @return list<array{id: int, from_device: int, conversation_id: int, blob: string}>
+     */
     public function pullSync(int $userId, string $deviceId): array
     {
         $device = $this->requireDevice($userId, $deviceId);
+        $rows = $this->devices->takeSync($device['id']);
+        if ($this->seals->acceptsClassical()) {
+            return $rows;
+        }
 
-        return $this->devices->takeSync($device['id']);
+        return array_values(array_filter($rows, static fn (array $r) => SealPolicy::labelledHybridHistory((string) base64_decode($r['blob'], true))));
+    }
+
+    public function sealPolicy(): SealPolicy
+    {
+        return $this->seals;
     }
 
     /**

@@ -2329,7 +2329,7 @@ function backupBox() {
     } catch (e) { toast(e.message); }
   });
   return h('div', {},
-    h('p', { class: 'fine' }, 'Messages in MLS groups are kept only on your devices. A backup file holds what this browser has read, encrypted to your account key and signed by it. If you lose every device, recover your account with a recovery code, then restore the file.'),
+    h('p', { class: 'fine' }, 'Messages in MLS groups are kept only on your devices. A backup file holds what this browser has read, sealed for your account with a post-quantum hybrid seal (ML-KEM-768 + X25519) and signed by it. If you lose every device, recover your account with a recovery code, then restore the file.'),
     h('div', { class: 'row-actions' },
       h('button', { class: 'btn btn-ghost', type: 'button', id: 'backup-download', onclick: async (e) => {
         const btn = e.currentTarget;
@@ -2371,8 +2371,9 @@ async function restoreBackup(file) {
   return { restored, skipped };
 }
 
-// History another of my devices sealed to our account key and signed with our identity
-// key (device-sync.js). Blobs that fail the check, unsigned ones from older clients
+// History another of my devices sealed for our account (post-quantum seal; X25519 only
+// from older clients, while the server allows it) and signed with our identity key
+// (device-sync.js). Blobs that fail the check, unsigned ones from older clients
 // included, are dropped: the server could have made them. Entries this device already
 // keeps are never replaced, and a blob id is applied once.
 const SYNC_SEEN_MAX = 500;
@@ -2386,11 +2387,12 @@ async function applySync() {
   if (!mine) return;
   const touched = new Set();
   const seen = syncSeen();
-  for (const item of await Mls.pullSync()) {
+  const { items, classical } = await Mls.pullSync();
+  for (const item of items) {
     try {
       // Runs before the conversation list loads at startup, so there is no record to
       // check here; the conversation id is covered by the signature.
-      const opened = DeviceSync.open(item, { row: mine.row, device_id: mine.device_id }, state.identity);
+      const opened = DeviceSync.open(item, { row: mine.row, device_id: mine.device_id }, state.identity, { classical });
       const added = DeviceSync.apply(opened, {
         recall: (id) => Mls.recall(id),
         remember: (id, p, cid, s) => Mls.remember(id, p, cid, s),

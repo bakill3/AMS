@@ -2,7 +2,7 @@
 //! values (strings, byte arrays, small objects) so the browser never touches
 //! ratchet state directly.
 
-use crate::{mls, olm, Error};
+use crate::{mls, olm, pq_seal, Error};
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
 
@@ -38,6 +38,30 @@ pub fn supported_ciphersuites() -> Vec<String> {
 #[wasm_bindgen(js_name = verifyEd25519)]
 pub fn verify_ed25519(public_key: &str, message: &[u8], signature: &str) -> bool {
     olm::verify_ed25519(public_key, message, signature)
+}
+
+/// X-Wing public key for 32 bytes of key material (see `pq_seal`).
+#[wasm_bindgen(js_name = pqPublicKey)]
+pub fn pq_public_key(ikm: &[u8]) -> JsResult<Vec<u8>> {
+    Ok(pq_seal::public_key(ikm)?)
+}
+
+/// HPKE (X-Wing, HKDF-SHA256, ChaCha20-Poly1305) seal for one purpose (1 history, 2 backup).
+#[wasm_bindgen(js_name = pqSeal)]
+pub fn pq_seal_to(public_key: &[u8], purpose: u8, plaintext: &[u8]) -> JsResult<Vec<u8>> {
+    Ok(pq_seal::seal(public_key, pq_seal::Purpose::from_u8(purpose)?, plaintext)?)
+}
+
+/// Open a version 1 object for `purpose` with the key pair derived from `ikm`; throws otherwise.
+#[wasm_bindgen(js_name = pqOpen)]
+pub fn pq_open(ikm: &[u8], purpose: u8, sealed: &[u8]) -> JsResult<Vec<u8>> {
+    Ok(pq_seal::open(ikm, pq_seal::Purpose::from_u8(purpose)?, sealed)?)
+}
+
+/// The seal version an object claims (0 when it carries no post-quantum header).
+#[wasm_bindgen(js_name = pqVersion)]
+pub fn pq_version(sealed: &[u8]) -> u8 {
+    pq_seal::version_of(sealed).unwrap_or(0)
 }
 
 #[wasm_bindgen]

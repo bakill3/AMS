@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 namespace Deost\Ams\Tests\Integration;
 
+use Deost\Ams\App;
 use Deost\Ams\Mls\DeliveryService;
+use Deost\Ams\Mls\SealPolicy;
 
 /**
  * The server never opens an MLS blob, so these tests feed it opaque bytes and
@@ -262,5 +264,44 @@ final class MlsDeliveryTest extends IntegrationTestCase
         $this->assertHttpError(403, fn () => $app->mls()->publishKeyPackages($alice['id'], $old['device_id'], [self::blob()]));
         $this->assertHttpError(403, fn () => $app->mls()->create($alice['id'], $old['device_id'], 'direct', [$bob['username']], null, bin2hex(random_bytes(16)), self::blob(), [(string) $bDev['row'] => self::blob()]));
         $this->assertHttpError(404, fn () => $app->mls()->revokeDevice($bob['id'], $aDev['device_id']), "another account's device looks like no device");
+    }
+
+    private static function delivery(App $app, SealPolicy $seals): DeliveryService
+    {
+        return new DeliveryService($app->devices(), $app->users(), $app->conversations(), $app->messages(), $app->transparency(), $app->events(), $app->chat(), seals: $seals);
+    }
+
+    public function testHistorySyncFollowsTheClassicalSealPolicy(): void
+    {
+        $app = $this->appWithDatabase();
+        $alice = $this->makeUser('alice');
+        $bob = $this->makeUser('bob');
+        $laptop = $this->addDevice($alice);
+        $phone = $this->addDevice($alice, 'phone');
+        $bDev = $this->addDevice($bob);
+        $cid = $app->mls()->create($alice['id'], $laptop['device_id'], 'direct', [$bob['username']], null, bin2hex(random_bytes(16)), self::blob(), [(string) $bDev['row'] => self::blob()])['conversation']['id'];
+
+        // What the browser writes: the hybrid header, then X-Wing enc and ciphertext.
+        $hybrid = base64_encode(SealPolicy::HYBRID_HISTORY_HEADER . random_bytes(1120 + 200));
+        // What older clients wrote: a crypto_box_seal to the account box key.
+        $classical = base64_encode(sodium_crypto_box_seal(random_bytes(200), $alice['box_public']));
+        // Labelled as a backup, not history.
+        $backup = base64_encode("AMS-PQ\x01\x02" . random_bytes(1320));
+
+        $allow = self::delivery($app, SealPolicy::Allow);
+        $allow->pushSync($alice['id'], $laptop['device_id'], $phone['row'], $cid, $hybrid);
+        $allow->pushSync($alice['id'], $laptop['device_id'], $phone['row'], $cid, $classical);
+        self::assertSame([$hybrid, $classical], array_column($allow->pullSync($alice['id'], $phone['device_id']), 'blob'));
+
+        $refuse = self::delivery($app, SealPolicy::Refuse);
+        $this->assertHttpError(422, fn () => $refuse->pushSync($alice['id'], $laptop['device_id'], $phone['row'], $cid, $classical));
+        $this->assertHttpError(422, fn () => $refuse->pushSync($alice['id'], $laptop['device_id'], $phone['row'], $cid, $backup));
+        $refuse->pushSync($alice['id'], $laptop['device_id'], $phone['row'], $cid, $hybrid);
+
+        // A classical blob queued while the server still allowed them is dropped, not handed out.
+        $allow->pushSync($alice['id'], $laptop['device_id'], $phone['row'], $cid, $classical);
+        self::assertSame([$hybrid], array_column($refuse->pullSync($alice['id'], $phone['device_id']), 'blob'));
+        self::assertSame([], $allow->pullSync($alice['id'], $phone['device_id']), 'each blob is handed out or dropped once');
+        self::assertSame(SealPolicy::Refuse, $refuse->sealPolicy());
     }
 }

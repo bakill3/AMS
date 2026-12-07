@@ -706,7 +706,8 @@ await step('a backup restores history this browser lost, and a forged backup is 
   const file = join(tmpdir(), `alice-${suffix}.amsbackup`);
   await download.saveAs(file);
   const bytes = readFileSync(file);
-  if (!bytes.subarray(0, 13).equals(Buffer.from('AMS-BACKUP-1\n'))) throw new Error('not a backup file');
+  if (!bytes.subarray(0, 13).equals(Buffer.from('AMS-BACKUP-2\n'))) throw new Error(`not a version 2 backup file: ${JSON.stringify(bytes.subarray(0, 13).toString())}`);
+  if (!bytes.subarray(13, 21).equals(Buffer.from('AMS-PQ\x01\x02', 'latin1'))) throw new Error('the backup is not sealed with the post-quantum seal');
   if (bytes.includes(Buffer.from(text))) throw new Error('the backup holds the message in the clear');
   await alice.page.keyboard.press('Escape');
 
@@ -739,6 +740,12 @@ await step('a backup restores history this browser lost, and a forged backup is 
   await alice.page.click('#me-button');
   await alice.page.setInputFiles('#backup-file', forged);
   await alice.page.waitForSelector('.toast:has-text("not made by your account")', { timeout: 15000 });
+  // The same classical box relabelled as a post-quantum (version 2) file is refused before
+  // anything is opened: no downgrade by rewriting the first line.
+  const relabelled = join(tmpdir(), `relabelled-${suffix}.amsbackup`);
+  writeFileSync(relabelled, Buffer.concat([Buffer.from('AMS-BACKUP-2\n'), Buffer.from(forgedBytes).subarray(13)]));
+  await alice.page.setInputFiles('#backup-file', relabelled);
+  await alice.page.waitForSelector('.toast:has-text("says it is post-quantum sealed but is not")', { timeout: 15000 });
 
   await alice.page.setInputFiles('#backup-file', file);
   await alice.page.waitForSelector('.toast:has-text("Restored")', { timeout: 30000 });
@@ -873,8 +880,9 @@ await step('a second device of alice joins the group and receives history', asyn
 });
 await step('sync blobs the server makes are not applied and never replace kept history', async () => {
   // The server can seal anything to alice's account box key. It tries an unsigned blob
-  // in the old layout and a signed one under a key that is not alice's, both rewriting
-  // bob's reply that alice's second device already keeps.
+  // in the old layout, a signed one under a key that is not alice's, and that one again
+  // behind the post-quantum header, all rewriting bob's reply that alice's second device
+  // already keeps.
   const target = await alice2.page.evaluate((t) => {
     const node = [...document.querySelectorAll('#messages .msg.peer')].find((n) => n.textContent.includes(t));
     return node ? Number(node.dataset.id) : null;
@@ -896,7 +904,10 @@ await step('sync blobs the server makes are not applied and never replace kept h
     const other = window.sodium.crypto_sign_keypair();
     const json = C.utf8(JSON.stringify({ v: 2, id: 'a'.repeat(32), conversation_id: cid, from: { row: from.id, device_id: from.device_id }, to: { row: to.id, device_id: to.device_id }, messages }));
     const signed = C.sealKey(C.concat(C.signDetached(C.concat(C.utf8('ams:device-sync:v2:'), json), other.privateKey), json), box);
-    for (const blob of [unsigned, signed]) {
+    // The post-quantum header in front of a box sealed to the public X25519 key: a
+    // downgrade dressed up as a hybrid blob.
+    const relabelled = C.concat(C.utf8('AMS-PQ'), Uint8Array.of(1, 1), signed);
+    for (const blob of [unsigned, signed, relabelled]) {
       await api(`/api/devices/${fromId}/sync`, { method: 'POST', body: { to_device: to.id, conversation_id: cid, blob: C.b64(blob) } });
     }
   }, [target, forgedText, groupName]);

@@ -175,7 +175,7 @@ final class MlsController extends Controller
         $sync = $this->app->mls()->pullSync($this->userId(), (string) ($params['device'] ?? ''));
         $this->bindTo((string) ($params['device'] ?? ''));
 
-        return Response::json(['sync' => $sync]);
+        return Response::json(['sync' => $sync, 'classical_seals' => $this->app->mls()->sealPolicy()->value]);
     }
 
     /** @param array<string, string> $params */

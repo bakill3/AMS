@@ -179,6 +179,7 @@ Without a random.org key the server uses browser randomness only. To seed keys w
 | `ENTROPY_REFILL_BYTES` | `1024` | Noise per provider request |
 | `ROTATE_EVERY_MESSAGES` / `ROTATE_EVERY_SECONDS` | `500` / `604800` | Scheduled v3 key rotation |
 | `V3_CONVERSATIONS` | `allow` | `no-new` refuses new v3 conversations, `read-only` also refuses v3 messages; see [docs/POST-QUANTUM.md](docs/POST-QUANTUM.md) |
+| `CLASSICAL_SEALS` | `allow` | `refuse` stops delivering history-sync blobs sealed with X25519 only (older clients); see [docs/POST-QUANTUM.md](docs/POST-QUANTUM.md) |
 | `WEBAUTHN_RP_ID` | request host | Passkey relying-party ID |
 | `SEED_DEMO` | `true` | Demo users alice / bob / carol / dave |
 | `ONION_ADDRESS` | (empty) | Onion address from the `tor` profile; adds an `Onion-Location` header |

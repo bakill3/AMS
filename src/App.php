@@ -32,6 +32,7 @@ use Deost\Ams\Http\Kernel;
 use Deost\Ams\Mls\DeliveryService;
 use Deost\Ams\Mls\KeyPackageThrottle;
 use Deost\Ams\Mls\RelayGate;
+use Deost\Ams\Mls\SealPolicy;
 use Deost\Ams\Mls\SuitePolicy;
 use Deost\Ams\Realtime\EventBus;
 use Deost\Ams\Realtime\Presence;
@@ -257,6 +258,7 @@ final class App
             $this->communities(),
             $this->keyPackageThrottle(),
             $this->rateLimiter(),
+            SealPolicy::fromEnv(Env::get('CLASSICAL_SEALS')),
         ));
     }
 

@@ -111,6 +111,26 @@ export class OutboundGroupSession {
 export function ciphersuiteName(): string;
 
 /**
+ * Open a version 1 object for `purpose` with the key pair derived from `ikm`; throws otherwise.
+ */
+export function pqOpen(ikm: Uint8Array | number[], purpose: number, sealed: Uint8Array | number[]): Uint8Array;
+
+/**
+ * X-Wing public key for 32 bytes of key material (see `pq_seal`).
+ */
+export function pqPublicKey(ikm: Uint8Array | number[]): Uint8Array;
+
+/**
+ * HPKE (X-Wing, HKDF-SHA256, ChaCha20-Poly1305) seal for one purpose (1 history, 2 backup).
+ */
+export function pqSeal(public_key: Uint8Array | number[], purpose: number, plaintext: Uint8Array | number[]): Uint8Array;
+
+/**
+ * The seal version an object claims (0 when it carries no post-quantum header).
+ */
+export function pqVersion(sealed: Uint8Array | number[]): number;
+
+/**
  * Ciphersuites this build can create groups for, most preferred first.
  */
 export function supportedCiphersuites(): string[];
@@ -184,6 +204,10 @@ export interface InitOutput {
     readonly outboundgroupsession_pickle: (a: number, b: number, c: number) => [number, number, number, number];
     readonly outboundgroupsession_sessionId: (a: number) => [number, number];
     readonly outboundgroupsession_sessionKey: (a: number) => [number, number];
+    readonly pqOpen: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
+    readonly pqPublicKey: (a: number, b: number) => [number, number, number, number];
+    readonly pqSeal: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
+    readonly pqVersion: (a: number, b: number) => number;
     readonly supportedCiphersuites: () => [number, number];
     readonly verifyEd25519: (a: number, b: number, c: number, d: number, e: number, f: number) => number;
     readonly version: () => [number, number];
