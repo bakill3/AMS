@@ -228,7 +228,7 @@ verification path on the server that is not a nightly-Rust extension or a
 library that forbids production use. If the MLS working group adopts a hybrid
 signature suite, that would be the suite to move to.
 
-The honest reason: switching today would replace an audited, 15-year-old
+The main reason: switching today would replace an audited, 15-year-old
 Ed25519 stack with a pre-1.0 unaudited ML-DSA implementation, with no hybrid
 fallback in the MLS suite, on provisional code points that OpenMLS has already
 changed once, against a threat that cannot be exploited retroactively. The

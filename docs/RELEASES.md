@@ -42,8 +42,9 @@ repository, running for that tag.
 
 ## Check the build provenance
 
-Each file also has an SLSA build provenance attestation, stored by GitHub and in Sigstore's
-log, which records the workflow, commit and runner that produced it. With the
+Each file listed in `SHA256SUMS` also has an SLSA build provenance attestation, stored by
+GitHub and in Sigstore's log, which records the workflow, commit and runner that produced
+it. With the
 [GitHub CLI](https://cli.github.com/):
 
 ```bash
@@ -68,5 +69,7 @@ cmp rebuilt/ams_core_bg.wasm public/assets/core/ams_core_bg.wasm
 - Releases before the first one built by this workflow (including `v0.1.0-experimental`,
   which is a plain tag) carry no signature or provenance.
 - `v0.2.0-experimental` is a tag without a release: its workflow run stopped before
-  signing because the build container lacked `envsubst`. `v0.2.1-experimental` is the same
-  code with that fixed.
+  signing because the build container lacked `envsubst`. `v0.2.1-experimental`, the latest
+  release, is the same code with that fixed.
+- That the Docker images are reproducible. They are not published, and the Dockerfile pulls
+  its base images by tag rather than by digest.

@@ -45,7 +45,7 @@ been independently audited.
 - Privacy relay for sealed-sender posts: a one-file relay anyone can run,
   requests and answers sealed with libsodium boxes, the server's gate key signed
   by the transparency log, relays allow-listed in the page's CSP.
-- Large files up to 2 GB in MLS conversations: sealed 1 MiB chunks bound to their
+- Large files up to 2 GiB in MLS conversations: sealed 1 MiB chunks bound to their
   position, uploads that resume after a reload or a dropped connection, and
   downloads decrypted chunk by chunk.
 - Encrypted backup files of MLS history, sealed with HPKE and the X-Wing hybrid KEM to
@@ -60,16 +60,19 @@ been independently audited.
   member's browser checks the MLS sender against the admin list itself.
 - Zero-knowledge accounts, passkeys with WebAuthn PRF, encrypted attachments,
   fixed-size padding, cover traffic (opt in, per browser).
-- CI: PHPUnit on PHP 8.2 to 8.4, PHPStan level 8, Rust tests and wasm build on
-  a pinned toolchain, Docker smoke test, three Playwright scenarios, dependency
-  advisories, CycloneDX SBOM.
+- CI: PHPUnit on PHP 8.2 to 8.4, PHPStan level 8, Rust tests, rustfmt and
+  clippy on a pinned toolchain, 60 seconds of fuzzing per target, JavaScript
+  property and differential tests, Docker smoke test, four Playwright suites
+  against two federated servers, dependency advisories, CycloneDX SBOM
+  ([docs/TESTING.md](docs/TESTING.md)).
 - Key packages checked before a device is added: the package must match a
   logged, unrevoked device binding signed by the account's identity key.
 - A ciphersuite floor in the client: no policy may allow a suite weaker than
   hybrid ML-KEM-768 + X25519.
 - Reproducible wasm: `core/build-wasm.sh` runs in a digest-pinned container,
   and CI fails if the committed module differs from a fresh build.
-- Signed releases: tagged builds carry Sigstore signatures and build provenance
+- Signed releases: tagged builds carry a cosign keyless signature over their
+  checksums and SLSA build provenance; the latest is `v0.2.1-experimental`
   ([docs/RELEASES.md](docs/RELEASES.md)).
 
 ## In progress
@@ -80,8 +83,8 @@ been independently audited.
 ## Planned
 
 - Post-quantum signatures once OpenMLS ships registered code points
-  ([docs/PQ-AUTH.md](docs/PQ-AUTH.md)); a policy pushed to clients mid-session
-  rather than on the next sign-in.
+  ([docs/PQ-AUTH.md](docs/PQ-AUTH.md)); a policy pushed to clients mid-session,
+  where today they pick it up at the next sign-in.
 - Device sync without an open session.
 - Anonymous delivery queues; relaying of fetches as well as posts.
 - Moving a conversation's hosting server, membership changes from any server,
@@ -89,7 +92,7 @@ been independently audited.
 - More on-device AI: summaries, translation, transcription and writing help, on the
   same pinned, self-hosted runtime as search by meaning (PROTOCOL.md §12).
 - Production engineering: horizontal scaling, object storage for attachments,
-  outbox and backpressure, fuzzing and property tests, a written threat model.
+  backpressure, long fuzzing campaigns, a written threat model.
 - Independent entropy-ledger witnesses; verified entropy as a supplementary
   source for MLS groups (they currently use the browser CSPRNG only).
 

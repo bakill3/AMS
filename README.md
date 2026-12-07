@@ -12,7 +12,7 @@
 <p align="center">
   <b>AMS is a self-hosted, open-source messenger built so you can check its security claims yourself.</b><br>
   It started in 2024 as an experiment in seeding encryption keys with atmospheric radio noise.<br>
-  Today conversations run on hybrid post-quantum MLS, and every device key sits in a public log your browser verifies.
+  Today conversations run on MLS with a hybrid post-quantum key exchange, and every device key sits in a public log your browser verifies.
 </p>
 
 <p align="center"><sub>Experimental and not independently audited: don't rely on it for sensitive conversations yet. Latest: <a href="https://github.com/bakill3/AMS/releases/tag/v0.2.1-experimental">v0.2.1-experimental</a>.</sub></p>
@@ -25,6 +25,7 @@
   <a href="#what-is-implemented">What is implemented</a> ·
   <a href="#mls-and-the-legacy-v3-protocol">MLS and v3</a> ·
   <a href="#security-model">Security model</a> ·
+  <a href="#reproducible-builds-and-releases">Releases</a> ·
   <a href="docs/PROTOCOL.md">Protocol</a> ·
   <a href="ROADMAP.md">Roadmap</a>
 </p>
@@ -35,7 +36,7 @@
 
 In April 2024 I wanted to try one idea: generate the keys for a chat app from random.org's atmospheric noise, the static a radio picks up between stations. That first version never really worked, and its "encryption" was a character shift.
 
-The rewrite did it properly. random.org's Signed API signs every batch of noise. The browser checks that signature, mixes the noise with 32 bytes of its own randomness and derives the conversation key from both. Every batch stays in a public [ledger](#screenshots), so anyone can see where the noise came from and that nobody altered it. The ledger cannot prove the noise was unpredictable, and it doesn't have to: the local bytes never leave the browser, so the published noise reveals nothing about any key.
+The rewrite did it properly. random.org's Signed API signs every batch of noise. The browser checks that signature, mixes the noise with 32 bytes of its own randomness and derives the conversation key from both. Every batch stays in a public [ledger](#screenshots), so anyone can see where the noise came from and that nobody altered it. The ledger cannot prove the noise was unpredictable, and it doesn't need to: the local bytes never leave the browser, so the published noise reveals nothing about any key.
 
 Signed noise still seeds the keys of legacy v3 conversations. MLS groups, the default today, take their randomness from the browser through OpenMLS.
 
@@ -58,28 +59,28 @@ Everything listed here is in the code and covered by tests that run in CI, with 
   </tr>
 </table>
 
-- **Hybrid post-quantum groups.** MLS (RFC 9420) through OpenMLS compiled to WebAssembly. Key exchange combines ML-KEM-768 with X25519, and every message gets a fresh key. Signatures are still Ed25519, so authentication is classical ([docs/PQ-AUTH.md](docs/PQ-AUTH.md) explains why).
-- **Sealed sender, in MLS conversations.** Messages are posted without a session and stored with no sender. The server still sees which group a message belongs to and when it arrived, and on the clear web it sees the poster's IP address unless the post goes through a privacy relay or Tor.
-- **Key transparency.** Every key and device binding goes into an RFC 9162 Merkle log. Browsers check inclusion and consistency proofs and, when the server lists witnesses, require a majority of them to have cosigned the head.
-- **Federation.** People on different servers can share a conversation; each server's log vouches for its own users.
-- **Everyday features, encrypted.** Attachments up to 2 GB, voice messages, calls and screen sharing, shared documents, polls, scheduled messages, folders and search, including search by meaning with a model that runs on the device.
+- Group messaging on MLS (RFC 9420), through OpenMLS 0.9 compiled to WebAssembly, with a fresh key for every message. The default ciphersuite, `MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519`, establishes keys with ML-KEM-768 combined with X25519 (X-Wing), so someone who records traffic today and later breaks X25519 still has to break ML-KEM-768 to read it. Signatures are Ed25519, so authentication is classical: a quantum attacker could forge signatures but still not decrypt ([docs/PQ-AUTH.md](docs/PQ-AUTH.md) explains why).
+- Sealed sender in MLS conversations. Messages are posted without a session and stored with no sender. The server still sees which group a message belongs to and when it arrived, and on the clear web it sees the poster's IP address unless the post goes through a privacy relay or Tor.
+- Key transparency. Every identity key and device binding goes into an RFC 9162 Merkle log. Browsers check inclusion and consistency proofs and, when the operator has configured witnesses, require a majority of them to have cosigned the head.
+- Federation. People on different servers can share a conversation; each server's log vouches for its own users.
+- Attachments (up to 2 GiB in MLS conversations), voice messages, calls and screen sharing, shared documents, polls, scheduled messages, folders and search, all inside the encryption. Search by meaning uses a model that runs on the device.
 
 <details>
 <summary><b>How each part works</b></summary>
 
-**Accounts and devices.** The password never leaves the browser: Argon2id derives a login key and a vault key there. The server stores a hash of the login key and keys it cannot decrypt, but a stolen database still lets someone guess a weak password offline. Passkeys with the WebAuthn PRF extension unlock the keys without the password. A new device is added to every group by one of the owner's open sessions, once the owner confirms it there (a device registered by another tab of the same browser needs no confirmation), and receives the history that session has opened, sealed with hybrid X-Wing (ML-KEM-768 + X25519). Other members' browsers also add any logged device of the owner that is missing from a group they share, so someone who signs in on a fresh browser with no other session open still gets in, without the old history. Contact discovery sends a hash bucket, not the name.
+**Accounts and devices.** The password never leaves the browser: Argon2id derives a login key and a vault key there. The server stores a hash of the login key and keys it cannot decrypt, but a stolen database still lets someone guess a weak password offline. Passkeys with the WebAuthn PRF extension unlock the keys without the password. A new device is added to every group by one of the owner's open sessions, once the owner confirms it there (a device registered by another tab of the same browser needs no confirmation), and receives the history that session has opened, sealed with hybrid X-Wing (ML-KEM-768 + X25519). Other members' browsers also add any logged device of the owner that is missing from a group they share, so someone who signs in on a fresh browser with no other session open still gets in, without the old history. Contact discovery sends a hash bucket instead of the name.
 
-**Files and backups.** Attachments and voice messages are encrypted before upload; in MLS groups each file gets its own key, carried inside the MLS message. Large files, up to 2 GB, go up in sealed chunks that resume after a dropped connection. Message history can be saved as a backup file, signed with the account key, sealed with hybrid X-Wing to a key derived from the account identity, and restored after account recovery.
+**Files and backups.** Attachments and voice messages are encrypted before upload; in MLS groups each file gets its own key, carried inside the MLS message. Large files, up to 2 GiB, go up in sealed 1 MiB chunks that resume after a dropped connection. Message history can be saved as a backup file, signed with the account key, sealed with hybrid X-Wing to a key derived from the account identity, and restored after account recovery.
 
 **Metadata.** Payloads are padded to fixed sizes, and an opt-in setting sends cover traffic the server cannot tell from real messages. Folders are encrypted in the browser before they sync, so the server cannot see how chats are filed.
 
-**Search, polls and scheduling.** Threads, polls, pinned messages, scheduled messages and search all stay inside the encryption. Scheduled messages wait in the browser, encrypted, instead of on the server. Votes are encrypted messages that each device tallies itself. Search runs in the browser over what it has decrypted, and it can also match by meaning with a small language model that runs in the browser on WebGPU or WebAssembly. The AMS server hosts the model files and checks them against pinned SHA-256 hashes when it installs them; the query and the messages stay on the device.
+**Search, polls and scheduling.** Threads, polls, pinned messages, scheduled messages and search all stay inside the encryption. Scheduled messages wait in the browser, encrypted, until they are due. Votes are encrypted messages that each device tallies itself. Search runs in the browser over what it has decrypted, and it can also match by meaning with a small language model that runs in the browser on WebGPU or WebAssembly. The AMS server hosts the model files and checks them against pinned SHA-256 hashes when it installs them; the query and the messages stay on the device.
 
 **Shared documents.** Everyone in a conversation can edit the same text at once. Each edit is an encrypted message and the browsers merge them with a CRDT, so the server never sees the text.
 
-**Communities and calls.** Communities group people and conversations. In a channel only admins post, and since posts are sealed, each member's browser enforces that rule against the MLS credential instead of trusting the server. Voice and video calls, screen sharing and group calls of up to eight devices run on WebRTC, with the offers and answers sent as MLS messages so the server cannot sit in the middle.
+**Communities and calls.** Communities group people and conversations. In a channel only admins post, and since posts are sealed, each member's browser enforces that rule against the MLS credential itself. Voice and video calls, screen sharing and group calls of up to eight devices run on WebRTC, with the offers and answers sent as MLS messages so the server cannot sit in the middle.
 
-**Through a relay.** A sealed post can travel through a privacy relay somebody else runs ([relay/](relay/)). The request is sealed to a server key signed by the transparency log, the answer is sealed to a one-time key the browser put inside, so the relay reads nothing and the server never sees the browser's address. Chosen per browser in Settings.
+**Through a relay.** A sealed post can travel through a privacy relay somebody else runs ([relay/](relay/)). The request is sealed to a server key signed by the transparency log and the answer to a one-time key the browser put inside, so the relay reads nothing and the server never sees the browser's address. Each browser chooses a relay in Settings.
 
 **Across servers.** A server with `AMS_HOST` set publishes a signed server document and answers signed requests from other servers. Looking up `name@other.server` fetches that user's keys and devices together with the other log's head, inclusion proofs and a consistency proof; the asking server pins the other log's key on first contact and refuses anything the log does not vouch for. It also reads the other log's leaves itself and refuses an answer that leaves out an entry about the user. A server that shows different logs to different peers is not detected yet. Requests between servers are signed and name the receiving server. An MLS conversation can include people on other servers: the creator's server orders the group, the other servers keep a mirror and forward their members' posts, and a queue delivers commits and messages in order with retries. Only members on the hosting server can add or remove people, and the hosting server has to be up for anyone to send.
 
@@ -89,7 +90,7 @@ Everything listed here is in the code and covered by tests that run in CI, with 
 
 </details>
 
-**Not implemented.** Checking a remote device's log proof in the browser instead of on your own server, checking another server's log witnesses, moving a conversation to another hosting server, on-device summaries, translation and transcription. AMS has not been independently audited.
+Not implemented yet: checking a remote device's log proof in the browser (your own server checks it), checking another server's log witnesses, moving a conversation to another hosting server, post-quantum signatures, and on-device summaries, translation and transcription.
 
 ## MLS and the legacy v3 protocol
 
@@ -206,19 +207,23 @@ The byte-level protocol, including the v3 envelope, the entropy ledger and the t
 
 ```
 core/                     Rust crate (ams-core): OpenMLS behind one API, built to wasm (vodozemac is compiled in, unused by the client)
+  src/mls.rs · src/mls/   MLS client · admission, conversation binding, message processing, key store
+  src/pq_seal.rs          HPKE with X-Wing for history sync and backups
 public/assets/            Browser client (ES modules, no build step)
   mls.js                  Devices, key packages, Welcomes, sealed sender and group state on top of core/
   crypto.js               v3 protocol, Argon2id, entropy verification
-  transparency.js         RFC 9162 proof verification, witness quorum
+  transparency.js         RFC 9162 proof verification, witness quorum, self-audit
   app.js · chat/          Chat entry (unlock, wiring, boot) · chat UI modules
   auth.js                 Sign-in · passkeys.js · vault.js
 src/
   Mls/DeliveryService.php Devices, key packages, commit ordering, Welcome and sealed delivery
   Chat/ChatService.php    v3 relay: membership, epochs, signature checks
+  Federation/             Server document, signed requests, remote lookups, mirrored conversations, outbox
   Transparency/           Merkle tree, signed log, witnesses
   Entropy/                Providers, failover, pool, public ledger
   Auth/ · Realtime/       Zero-knowledge accounts and passkeys · Redis Streams and the SSE server
   Http/ · Controllers/    Framework-free kernel, router, CSRF, sessions
+relay/                    One-file privacy relay for sealed posts
 docker/                   Apache, Caddy, PHP, Tor configuration
 tests/                    PHPUnit (unit, integration, adversarial) · Node tests of the browser modules · Playwright browser scenarios · HTTP smoke test
 ```
@@ -240,27 +245,54 @@ tests/                    PHPUnit (unit, integration, adversarial) · Node tests
 | Server pushing a weaker MLS ciphersuite | Protected. Browsers refuse an older signed policy and any policy that allows a suite weaker than hybrid ML-KEM-768 + X25519. A server serving modified JavaScript could remove that check. |
 | Past messages after a stolen key | Protected in MLS (per-message keys). Not in v3. |
 | Server learning who wrote a message | Protected in MLS (sealed sender). Not in v3. The poster's IP is visible on the clear web unless the post goes through a privacy relay or Tor. Typing notices still carry the session, and so does an epoch's delivery-key registration when the member who made the commit did not register it. |
-| Server learning who you look up | Partly. One of 256 hash buckets, not the name. Thin on a small deployment. |
+| Server learning who you look up | Partly. One of 256 hash buckets is sent instead of the name. Thin on a small deployment. |
 | Server learning who talks to whom and when | Partly. Membership is visible. Timing is blurred only when cover traffic is on. |
 | Compromised browser, or a server shipping malicious JavaScript | Not protected. The page pins every module and the wasm core by hash, so a CDN or proxy cannot swap them, but the server still serves the page and the code that does the cryptography. `bin/verify-client.mjs` compares what a server serves with a release ([docs/CLIENT-INTEGRITY.md](docs/CLIENT-INTEGRITY.md)). |
-| Independent audit | None. Two internal reviews are recorded in [docs/INTERNAL-REVIEW-2026-12.md](docs/INTERNAL-REVIEW-2026-12.md) and [docs/INTERNAL-REVIEW-2-2026-12.md](docs/INTERNAL-REVIEW-2-2026-12.md), with their open findings; neither is an audit. |
+| Independent audit | None. Two internal reviews, done by the project with AI assistance, are recorded in [docs/INTERNAL-REVIEW-2026-12.md](docs/INTERNAL-REVIEW-2026-12.md) and [docs/INTERNAL-REVIEW-2-2026-12.md](docs/INTERNAL-REVIEW-2-2026-12.md) with their open findings. Neither is an audit. |
 
 [SECURITY.md](SECURITY.md) has the longer version and how to report a problem.
+
+## Reproducible builds and releases
+
+The wasm module in `public/assets/core` is committed as a build output. On every push, the `Reproducible wasm` CI job rebuilds it from `core/` with `core/build-wasm.sh` in a `rust:1.100.0-slim-bookworm` container pinned by digest (`cargo build --locked`, wasm-bindgen 0.2.130 checked against a pinned SHA-256, build paths remapped) and fails if the wasm binary, its JavaScript glue or the type definitions differ by a single byte from the committed files.
+
+Tagged releases come from [.github/workflows/release.yml](.github/workflows/release.yml), which repeats that check before it publishes. Each release has the source archive, the wasm module, a CycloneDX SBOM and a `SHA256SUMS` file. `SHA256SUMS` is signed with cosign keyless signing, with the signature recorded in Sigstore's transparency log, and every file it lists has an SLSA build provenance attestation. The latest release is [v0.2.1-experimental](https://github.com/bakill3/AMS/releases/tag/v0.2.1-experimental); [docs/RELEASES.md](docs/RELEASES.md) has the commands to verify one.
+
+Some things are not covered:
+
+- The PHP server and the JavaScript client have no build step. The release ships them as source, and the Docker images are not published or built reproducibly: the Dockerfile pulls its base images (`php:8.3-apache`, `php:8.3-cli`, `composer:2`) by tag, not by digest.
+- A wasm build outside the pinned container, with another Rust or wasm-bindgen version or on another platform, produces different bytes.
+- A browser cannot tell whether a server runs a release; it runs whatever the server serves. `bin/verify-client.mjs` checks a live server against a git revision from outside, and CI runs it against the Docker stack.
+- `v0.1.0-experimental` is a plain tag with no signature or provenance, and `v0.2.0-experimental` has no release (its workflow stopped before signing).
+
+## Benchmarks
+
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md) explains how to run the benchmarks and records one run: commit `4212e9b` on a GitHub-hosted runner (Intel Xeon 6973P-C, 4 cores, 16 GB), with both servers under Docker Compose on the same machine, so there is almost no network latency between them.
+
+| Measurement | Result |
+|---|---|
+| MLS core, native release build: encrypt 1 KiB | 0.12 ms at 2 members, 2.97 ms at 128 |
+| MLS core: create a 128-member group | 88.7 ms |
+| Server: one message to 1,000 open realtime streams | 37 to 43 ms until every stream had it |
+| Server: sends, one at a time | p50 5.2 ms, p95 6.5 ms |
+| Server: sends, 16 senders at once (608 requests) | p50 6.9 ms, p95 11.3 ms, p99 2.9 s |
+| Federation: click on one server to the message on screen on the other | p50 316 ms, p95 340 ms |
+
+After that run the core started keeping loaded groups in memory. On an AMD Ryzen 5 8400F under Windows 11, encrypting 1 KiB at 128 members went from 2.75 ms to 0.06 ms. BENCHMARKS.md traces the 2.9 s concurrent-send tail to Apache prefork spawning processes; the fix (`KeepAlive Off`) has no recorded run yet. The server figures use the v3 send path, and browser-side WebAssembly timings are not recorded.
 
 ## Development
 
 ```bash
 docker compose --profile test run --rm test                    # PHPUnit against MariaDB and Redis
-vendor/bin/phpstan analyse                                     # static analysis, level 8
-cd core && cargo test                                          # ratchet and group properties
-cd tests/browser && npm install && npx playwright install chromium
+vendor/bin/phpstan analyse --memory-limit=1G                   # static analysis, level 8
+(cd core && cargo test)                                        # Rust unit, example and property tests
+(cd tests/js && npm ci) && AMS_PHP=php node --test tests/js/*.test.mjs   # browser modules in Node
 docker compose --profile peer up -d                            # a second server for the federation scenario
-AMS_URL=http://localhost:8080 AMS_PEER=peer npm test           # v3, MLS, returning-user and federation browser scenarios
+cd tests/browser && npm install && npx playwright install chromium
+AMS_URL=http://localhost:8080 AMS_PEER=peer npm test           # the four browser suites
 ```
 
-CI runs PHPUnit on PHP 8.2 to 8.4, PHPStan, the Rust tests, the fuzz targets for a minute each, the JavaScript tests, the Docker smoke test, the four browser scenarios against the full stack and a second server, dependency advisories for Composer, Cargo and npm, and publishes a CycloneDX software bill of materials on every run. The browser scenarios cover registration, realtime delivery, attachments and voice messages in MLS groups, a group call that checks no SDP leaves the browser unencrypted, group rotation, passkeys, device revocation, history transfer to a new device, sealed sender, contact discovery, the inspector's log check, a rejected downgrade, the v3 to MLS migration, cover traffic, a returning user whose new device another member adds, and a conversation with someone whose account is on another server. [docs/TESTING.md](docs/TESTING.md) describes the property tests and fuzzing.
-
-The wasm module in `public/assets/core` is committed as a build output. CI rebuilds it from `core/` with `core/build-wasm.sh` in a digest-pinned container and fails if the wasm binary or its JavaScript glue differs from the committed files; the release workflow repeats the check before publishing ([docs/RELEASES.md](docs/RELEASES.md)).
+CI runs PHPUnit on PHP 8.2, 8.3 and 8.4, PHPStan at level 8, the Rust tests, `cargo fmt --check` and `cargo clippy -D warnings`, each fuzz target for 60 seconds, the JavaScript unit, property and differential tests, the reproducible wasm check, the Docker smoke test, a check that the served client matches the commit, the four browser suites against the full stack and a second server, and dependency advisories for Composer, Cargo and npm. Each run also publishes a CycloneDX software bill of materials. The browser suites cover v3 and MLS messaging, attachments, large files and voice messages, calls, passkeys and recovery, device revocation and history transfer, sealed sender, the attacks a server could try (swapped key packages, a misdirected Welcome, a downgrade to v3, a weaker ciphersuite policy, altered client code), a returning user on a fresh browser, and a conversation with someone on another server. [docs/TESTING.md](docs/TESTING.md) describes each layer.
 
 The artwork in `docs/brand/` is drawn by `docs/brand/generate.js`.
 

@@ -5,6 +5,9 @@ with AI assistance, on `main` at `41621ac`, after the fixes from the
 [first review](INTERNAL-REVIEW-2026-12.md) had landed. Nobody outside the project has
 reviewed AMS. Treat the absence of a finding here as "not found by us", nothing more.
 
+File paths in the fixes point to where that code lives now: the MLS core has since been split
+into modules under `core/src/mls/`, and most of `public/assets/app.js` moved to `public/assets/chat/`.
+
 ## Scope and method
 
 The review went back over the areas of the first one and the code added since: the MLS
@@ -45,7 +48,7 @@ Alice's. The periodic audit noticed the leaf and printed a line in the trust bar
 neither refused the group nor marked the messages. Proof by test: a joiner accepted a
 tree holding an unadmitted `alice/a1` leaf and decrypted a message from it.
 
-Fix (`core/src/mls.rs`, `public/assets/mls.js`, `public/assets/app.js`):
+Fix (`core/src/mls/admission.rs`, `public/assets/mls.js`, `public/assets/chat/envelopes.js`):
 `join_from_welcome` stages the Welcome and asks the caller which leaves are admitted at
 the group's epoch. Any leaf other than the joiner's own that is not admitted refuses the
 join, and the store is restored, so nothing is kept and the key package survives. The
@@ -68,7 +71,7 @@ appear as them, with every leaf involved properly admitted. Broadcast channels t
 the same name, so a member could post as an admin. Proof by test against the real
 admission module.
 
-Fix (`public/assets/admission.js`, `public/assets/app.js`, `core/src/mls.rs`): the core
+Fix (`public/assets/admission.js`, `public/assets/chat/envelopes.js`, `core/src/mls/processing.rs`): the core
 reports the sender's signature key with its credential, and `Admission.attribute` names
 a sender only when exactly one admitted candidate matches both. There is no fallback to
 a local username, and channels use this verified name; a post attributed to nobody is
@@ -201,6 +204,6 @@ are compared and swapped under a row lock. Federation request signing, the clock
 the nonce cache and key pinning held, as did scoping of events, forwards and revocations
 to the origin. In the MLS core, adds, updates and update paths are all admission-checked
 and the store is rolled back on refusal; no input-reachable panics were found in
-`mls.rs`, `pq_seal.rs` or `wasm.rs`. The post-quantum seal binds its purpose into the HPKE
+`mls.rs` (since split into `core/src/mls/`), `pq_seal.rs` or `wasm.rs`. The post-quantum seal binds its purpose into the HPKE
 info, checks lengths before indexing and has no classical fallback when sealing. Backup
 and sync-blob downgrade attempts are refused, and the suite policy cannot be rolled back.

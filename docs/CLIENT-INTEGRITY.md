@@ -42,7 +42,7 @@ page, reads every pin, compares each with the file at a git revision, and downlo
 pinned file to check the served bytes:
 
 ```sh
-node bin/verify-client.mjs https://ams.example.org v0.2.0
+node bin/verify-client.mjs https://ams.example.org v0.2.1-experimental
 ```
 
 CI runs it against the Docker stack on every push, so the served client is checked

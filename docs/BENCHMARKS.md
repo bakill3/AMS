@@ -5,11 +5,11 @@ for comparing versions on similar hardware, not promises about a deployment.
 
 ## Running them
 
-- **On GitHub:** the Benchmarks workflow runs on pushes to `bench/**` branches or on
+- On GitHub, the Benchmarks workflow runs on pushes to `bench/**` branches or on
   demand (Actions, Benchmarks, Run workflow; the input sets how many realtime streams to
   open). Results are in the job summary, as notices on the run, and in the `benchmarks`
   artifact, with the runner's CPU, cores and memory.
-- **Locally:**
+- Locally:
   - Core: `cd core && cargo run --release --locked --example bench` (add `-- --json`).
   - Server, against a running stack: `php bench/server.php http://localhost:8080
     --senders=16 --streams=1000 --docker --json=out.json`. A development setup that
@@ -110,9 +110,9 @@ seconds while the rest ran normally.
 Measured locally against the same code and schema (MariaDB and Redis, Windows, no opcache,
 so each request takes about 45 to 60 ms here): with the 16 senders spread over 8
 `php -S` processes, two runs gave p50 98 and 126 ms, p99 158 and 221 ms, max 204 and
-253 ms, and no request over 1 s. That is two requests queued per process, nothing more,
+253 ms, and no request over 1 s. That matches two requests queued per process,
 so database locks, Redis, the rate limiter and the disk do not explain a multi-second
-tail. One `php -S` serves one request at a time, so on a single process 16 senders simply
+tail. One `php -S` serves one request at a time, so on a single process 16 senders
 queue (p50 720 ms, max 917 ms); that is not what production runs.
 
 Production is Apache prefork with mod_php (the `php:8.3-apache` image) behind Caddy.
@@ -145,7 +145,7 @@ property in the failure annotation.
 
 ## Still open
 
-- **Federation delivery is around 300 ms** with both servers on one machine, so it is
+- Federation delivery takes around 300 ms with both servers on one machine, so it is
   dominated by processing and polling, not the network. Real deployments add the round
   trip between servers.
 

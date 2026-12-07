@@ -5,11 +5,17 @@ CI runs every layer below on each push and pull request.
 | Layer | Where | What it covers |
 | --- | --- | --- |
 | PHP unit and integration | `tests/Unit`, `tests/Integration` | Server logic against MariaDB and Redis |
-| Rust example tests | `core/tests/sessions.rs`, `admission.rs`, `binding.rs` | Olm, Megolm and MLS flows with fixed inputs, Welcome and sender admission, the conversation binding extension |
+| Rust example tests | `core/tests/sessions.rs`, `admission.rs`, `binding.rs`; unit tests in `core/src/mls/tests.rs` and `core/src/pq_seal.rs` | Olm, Megolm and MLS flows with fixed inputs, Welcome and sender admission, the conversation binding extension |
 | Rust property tests | `core/tests/properties.rs`, `pq_seal.rs` | The same code with generated and damaged inputs, and the post-quantum seal |
 | Fuzzing | `core/fuzz` | Every parser in the core that reads bytes from a server, from storage or from a backup file |
 | JavaScript | `tests/js` | CRDT convergence, Merkle proofs, envelopes, PHP/JavaScript agreement, leaf admission, group pins, the log self-audit, device sync, backups and the thread model |
+| Docker smoke test | `tests/e2e/smoke.php` | Protocol-level requests through the proxy of the full Docker stack |
 | Browser scenarios | `tests/browser` | Full flows in Chromium against a running server and a second, federated one |
+
+CI also runs PHPStan at level 8, `cargo fmt --check` and `cargo clippy --all-targets -- -D
+warnings` on the core, `node --check` on `public/assets/*.js`, a byte-for-byte rebuild of
+the committed wasm ([RELEASES.md](RELEASES.md)), and `bin/verify-client.mjs` against the
+Docker stack ([CLIENT-INTEGRITY.md](CLIENT-INTEGRITY.md)).
 
 ## Browser scenarios
 
@@ -28,9 +34,10 @@ screenshot directory and `AMS_CPU_THROTTLE=4` slows every tab like a busy runner
 open stream connections after every step; a crashed tab reports the step, those figures and
 its last console lines, and the browser log is printed.
 
-Two steps skip on a stack that cannot run them, and fail under GitHub Actions: the relay
-call needs a TURN server (`AMS_TURN=1` makes its absence a failure), and search by meaning
-needs the model files from `bin/ams ai:fetch` (`AMS_AI=1` makes their absence a failure).
+Two steps skip on a stack that cannot run them. The relay call needs a TURN server;
+`AMS_TURN=1`, which CI sets, makes its absence a failure. Search by meaning needs the model
+files from `bin/ams ai:fetch`; under GitHub Actions or with `AMS_AI=1` their absence is a
+failure.
 
 Two `php -S` servers (one worker each) cannot answer each other's first federation lookup:
 the asked server fetches the asker's `/.well-known/ams` while the asker is still blocked on

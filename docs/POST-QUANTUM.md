@@ -11,7 +11,7 @@ this document does not repeat its library survey.
 a cryptographically relevant quantum computer exists. This applies to everything whose
 confidentiality rests on X25519, RSA or any other discrete-log or factoring problem,
 and it applies today: the recording has already happened by the time the computer
-arrives. This is the urgent part.
+arrives, which makes this the urgent threat.
 
 **Forgery.** A quantum attacker can forge Ed25519, ECDSA, RSA and BLS signatures. For
 most signatures that only matters while the attacker has the computer, at the moment
@@ -99,8 +99,8 @@ The implementation is the one the MLS hybrid ciphersuite already runs on:
 `openmls_rust_crypto` 0.6.0 (its `OpenMlsCrypto::hpke_seal` / `hpke_open`) over
 `hpke-rs` 0.7.0, `hpke-rs-rust-crypto` 0.7.0 and the RustCrypto `x-wing` 0.1.1 and
 `ml-kem` 0.3.4 crates, all already in `core/Cargo.lock`. No dependency was added and
-no new primitive was written: the module fixes the parameters and a versioned wire
-format, nothing else. libsodium's `crypto_kem_*` (option 2 of the earlier plan) is not
+no new primitive was written: the module only fixes the parameters and a versioned wire
+format. libsodium's `crypto_kem_*` (option 2 of the earlier plan) is not
 used because the vendored libsodium.js does not expose it.
 
 **Wire format, version 1:**
@@ -250,8 +250,8 @@ kept the identity secret, but neither could the X25519 seal it replaces).
 
 v3 seals each epoch key to every member with `crypto_box_seal` (X25519). The sealed
 keys and the ciphertext are stored on the server. Section 5 is the migration plan.
-Note that upgrading a conversation to MLS protects what follows, not what came
-before: the old epochs, their sealed keys and their ciphertext stay on the server and
+Upgrading a conversation to MLS protects what follows and leaves what came
+before as it was: the old epochs, their sealed keys and their ciphertext stay on the server and
 stay exposed to someone who copied them.
 
 ### 2.4 Call media

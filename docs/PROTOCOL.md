@@ -1,6 +1,6 @@
 # AMS protocol
 
-This document specifies exactly what AMS clients and the server exchange. The reference
+This document specifies what AMS clients and the server exchange. The reference
 implementations are [`src/Crypto/Protocol.php`](../src/Crypto/Protocol.php) (PHP, used for
 verification, seeding and tests) and [`public/assets/crypto.js`](../public/assets/crypto.js)
 (browser). Both are built on libsodium and are byte-for-byte compatible.

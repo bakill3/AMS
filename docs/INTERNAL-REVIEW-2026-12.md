@@ -5,6 +5,9 @@ with AI assistance, reading the code on the branch that became `main` in Decembe
 Nobody outside the project has reviewed AMS. Treat the absence of a finding here as
 "not found by us", nothing more.
 
+File paths in the fixes point to where that code lives now: the MLS core has since been split
+into modules under `core/src/mls/`, and most of `public/assets/app.js` moved to `public/assets/chat/`.
+
 ## Scope and method
 
 Areas: authentication and sessions, cryptographic state (MLS, the v3 protocol, browser
@@ -64,7 +67,7 @@ whose credential names another user, post as them, and keep the leaf after being
 removed (removal matches the member's own username). The server cannot see inside
 commits.
 
-Fix: `process` (core/src/mls.rs) now takes the leaves the caller admits. It lists every
+Fix: `process` (`core/src/mls/processing.rs`) now takes the leaves the caller admits. It lists every
 leaf a staged commit would add or put in place of an existing one (Add and Update
 proposals and the committer's update path) and refuses the commit if any is not
 admitted. A refused commit leaves the group exactly as it was: the provider store is
@@ -94,7 +97,7 @@ Someone signing in again on a browser that kept nothing, with no other device on
 was never added and saw every later message as "Encrypted to an epoch you were not part
 of". Every member's browser now adds a member's device that is bound in the log, not
 revoked and missing from the tree, after a random 2 to 12 s wait and a fresh check,
-using the same claim checks as any other added device (`addMissingDevices` in app.js,
+using the same claim checks as any other added device (`addMissingDevices` in `chat/membership.js`,
 `addDevices` in mls.js). This covers groups hosted on the member's server; a mirror of a
 remote group still accepts welcomes only for the committer's own devices. Registering a
 device needs a recent password or passkey proof (finding 4), so a stolen session alone
@@ -193,7 +196,7 @@ commit's row makes the client treat it as already handled). Backups are signed f
 exactly this reason; sync blobs should be too, and should never overwrite an entry
 that is already stored.
 
-Fix (`public/assets/device-sync.js`, `app.js`): the JSON inside the sealed box is
+Fix (`public/assets/device-sync.js`, `chat/realtime.js`): the JSON inside the sealed box is
 signed with the account's Ed25519 identity key under `"ams:device-sync:v2:"`, like
 backups, and names a random blob id, the sending and receiving device (row and device
 id) and the conversation. The receiver applies a blob only if the signature verifies
@@ -218,7 +221,7 @@ Two other session-carrying requests sat next to sealed posts.
   post. Moving the registration to the sealed path is not safe: a key is checked by
   nothing but membership, so an unauthenticated registration would let anyone fill the
   epoch's candidates (finding 12). Instead the member who makes a commit now registers
-  the new epoch's key right after it (`sealAfterCommit` in `public/assets/app.js`). The
+  the new epoch's key right after it (`sealAfterCommit` in `public/assets/chat/composer.js`). The
   commit already names its author to the server, so this tells it nothing new. The
   sender still registers before posting when the committer's registration did not
   arrive (closed tab, failed request, a commit made by an older client) or when a wrong
@@ -236,7 +239,7 @@ locally. The server could show one group's messages in another conversation and 
 replies to the wrong group. Fix: pin the conversation-to-group mapping when a group is
 created or joined.
 
-Fix (`public/assets/group-pins.js`, `app.js`): each device pins, in both directions,
+Fix (`public/assets/group-pins.js`, `chat/envelopes.js`): each device pins, in both directions,
 the first group it holds for a conversation: when a Welcome delivered for that
 conversation is joined, when this device re-keys it, or the first time a record names
 a group the device holds. Every conversation record is checked. A record that names a
@@ -250,7 +253,7 @@ kept next to the MLS snapshot and ignored once the device is re-registered.
 Unit tests (`tests/js/group-pins.test.mjs`) and a browser test where the server
 points a channel at another group of the same member.
 
-Binding inside MLS (`core/src/mls.rs`, `mls.js`, `group-pins.js`, the server's
+Binding inside MLS (`core/src/mls/binding.rs`, `mls.js`, `group-pins.js`, the server's
 `conversation_uid`): the conversation id is allocated by the server in the request that
 carries the founding Commit, so the creating device picks a random 16-byte
 `conversation_uid` instead and creates the group with a group context extension of
@@ -297,7 +300,7 @@ inspector. A bound group's uid is only as meaningful as the record that carries 
 server can still give a bound group's uid to a record with another numeric id and title
 and hide the original, which amounts to renaming the conversation.
 
-Tests: `core/tests/binding.rs` and unit tests in `core/src/mls.rs` (binding present
+Tests: `core/tests/binding.rs` and unit tests in `core/src/mls/tests.rs` (binding present
 after create and join, a Welcome for a group bound to another conversation, migration
 keeps the binding, a commit that changes the binding is refused, packages without the
 extension fit only unbound groups), `tests/js/group-pins.test.mjs`, PHPUnit
@@ -377,7 +380,7 @@ Fix (`src/Mls/DeliveryService.php`, `src/Repository/ConversationRepository.php`,
 four candidate keys, and a sealed tag is accepted under any of them. Each account may
 add one new candidate per epoch and each peer server two; registering a key already
 held costs nothing, so honest members, who all derive the same bytes, use one slot
-between them. The browser (`public/assets/app.js`) registers its own key and retries
+between them. The browser (`public/assets/chat/composer.js`) registers its own key and retries
 once when a sealed post is refused with 403, which is what a wrong first key causes.
 Integration tests cover a bogus first key locally and through a mirror.
 
