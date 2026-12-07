@@ -139,3 +139,80 @@ test('unadmitted() names tree leaves that are not admitted, including a right na
   assert.deepEqual(A.unadmitted([good, impostor, hidden], list, 2), [impostor, hidden]);
   assert.deepEqual(A.unadmitted([good], list, 2), []);
 });
+
+// Attribution (internal review 2, finding 2). The cases follow the review's probe: device
+// ids are client-chosen and unique only per account, and a stale remote leaf must never
+// turn into the local account with the same name.
+const D = 'd'.repeat(32);
+const key = (n) => C.b64(new Uint8Array(32).fill(n));
+const from = (list, identity, signatureKey, epoch) => A.attribute(list, { identity, signatureKey }, epoch);
+
+test('a sender is the candidate matching its whole credential and key, not its device id', () => {
+  // Local mallory registers a device whose id equals dave@honest's device id.
+  const mallory = account(3, 'mallory');
+  const row = mallory.add(D);
+  const c = {
+    current_epoch: 3,
+    device_ledger: [{ ...row, joined_epoch: 1, removed_epoch: null }],
+    remote_members: [{ address: 'dave@honest.example', devices: [D] }, { address: 'carol@evil.example', devices: [D] }],
+  };
+  // carol@evil's server logs dave's device id under carol, with carol's own key.
+  const proofs = new Map([
+    ['dave@honest.example', { devices: [{ device_id: D, mls_signature_public: key(1) }] }],
+    ['carol@evil.example', { devices: [{ device_id: D, mls_signature_public: key(2) }] }],
+  ]);
+  const list = A.candidates(c, logOf(mallory), proofs, verify).candidates;
+
+  assert.deepEqual(from(list, `mallory/${D}`, row.mls_signature_public, 3), { name: 'mallory', userId: 3, remote: false });
+  assert.deepEqual(from(list, `carol/${D}`, key(2), 3), { name: 'carol@evil.example', userId: 'carol@evil.example', remote: true });
+  assert.deepEqual(from(list, `carol@evil.example/${D}`, key(2), 3)?.name, 'carol@evil.example');
+  assert.deepEqual(from(list, `dave/${D}`, key(1), 3)?.name, 'dave@honest.example');
+  // Right credential, someone else's key; right key, someone else's name.
+  assert.equal(from(list, `dave/${D}`, key(2), 3), null);
+  assert.equal(from(list, `dave@honest.example/${D}`, row.mls_signature_public, 3), null);
+  assert.equal(from(list, `carol/${D}`, key(1), 3), null);
+});
+
+test('a remote-only leaf is never attributed to the local account with the same name', () => {
+  const X = 'a'.repeat(32);
+  const Y = 'b'.repeat(32);
+  const alice = account(1, 'alice');
+  const row = alice.add(Y);
+  // alice@evil lists only Y; its log also proves X.
+  const c = (current) => ({ current_epoch: current, device_ledger: [{ ...row, joined_epoch: 1, removed_epoch: null }], remote_members: [{ address: 'alice@evil.example', devices: [Y] }] });
+  const proofs = new Map([['alice@evil.example', { devices: [{ device_id: X, mls_signature_public: key(5) }, { device_id: Y, mls_signature_public: key(6) }] }]]);
+  const list = (current) => A.candidates(c(current), logOf(alice), proofs, verify).candidates;
+
+  // Catching up on an earlier epoch: the unlisted device is alice@evil's, never local alice.
+  assert.deepEqual(from(list(6), `alice/${X}`, key(5), 5), { name: 'alice@evil.example', userId: 'alice@evil.example', remote: true });
+  // At the current epoch it is not admitted, so it is nobody.
+  assert.equal(from(list(6), `alice/${X}`, key(5), 6), null);
+  // A leaf no candidate matches is nobody, whatever its credential says.
+  assert.equal(from(list(6), `alice/${'f'.repeat(32)}`, key(7), 6), null);
+  assert.equal(from(list(6), 'admin/x', key(7), 6), null);
+  // Local alice's own device is still hers.
+  assert.equal(from(list(6), `alice/${Y}`, row.mls_signature_public, 6)?.name, 'alice');
+});
+
+test('a credential and key that match two different people are attributed to neither', () => {
+  // A server logs a copy of local carol's device key for its own carol@evil.example.
+  const carol = account(4, 'carol');
+  const row = carol.add(D);
+  const c = { current_epoch: 2, device_ledger: [{ ...row, joined_epoch: 1, removed_epoch: null }], remote_members: [{ address: 'carol@evil.example', devices: [D] }] };
+  const proofs = new Map([['carol@evil.example', { devices: [{ device_id: D, mls_signature_public: row.mls_signature_public }] }]]);
+  const list = A.candidates(c, logOf(carol), proofs, verify).candidates;
+  assert.equal(from(list, `carol/${D}`, row.mls_signature_public, 2), null);
+  // Without the copy, carol's leaf is hers.
+  assert.equal(from(A.candidates(c, logOf(carol), new Map(), verify).candidates, `carol/${D}`, row.mls_signature_public, 2)?.name, 'carol');
+});
+
+test('a removed device is attributed only for the epochs it was in the tree', () => {
+  const bob = account(2, 'bob');
+  const row = bob.add('b'.repeat(32));
+  const c = { current_epoch: 9, device_ledger: [{ ...row, joined_epoch: 3, removed_epoch: 6 }] };
+  const list = A.candidates(c, logOf(bob), new Map(), verify).candidates;
+  assert.equal(from(list, `bob/${'b'.repeat(32)}`, row.mls_signature_public, 5)?.name, 'bob');
+  assert.equal(from(list, `bob/${'b'.repeat(32)}`, row.mls_signature_public, 6), null);
+  assert.equal(from(list, `bob/${'b'.repeat(32)}`, row.mls_signature_public, 2), null);
+  assert.equal(A.attribute(list, null, 5), null);
+});

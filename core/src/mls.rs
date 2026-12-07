@@ -255,6 +255,9 @@ pub struct Processed {
     /// last two change nothing.
     pub kind: String,
     pub sender: Option<String>,
+    /// For "message": the sender leaf's signature key, which together with `sender` (its
+    /// credential) is what the caller attributes the message by.
+    pub sender_key: Option<String>,
     #[serde(with = "serde_bytes")]
     pub plaintext: Option<Vec<u8>>,
     pub epoch: u64,
@@ -271,6 +274,16 @@ pub struct Processed {
 pub struct Leaf {
     pub identity: String,
     pub signature_key: String,
+}
+
+/// The outcome of `join_from_welcome`. With `refused` empty the group is stored; otherwise
+/// nothing is, and `refused` lists the leaves of the Welcome's tree that were not admitted.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Joined {
+    pub group_id: String,
+    pub epoch: u64,
+    pub refused: Vec<Leaf>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -467,12 +480,59 @@ impl MlsClient {
         Ok(())
     }
 
-    pub fn join_from_welcome(&self, welcome: &str) -> Result<String> {
+    /// Join a group from a Welcome, if every leaf of its tree is admitted.
+    ///
+    /// A Welcome carries the whole ratchet tree, and OpenMLS checks only that each leaf is
+    /// signed by its own key. Whoever made the group could have put a leaf called
+    /// `alice/<alice's device>` with a key of their own into it. So once the Welcome is
+    /// decrypted and its tree verified, `admitted_at` is called with the group's epoch and
+    /// returns the leaves the conversation admits at that epoch (the same list `process`
+    /// checks commits against). Every leaf but this device's own must be in it. Otherwise
+    /// nothing is stored, the key package is kept so the same Welcome can be tried again
+    /// once the caller knows more, and the result lists the refused leaves. An error from
+    /// `admitted_at` likewise stores nothing.
+    pub fn join_from_welcome<F>(&self, welcome: &str, admitted_at: F) -> Result<Joined>
+    where
+        F: FnOnce(u64) -> Result<Vec<Leaf>>,
+    {
+        let backup = self.provider.storage().values.read().map_err(|_| Error::Mls("store poisoned".into()))?.clone();
+        let restore = || -> Result<()> {
+            *self.provider.storage().values.write().map_err(|_| Error::Mls("store poisoned".into()))? = backup.clone();
+            Ok(())
+        };
+        let out = self.join_unchecked(welcome, admitted_at);
+        match &out {
+            Ok(joined) if joined.refused.is_empty() => {}
+            // Staging the Welcome already deleted the key package from the store.
+            _ => restore()?,
+        }
+        out
+    }
+
+    fn join_unchecked<F>(&self, welcome: &str, admitted_at: F) -> Result<Joined>
+    where
+        F: FnOnce(u64) -> Result<Vec<Leaf>>,
+    {
         let msg = MlsMessageIn::tls_deserialize_exact(unb64(welcome)?).map_err(mls)?;
         let MlsMessageBodyIn::Welcome(welcome) = msg.extract() else { return Err(Error::Input("not a welcome".into())) };
         let staged = StagedWelcome::new_from_welcome(&self.provider, &join_config(), welcome, None).map_err(mls)?;
-        let group = staged.into_group(&self.provider).map_err(mls)?;
-        Ok(String::from_utf8_lossy(group.group_id().as_slice()).into_owned())
+        let group_id = String::from_utf8_lossy(staged.group_context().group_id().as_slice()).into_owned();
+        let epoch = staged.group_context().epoch().as_u64();
+        let admitted = admitted_at(epoch)?;
+        let own = staged.own_leaf_index();
+        let refused: Vec<Leaf> = staged
+            .members()
+            .filter(|m| m.index != own)
+            .map(|m| Leaf {
+                identity: BasicCredential::try_from(m.credential).map(|c| String::from_utf8_lossy(c.identity()).into_owned()).unwrap_or_default(),
+                signature_key: b64(&m.signature_key),
+            })
+            .filter(|l| !admitted.contains(l))
+            .collect();
+        if refused.is_empty() {
+            staged.into_group(&self.provider).map_err(mls)?;
+        }
+        Ok(Joined { group_id, epoch, refused })
     }
 
     pub fn encrypt(&self, group_id: &str, plaintext: &[u8]) -> Result<String> {
@@ -495,6 +555,15 @@ impl MlsClient {
     /// its state before this call (so the same commit can be retried once the caller
     /// knows more), and the result is "refused".
     ///
+    /// An application message is decrypted only if its sender leaf is in `admitted` too,
+    /// which for messages is the list admitted at the group's current epoch. Checking every
+    /// leaf as it enters the tree is not enough on its own: a group joined before Welcomes
+    /// were checked can still hold a leaf nobody admitted, and a leaf admitted when it
+    /// entered can stop being admitted (its account gains a second identity key in the log,
+    /// or the conversation stops listing a remote device). Such a message is "refused" with
+    /// the sender leaf in `refused`, and its message key is restored with the rest of the
+    /// store, so it can be read once the caller admits the leaf.
+    ///
     /// Proposals sent on their own are not stored: AMS never sends them, and a stored
     /// Add proposal would be committed by this device's next self-update.
     pub fn process(&self, group_id: &str, message: &str, admitted: &[Leaf]) -> Result<Processed> {
@@ -516,7 +585,7 @@ impl MlsClient {
         let at = protocol.epoch().as_u64();
         let ours = protocol.group_id() == group.group_id();
         let application = protocol.content_type() == ContentType::Application;
-        let unchanged = |kind: &str| Processed { kind: kind.into(), sender: None, plaintext: None, epoch: current, refused: Vec::new(), problem: None };
+        let unchanged = |kind: &str| Processed { kind: kind.into(), sender: None, sender_key: None, plaintext: None, epoch: current, refused: Vec::new(), problem: None };
         if ours && at > current {
             group.keep(); // not touched
             return Ok(unchanged("ahead"));
@@ -534,19 +603,38 @@ impl MlsClient {
                 .map(|c| String::from_utf8_lossy(c.identity()).into_owned()),
             _ => None,
         };
+        // The sender's leaf in the tree the message was sent in. Application messages are
+        // only ever decrypted at the current epoch (no past epochs are kept), so that is the
+        // current tree, and the leaf must carry the credential OpenMLS verified against.
+        let sender_leaf = match processed.sender() {
+            Sender::Member(index) => group
+                .member_at(*index)
+                .filter(|m| &m.credential == processed.credential())
+                .map(|m| Leaf { identity: sender.clone().unwrap_or_default(), signature_key: b64(&m.signature_key) }),
+            _ => None,
+        };
+        let sender_key = sender_leaf.as_ref().map(|l| l.signature_key.clone());
         let epoch = group.epoch().as_u64();
+        let refuse = |refused: Vec<Leaf>, problem: Option<String>| Processed { kind: "refused".into(), sender: sender.clone(), sender_key: sender_key.clone(), plaintext: None, epoch, refused, problem };
         let (kind, plaintext) = match processed.into_content() {
-            ProcessedMessageContent::ApplicationMessage(m) => ("message", Some(m.into_bytes())),
+            ProcessedMessageContent::ApplicationMessage(m) => {
+                match &sender_leaf {
+                    Some(leaf) if admitted.contains(leaf) => {}
+                    Some(leaf) => return Ok(refuse(vec![leaf.clone()], None)),
+                    None => return Ok(refuse(Vec::new(), Some("The sender of this message is not a member of the MLS group.".to_owned()))),
+                }
+                ("message", Some(m.into_bytes()))
+            }
             ProcessedMessageContent::StagedCommitMessage(staged) => {
                 // A GroupContextExtensions proposal replaces the whole extension list, so a
                 // member could drop or rewrite the binding. OpenMLS accepts that; AMS does not.
                 if binding_data(staged.group_context().extensions()) != binding_data(group.extensions()) {
                     let problem = Some("This commit would change which conversation the MLS group is bound to. It was not applied.".to_owned());
-                    return Ok(Processed { kind: "refused".into(), sender, plaintext: None, epoch, refused: Vec::new(), problem });
+                    return Ok(refuse(Vec::new(), problem));
                 }
                 let refused: Vec<Leaf> = new_leaves(&staged).into_iter().filter(|l| !admitted.contains(l)).collect();
                 if !refused.is_empty() {
-                    return Ok(Processed { kind: "refused".into(), sender, plaintext: None, epoch, refused, problem: None });
+                    return Ok(refuse(refused, None));
                 }
                 group.merge_staged_commit(&self.provider, *staged).map_err(mls)?;
                 ("commit", None)
@@ -561,7 +649,8 @@ impl MlsClient {
             }
         };
         group.keep();
-        Ok(Processed { kind: kind.into(), sender, plaintext, epoch: group.epoch().as_u64().max(epoch), refused: Vec::new(), problem: None })
+        let epoch = group.epoch().as_u64().max(epoch);
+        Ok(Processed { kind: kind.into(), sender, sender_key, plaintext, epoch, refused: Vec::new(), problem: None })
     }
 
     // The readers below change nothing, so they keep the group cached whatever happens.
@@ -640,7 +729,7 @@ mod tests {
         alice.create_group(gid).unwrap();
         let add = alice.add_members(gid, &[bob.key_package().unwrap()]).unwrap();
         alice.merge_pending_commit(gid).unwrap();
-        bob.join_from_welcome(add.welcome.as_deref().unwrap()).unwrap();
+        bob.join_from_welcome(add.welcome.as_deref().unwrap(), |_| Ok(vec![alice.leaf()])).unwrap();
 
         let stranger = MlsClient::new("carol/x").unwrap();
         let msg = MlsMessageIn::tls_deserialize_exact(unb64(&stranger.key_package().unwrap()).unwrap()).unwrap();
@@ -666,7 +755,7 @@ mod tests {
         alice.create_bound_group(gid, CIPHERSUITE, &Binding::new(UID, "a.example").unwrap()).unwrap();
         let add = alice.add_members(gid, &[bob.key_package().unwrap()]).unwrap();
         alice.merge_pending_commit(gid).unwrap();
-        bob.join_from_welcome(add.welcome.as_deref().unwrap()).unwrap();
+        bob.join_from_welcome(add.welcome.as_deref().unwrap(), |_| Ok(vec![alice.leaf()])).unwrap();
         (alice, bob)
     }
 
@@ -705,7 +794,7 @@ mod tests {
         // Staging the refused commits must not have cost alice the epoch's secrets.
         bob.clear_pending_commit(gid).unwrap();
         let ct = bob.encrypt(gid, b"still here").unwrap();
-        let out = alice.process(gid, &ct, &[]).unwrap();
+        let out = alice.process(gid, &ct, &[bob.leaf()]).unwrap();
         assert_eq!(out.plaintext.as_deref(), Some(&b"still here"[..]));
     }
 

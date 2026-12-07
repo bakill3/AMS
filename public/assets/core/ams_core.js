@@ -397,28 +397,21 @@ export class MlsClient {
         }
     }
     /**
+     * `admittedAt(epoch)` returns the array of {identity, signatureKey} the conversation
+     * admits at the group's epoch; it may throw. Returns {groupId, epoch, refused}: the
+     * group is stored only if `refused` is empty (see `mls::MlsClient::join_from_welcome`).
      * @param {string} welcome
-     * @returns {string}
+     * @param {(epoch: number) => Array<{identity: string, signatureKey: string}>} admitted_at
+     * @returns {any}
      */
-    joinFromWelcome(welcome) {
-        let deferred3_0;
-        let deferred3_1;
-        try {
-            const ptr0 = passStringToWasm0(welcome, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-            const len0 = WASM_VECTOR_LEN;
-            const ret = wasm.mlsclient_joinFromWelcome(this.__wbg_ptr, ptr0, len0);
-            var ptr2 = ret[0];
-            var len2 = ret[1];
-            if (ret[3]) {
-                ptr2 = 0; len2 = 0;
-                throw takeFromExternrefTable0(ret[2]);
-            }
-            deferred3_0 = ptr2;
-            deferred3_1 = len2;
-            return getStringFromWasm0(ptr2, len2);
-        } finally {
-            wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+    joinFromWelcome(welcome, admitted_at) {
+        const ptr0 = passStringToWasm0(welcome, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.mlsclient_joinFromWelcome(this.__wbg_ptr, ptr0, len0, admitted_at);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
         }
+        return takeFromExternrefTable0(ret[0]);
     }
     /**
      * Returns an object with commit and welcome (both base64 MLS messages).
@@ -543,10 +536,11 @@ export class MlsClient {
         return this;
     }
     /**
-     * Returns an object with kind (message, commit, proposal, own, own-commit, refused), plaintext
-     * and sender when it is a message, and for refused the leaves that were not admitted.
+     * Returns an object with kind (message, commit, proposal, own, own-commit, refused), plaintext,
+     * sender and sender_key when it is a message, and for refused the leaves that were not admitted.
      * `admitted` is an array of {identity, signatureKey}: the only leaves a commit may add
-     * or replace. A commit that would put any other leaf in the tree is not merged.
+     * or replace, and the only leaves an application message is read from. Anything else
+     * is refused and leaves the group as it was.
      * @param {string} group_id
      * @param {string} message
      * @param {any} admitted
@@ -1282,6 +1276,10 @@ function __wbg_get_imports() {
         },
         __wbg_call_40b008ba32f73991: function() { return handleError(function (arg0, arg1) {
             const ret = arg0.call(arg1);
+            return ret;
+        }, arguments); },
+        __wbg_call_57c3c06116a4b036: function() { return handleError(function (arg0, arg1, arg2) {
+            const ret = arg0.call(arg1, arg2);
             return ret;
         }, arguments); },
         __wbg_call_a410eb4b59ed5965: function() { return handleError(function (arg0, arg1, arg2) {

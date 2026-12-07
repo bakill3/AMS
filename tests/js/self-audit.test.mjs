@@ -465,3 +465,30 @@ test('compact range roots match the reference tree for every size', async () => 
     frontier = await T.compactAppend(frontier, n, await T.leafHash(payloads[n]));
   }
 });
+
+// Internal review 2, finding 4: an entry of a type the log does not have is a problem,
+// never an identity key that contacts would encrypt to.
+test('an entry of an unknown type is a problem in the audit and the scan, not an identity key', async () => {
+  const log = honestLog();
+  const evil = b64(sodium.randombytes_buf(32));
+  log.push(JSON.stringify({ v: 1, type: 'x', user_id: ME.id, username: ME.username, box_public: evil, sign_public: evil, logged_at: '2026-12-01T00:00:00Z' }));
+  const at = log.length - 1;
+  const srv = server(log);
+  const { audited, scan } = await run(srv);
+  assert.equal(audited.ok, false);
+  assert.ok(audited.problems.some((p) => p.includes(`#${at}`) && p.includes('unknown type')), audited.problems.join(' | '));
+  assert.deepEqual(audited.keys.get(ME.id).map((k) => k.box), [IDENTITY.box], 'the entry is not read as an identity key');
+  assert.ok(scan.problems.some((p) => p.includes(`#${at}`) && p.includes('unknown type')), scan.problems.join(' | '));
+});
+
+test('an entry whose type is not a string is not an identity key either', async () => {
+  const log = honestLog();
+  const evil = b64(sodium.randombytes_buf(32));
+  log.push(JSON.stringify({ v: 1, type: true, user_id: ME.id, username: ME.username, box_public: evil, sign_public: evil, logged_at: '2026-12-01T00:00:00Z' }));
+  log.push(JSON.stringify({ v: 1, user_id: ME.id, username: ME.username, box_public: evil, sign_public: evil, logged_at: '2026-12-01T00:00:00Z' }));
+  const srv = server(log);
+  const { audited, scan } = await run(srv);
+  assert.deepEqual(audited.keys.get(ME.id).map((k) => k.box), [IDENTITY.box]);
+  assert.equal(audited.problems.filter((p) => p.includes('unknown type')).length, 2, audited.problems.join(' | '));
+  assert.equal(scan.problems.filter((p) => p.includes('unknown type')).length, 2, scan.problems.join(' | '));
+});

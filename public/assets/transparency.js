@@ -115,9 +115,13 @@ export async function audit(sodium, api, userIds) {
     problems.push(`Only ${seenBy} of ${pinnedWitnesses.size} witnesses have confirmed this log (need ${quorum}).`);
   }
 
-  // Two kinds of entry share the log: `identity` binds an account to its X25519 and
-  // Ed25519 keys; `device` binds one MLS signature key to the account. Keep them apart
-  // so a new device never looks like a swapped identity.
+  // Three kinds of entry share the log: `identity` binds an account to its X25519 and
+  // Ed25519 keys; `device` binds one MLS signature key to the account and
+  // `device-revoked` withdraws it. Keep them apart so a new device never looks like a
+  // swapped identity. Any other type is a problem, never an identity key: a server could
+  // otherwise log {type: "x", box_public: <its own key>} and have contacts encrypt to it
+  // while the owner's audit, which looks only at identity entries, stays quiet (internal
+  // review 2, finding 4).
   const keys = new Map();
   const devices = new Map();
   const indices = new Map();
@@ -133,7 +137,8 @@ export async function audit(sodium, api, userIds) {
         seen.add(entry.index);
         if (p.type === 'device') bound.push({ deviceId: p.device_id, mlsSign: p.mls_signature_public, username: p.username, index: entry.index });
         else if (p.type === 'device-revoked') { for (const b of bound) if (b.deviceId === p.device_id) b.revoked = entry.index; }
-        else verified.push({ box: p.box_public, sign: p.sign_public, username: p.username, index: entry.index });
+        else if (p.type === 'identity') verified.push({ box: p.box_public, sign: p.sign_public, username: p.username, index: entry.index });
+        else problems.push(`Log entry #${entry.index} for user #${userId} has an unknown type (${unknownType(p.type)}).`);
       } else {
         problems.push(`An inclusion proof for user #${userId} is invalid.`);
       }
@@ -291,11 +296,13 @@ const compact = (index, p) => ({
   index, user: p.user_id, type: p.type, device: p.device_id, key: p.mls_signature_public, box: p.box_public, sign: p.sign_public,
 });
 
+const unknownType = (t) => JSON.stringify(t)?.slice(0, 40) ?? String(t);
+
 function describe(e) {
   if (e.type === 'identity') return 'identity key';
   if (e.type === 'device') return `device ${short(e.device)} added`;
   if (e.type === 'device-revoked') return `device ${short(e.device)} revoked`;
-  return String(e.type);
+  return `unknown type ${unknownType(e.type)}`;
 }
 
 /** Problems in everything the scans so far found about this account. */
@@ -324,6 +331,8 @@ function judge(s, me, identity, device, audited, head) {
     } else if (e.type === 'device-revoked') {
       const d = devices.get(e.device);
       if (d && d.revoked === null) d.revoked = e.index;
+    } else if (e.type !== 'identity') {
+      out.push(`Log entry #${e.index} names your account with an unknown type (${unknownType(e.type)}).`);
     }
   }
   // Device state needs the whole log: a partial scan has not seen later revocations yet.

@@ -127,7 +127,7 @@ fn mls_group_lifecycle() {
     // Alice adds Bob: commit for existing members, welcome for Bob.
     let out = alice.add_members(gid, &[bob.key_package().unwrap()]).unwrap();
     alice.merge_pending_commit(gid).unwrap();
-    assert_eq!(bob.join_from_welcome(out.welcome.as_deref().unwrap()).unwrap(), gid);
+    assert_eq!(bob.join_from_welcome(out.welcome.as_deref().unwrap(), |_| Ok(all.to_vec())).unwrap().group_id, gid);
     assert_eq!(alice.epoch(gid).unwrap(), 1);
     assert_eq!(bob.epoch(gid).unwrap(), 1);
 
@@ -148,7 +148,7 @@ fn mls_group_lifecycle() {
     let out = bob.add_members(gid, &[carol.key_package().unwrap()]).unwrap();
     bob.merge_pending_commit(gid).unwrap();
     assert_eq!(alice.process(gid, &out.commit, &all).unwrap().kind, "commit");
-    carol.join_from_welcome(out.welcome.as_deref().unwrap()).unwrap();
+    carol.join_from_welcome(out.welcome.as_deref().unwrap(), |_| Ok(all.to_vec())).unwrap();
     assert_eq!(alice.epoch(gid).unwrap(), 2);
     assert_eq!(alice.members(gid).unwrap().len(), 3);
 
@@ -201,7 +201,7 @@ fn mls_snapshots_see_every_change_made_through_cached_groups() {
     alice.create_group(gid).unwrap();
     let out = alice.add_members(gid, &[bob.key_package().unwrap()]).unwrap();
     alice.merge_pending_commit(gid).unwrap();
-    bob.join_from_welcome(out.welcome.as_deref().unwrap()).unwrap();
+    bob.join_from_welcome(out.welcome.as_deref().unwrap(), |_| Ok(vec![alice.leaf()])).unwrap();
 
     // Sender: three messages through the cached group, then a restored copy sends a
     // fourth. Bob accepts all four only if the copy continued the ratchet.
@@ -211,17 +211,17 @@ fn mls_snapshots_see_every_change_made_through_cached_groups() {
 
     // Receiver: the first message through the cached group, then a restored copy must
     // refuse it (its key is gone from the store) and read the rest.
-    assert_eq!(bob.process(gid, &sent[0], &[]).unwrap().plaintext.unwrap(), b"m0");
+    assert_eq!(bob.process(gid, &sent[0], &[alice.leaf()]).unwrap().plaintext.unwrap(), b"m0");
     let bob2 = MlsClient::from_snapshot(&bob.snapshot().unwrap()).unwrap();
-    assert!(bob2.process(gid, &sent[0], &[]).is_err(), "a used message key came back from the snapshot");
-    assert_eq!(bob2.process(gid, &sent[1], &[]).unwrap().plaintext.unwrap(), b"m1");
+    assert!(bob2.process(gid, &sent[0], &[alice.leaf()]).is_err(), "a used message key came back from the snapshot");
+    assert_eq!(bob2.process(gid, &sent[1], &[alice.leaf()]).unwrap().plaintext.unwrap(), b"m1");
 
     // A failed call drops the cached copy; the next call reads the store and goes on.
     assert!(bob.process(gid, "not even base64!", &[]).is_err());
     assert!(bob.process(gid, &out.commit, &[]).is_err(), "an old commit is refused");
-    assert_eq!(bob.process(gid, &sent[1], &[]).unwrap().plaintext.unwrap(), b"m1");
-    assert_eq!(bob.process(gid, &sent[2], &[]).unwrap().plaintext.unwrap(), b"m2");
-    assert_eq!(bob.process(gid, &fourth, &[]).unwrap().plaintext.unwrap(), b"m3");
+    assert_eq!(bob.process(gid, &sent[1], &[alice.leaf()]).unwrap().plaintext.unwrap(), b"m1");
+    assert_eq!(bob.process(gid, &sent[2], &[alice.leaf()]).unwrap().plaintext.unwrap(), b"m2");
+    assert_eq!(bob.process(gid, &fourth, &[alice.leaf()]).unwrap().plaintext.unwrap(), b"m3");
 
     // A commit moves the cached group and the store together.
     let upd = bob.self_update(gid).unwrap();
@@ -248,7 +248,7 @@ fn mls_rejects_commit_from_a_non_member() {
     alice.create_group(gid).unwrap();
     let out = alice.add_members(gid, &[bob.key_package().unwrap()]).unwrap();
     alice.merge_pending_commit(gid).unwrap();
-    bob.join_from_welcome(out.welcome.as_deref().unwrap()).unwrap();
+    bob.join_from_welcome(out.welcome.as_deref().unwrap(), |_| Ok(vec![alice.leaf()])).unwrap();
 
     // Mallory forges a group of the same id and tries to push a commit into it.
     mallory.create_group(gid).unwrap();
@@ -291,11 +291,11 @@ fn mls_groups_can_be_created_on_any_supported_ciphersuite() {
         alice.create_group_with("g", suite).unwrap();
         let add = alice.add_members("g", &[kp]).unwrap();
         alice.merge_pending_commit("g").unwrap();
-        bob.join_from_welcome(add.welcome.as_deref().unwrap()).unwrap();
+        bob.join_from_welcome(add.welcome.as_deref().unwrap(), |_| Ok(vec![alice.leaf()])).unwrap();
         assert_eq!(alice.group_ciphersuite("g").unwrap(), name);
         assert_eq!(bob.group_ciphersuite("g").unwrap(), name);
         let ct = alice.encrypt("g", b"hi").unwrap();
-        let out = bob.process("g", &ct, &[]).unwrap();
+        let out = bob.process("g", &ct, &[alice.leaf()]).unwrap();
         assert_eq!(out.plaintext.as_deref(), Some(&b"hi"[..]), "message round-trips on {name}");
     }
     assert!(ciphersuite_by_name("MLS_NOPE").is_err());
@@ -314,7 +314,7 @@ fn mls_refuses_a_commit_that_adds_an_unadmitted_leaf() {
     alice.create_group(gid).unwrap();
     let add = alice.add_members(gid, &[mallory.key_package().unwrap()]).unwrap();
     alice.merge_pending_commit(gid).unwrap();
-    mallory.join_from_welcome(add.welcome.as_deref().unwrap()).unwrap();
+    mallory.join_from_welcome(add.welcome.as_deref().unwrap(), |_| Ok(vec![alice.leaf()])).unwrap();
 
     let evil = mallory.add_members(gid, &[impostor.key_package().unwrap()]).unwrap();
     mallory.merge_pending_commit(gid).unwrap();
@@ -346,7 +346,7 @@ fn mls_refuses_a_path_update_that_is_not_admitted() {
     alice.create_group(gid).unwrap();
     let add = alice.add_members(gid, &[mallory.key_package().unwrap()]).unwrap();
     alice.merge_pending_commit(gid).unwrap();
-    mallory.join_from_welcome(add.welcome.as_deref().unwrap()).unwrap();
+    mallory.join_from_welcome(add.welcome.as_deref().unwrap(), |_| Ok(vec![alice.leaf()])).unwrap();
 
     let update = mallory.self_update(gid).unwrap();
     mallory.merge_pending_commit(gid).unwrap();
@@ -368,7 +368,7 @@ fn mls_reports_messages_from_epochs_it_has_not_reached_or_no_longer_holds() {
     alice.create_group(gid).unwrap();
     let add = alice.add_members(gid, &[bob.key_package().unwrap()]).unwrap();
     alice.merge_pending_commit(gid).unwrap();
-    bob.join_from_welcome(add.welcome.as_deref().unwrap()).unwrap();
+    bob.join_from_welcome(add.welcome.as_deref().unwrap(), |_| Ok(vec![alice.leaf()])).unwrap();
     let all = [alice.leaf(), bob.leaf()];
 
     // A commit bob has not seen, then a message in the epoch it starts.
@@ -381,7 +381,7 @@ fn mls_reports_messages_from_epochs_it_has_not_reached_or_no_longer_holds() {
 
     // Once the commit is merged, the same message decrypts.
     assert_eq!(bob.process(gid, &first.commit, &all).unwrap().kind, "commit");
-    let out = bob.process(gid, &ahead, &[]).unwrap();
+    let out = bob.process(gid, &ahead, &all).unwrap();
     assert_eq!(out.kind, "message");
     assert_eq!(out.plaintext.as_deref(), Some(&b"next epoch"[..]));
 
@@ -393,7 +393,7 @@ fn mls_reports_messages_from_epochs_it_has_not_reached_or_no_longer_holds() {
     let before = alice.encrypt(gid, b"before carol").unwrap();
     let add = alice.add_members(gid, &[carol.key_package().unwrap()]).unwrap();
     alice.merge_pending_commit(gid).unwrap();
-    carol.join_from_welcome(add.welcome.as_deref().unwrap()).unwrap();
+    carol.join_from_welcome(add.welcome.as_deref().unwrap(), |_| Ok(vec![alice.leaf(), bob.leaf()])).unwrap();
     assert_eq!(carol.process(gid, &before, &[]).unwrap().kind, "past");
 
     // A message of another group is still an error, not "past".

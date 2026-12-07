@@ -239,17 +239,14 @@ final class Federation
             if (!is_array($payload) || ($payload['username'] ?? null) !== $username) {
                 throw new FederationException("{$host} served a log entry for someone else.");
             }
-            switch ($payload['type'] ?? '') {
-                case 'identity':
-                    $identity = $payload;
-                    break;
-                case 'device':
-                    $boundDevices[(string) $payload['device_id']] = (string) $payload['mls_signature_public'];
-                    break;
-                case 'device-revoked':
-                    unset($boundDevices[(string) $payload['device_id']]);
-                    break;
-            }
+            // match compares strictly; a switch would take `"type": true` for 'identity'. A type
+            // the log does not have is refused rather than skipped (internal review 2, finding 4).
+            match ($payload['type'] ?? null) {
+                'identity' => $identity = $payload,
+                'device' => $boundDevices[(string) ($payload['device_id'] ?? '')] = (string) ($payload['mls_signature_public'] ?? ''),
+                'device-revoked' => $boundDevices = array_diff_key($boundDevices, [(string) ($payload['device_id'] ?? '') => true]),
+                default => throw new FederationException("{$host} served a log entry of an unknown type."),
+            };
         }
         if ($identity === null) {
             throw new FederationException("{$host} has no identity entry for {$username} in its log.");

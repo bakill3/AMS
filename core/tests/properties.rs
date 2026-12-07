@@ -77,7 +77,7 @@ fn mls_pair(gid: &str) -> (MlsClient, MlsClient) {
     alice.create_group(gid).unwrap();
     let add = alice.add_members(gid, &[bob.key_package().unwrap()]).unwrap();
     alice.merge_pending_commit(gid).unwrap();
-    bob.join_from_welcome(add.welcome.as_deref().unwrap()).unwrap();
+    bob.join_from_welcome(add.welcome.as_deref().unwrap(), |_| Ok(vec![alice.leaf()])).unwrap();
     (alice, bob)
 }
 
@@ -109,7 +109,7 @@ proptest! {
         for input in [&text, &b64] {
             let _ = client.key_package_info(input);
             let _ = client.key_package_ciphersuite(input);
-            let _ = client.join_from_welcome(input);
+            let _ = client.join_from_welcome(input, |_| Ok(Vec::new()));
             let _ = client.process("g", input, &[]);
             let _ = client.add_members("g", &[input.clone()]);
         }
@@ -182,8 +182,8 @@ proptest! {
     ) {
         let (alice, bob) = mls_pair("g");
         let ct = alice.encrypt("g", &plaintext).unwrap();
-        prop_assert!(not_accepted(bob.process("g", &damaged_b64(&ct, &d), &[])), "accepted a message damaged by {d:?}");
-        let got = bob.process("g", &ct, &[]).unwrap();
+        prop_assert!(not_accepted(bob.process("g", &damaged_b64(&ct, &d), &[alice.leaf()])), "accepted a message damaged by {d:?}");
+        let got = bob.process("g", &ct, &[alice.leaf()]).unwrap();
         prop_assert_eq!(got.kind, "message");
         prop_assert_eq!(got.sender.as_deref(), Some("alice/a"));
         prop_assert_eq!(got.plaintext.unwrap(), plaintext);
@@ -207,7 +207,7 @@ proptest! {
         let bob = MlsClient::new("bob/b").unwrap();
         alice.create_group("g").unwrap();
         let welcome = alice.add_members("g", &[bob.key_package().unwrap()]).unwrap().welcome.unwrap();
-        prop_assert!(bob.join_from_welcome(&damaged_b64(&welcome, &d)).is_err(), "accepted a welcome damaged by {d:?}");
+        prop_assert!(bob.join_from_welcome(&damaged_b64(&welcome, &d), |_| Ok(vec![alice.leaf()])).is_err(), "accepted a welcome damaged by {d:?}");
     }
 
     #[test]
@@ -303,7 +303,7 @@ proptest! {
         prop_assert_eq!(restored.epoch("g").unwrap(), alice.epoch("g").unwrap());
         for m in &messages {
             let ct = alice.encrypt("g", m).unwrap();
-            prop_assert_eq!(restored.process("g", &ct, &[]).unwrap().plaintext.unwrap(), m.clone());
+            prop_assert_eq!(restored.process("g", &ct, &[alice.leaf()]).unwrap().plaintext.unwrap(), m.clone());
         }
     }
 }

@@ -14,6 +14,16 @@ impl From<Error> for JsValue {
     }
 }
 
+#[wasm_bindgen]
+extern "C" {
+    /// A JavaScript function `(epoch: number) => Leaf[]`.
+    #[wasm_bindgen(typescript_type = "(epoch: number) => Array<{identity: string, signatureKey: string}>")]
+    pub type AdmittedAt;
+
+    #[wasm_bindgen(method, catch)]
+    fn call(this: &AdmittedAt, context: &JsValue, epoch: f64) -> Result<JsValue, JsValue>;
+}
+
 fn js<T: Serialize>(v: &T) -> JsResult<JsValue> {
     // Plain objects rather than Map, and Uint8Array for byte vectors.
     v.serialize(&serde_wasm_bindgen::Serializer::new().serialize_maps_as_objects(true)).map_err(|e| JsValue::from_str(&e.to_string()))
@@ -349,19 +359,29 @@ impl MlsClient {
         Ok(self.0.clear_pending_commit(group_id)?)
     }
 
+    /// `admittedAt(epoch)` returns the array of {identity, signatureKey} the conversation
+    /// admits at the group's epoch; it may throw. Returns {groupId, epoch, refused}: the
+    /// group is stored only if `refused` is empty (see `mls::MlsClient::join_from_welcome`).
     #[wasm_bindgen(js_name = joinFromWelcome)]
-    pub fn join_from_welcome(&self, welcome: &str) -> JsResult<String> {
-        Ok(self.0.join_from_welcome(welcome)?)
+    pub fn join_from_welcome(&self, welcome: &str, admitted_at: &AdmittedAt) -> JsResult<JsValue> {
+        let joined = self.0.join_from_welcome(welcome, |epoch| {
+            let leaves = admitted_at
+                .call(&JsValue::NULL, epoch as f64)
+                .map_err(|e| Error::Input(format!("admitted leaves: {}", e.as_string().unwrap_or_else(|| format!("{e:?}")))))?;
+            serde_wasm_bindgen::from_value(leaves).map_err(|e| Error::Input(format!("admitted leaves: {e}")))
+        })?;
+        js(&joined)
     }
 
     pub fn encrypt(&self, group_id: &str, plaintext: &[u8]) -> JsResult<String> {
         Ok(self.0.encrypt(group_id, plaintext)?)
     }
 
-    /// Returns an object with kind (message, commit, proposal, own, own-commit, refused), plaintext
-    /// and sender when it is a message, and for refused the leaves that were not admitted.
+    /// Returns an object with kind (message, commit, proposal, own, own-commit, refused), plaintext,
+    /// sender and sender_key when it is a message, and for refused the leaves that were not admitted.
     /// `admitted` is an array of {identity, signatureKey}: the only leaves a commit may add
-    /// or replace. A commit that would put any other leaf in the tree is not merged.
+    /// or replace, and the only leaves an application message is read from. Anything else
+    /// is refused and leaves the group as it was.
     pub fn process(&self, group_id: &str, message: &str, admitted: JsValue) -> JsResult<JsValue> {
         let admitted: Vec<mls::Leaf> = serde_wasm_bindgen::from_value(admitted).map_err(|e| JsValue::from_str(&format!("admitted leaves: {e}")))?;
         js(&self.0.process(group_id, message, &admitted)?)

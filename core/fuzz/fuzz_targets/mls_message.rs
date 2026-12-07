@@ -13,7 +13,7 @@ thread_local! {
         alice.create_group("g").unwrap();
         let add = alice.add_members("g", &[bob.key_package().unwrap()]).unwrap();
         alice.merge_pending_commit("g").unwrap();
-        bob.join_from_welcome(add.welcome.as_deref().unwrap()).unwrap();
+        bob.join_from_welcome(add.welcome.as_deref().unwrap(), |_| Ok(vec![alice.leaf()])).unwrap();
         bob
     };
 }

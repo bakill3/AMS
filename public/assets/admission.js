@@ -27,6 +27,11 @@
 // happened, so refusing them would also refuse honest commits from before it. A revoked
 // device left in the tree is reported by the server as stale, which blocks sending until a
 // member commits its removal.
+//
+// The same candidates decide who a message is from (attribute below, internal review 2,
+// finding 2). Device ids are chosen by clients and are unique only per account, so a
+// device id alone names nobody: the sender leaf's whole credential and its signature key
+// must match one candidate, and the candidate says whose device it is.
 
 export const bindingStatement = (userId, deviceId, mlsPublic) => `ams:device:v1:${userId}:${deviceId}:${mlsPublic}`;
 
@@ -38,7 +43,9 @@ export const bindingStatement = (userId, deviceId, mlsPublic) => `ams:device:v1:
  * @param {{keys: Map<number, object[]>, devices: Map<number, object[]>}|null} log  verified audit() result
  * @param {Map<string, {devices: {device_id: string, mls_signature_public: string}[]}>} proofs  remote lookups by address
  * @param {(signatureB64: string, statement: string, keyB64: string) => boolean} verify  Ed25519 detached verification
- * @returns {{candidates: {identity: string, signatureKey: string, from: number, until: number}[], skipped: string[]}}
+ * @returns {{candidates: {identity: string, signatureKey: string, from: number, until: number, owner: string, userId: number|string, remote: boolean}[], skipped: string[]}}
+ *   owner is the username of a local account or the address of a remote one; userId is the
+ *   local account id, or the address for a remote one.
  */
 export function candidates(c, log, proofs, verify) {
   const out = [];
@@ -46,7 +53,7 @@ export function candidates(c, log, proofs, verify) {
   for (const row of c.device_ledger ?? []) {
     const reason = ledgerProblem(row, log, verify);
     if (typeof reason === 'string') { skipped.push(reason); continue; }
-    out.push({ ...reason, from: row.joined_epoch, until: row.removed_epoch ?? Infinity });
+    out.push({ ...reason, from: row.joined_epoch, until: row.removed_epoch ?? Infinity, userId: row.user_id, remote: false });
   }
   const current = Number(c.current_epoch ?? 0);
   for (const m of remoteMembers(c)) {
@@ -56,8 +63,9 @@ export function candidates(c, log, proofs, verify) {
     for (const d of proven.devices ?? []) {
       const until = m.devices.includes(d.device_id) ? Infinity : current;
       // Clients on other servers name themselves either way (see packageProblem in mls.js).
-      out.push({ identity: `${name}/${d.device_id}`, signatureKey: d.mls_signature_public, from: -Infinity, until });
-      out.push({ identity: `${m.address}/${d.device_id}`, signatureKey: d.mls_signature_public, from: -Infinity, until });
+      const owner = { owner: m.address, userId: m.address, remote: true };
+      out.push({ identity: `${name}/${d.device_id}`, signatureKey: d.mls_signature_public, from: -Infinity, until, ...owner });
+      out.push({ identity: `${m.address}/${d.device_id}`, signatureKey: d.mls_signature_public, from: -Infinity, until, ...owner });
     }
   }
   return { candidates: out, skipped };
@@ -77,12 +85,36 @@ function ledgerProblem(row, log, verify) {
   let signed = false;
   try { signed = verify(row.registration_signature ?? '', bindingStatement(row.user_id, row.device_id, bound.mlsSign), identity.sign); } catch { signed = false; }
   if (!signed) return `${label}: not signed by the account's identity key`;
-  return { identity: `${username}/${row.device_id}`, signatureKey: bound.mlsSign };
+  return { identity: `${username}/${row.device_id}`, signatureKey: bound.mlsSign, owner: username };
 }
 
 /** The leaves admitted in the tree at a given epoch, as the core expects them. */
 export function leavesAt(list, epoch) {
   return list.filter((l) => l.from <= epoch && epoch < l.until).map(({ identity, signatureKey }) => ({ identity, signatureKey }));
+}
+
+/**
+ * Who sent a message, from its sender leaf as the core reports it ({identity, signatureKey}).
+ * The leaf must equal a candidate admitted at `epoch` in both credential and key; the
+ * credential of a remote device names the member (`name/device` or `address/device`),
+ * so a device id that another member also uses matches only its own owner. If no
+ * candidate matches, or candidates of two different people do (a server can log a copy of
+ * someone's public key under another account), the sender is unknown: null, never a guess
+ * from the username part of the credential.
+ *
+ * @returns {{name: string, userId: number|string, remote: boolean}|null}
+ */
+export function attribute(list, sender, epoch) {
+  if (typeof sender?.identity !== 'string' || typeof sender?.signatureKey !== 'string') return null;
+  const owners = new Map();
+  for (const l of list) {
+    if (l.identity !== sender.identity || l.signatureKey !== sender.signatureKey) continue;
+    if (!(l.from <= epoch && epoch < l.until)) continue;
+    owners.set(`${l.remote ? 'remote' : 'local'}:${l.userId}`, l);
+  }
+  if (owners.size !== 1) return null;
+  const [l] = owners.values();
+  return { name: l.owner, userId: l.userId, remote: l.remote };
 }
 
 /** Tree members (from membersOf) that are not admitted at the given epoch. */

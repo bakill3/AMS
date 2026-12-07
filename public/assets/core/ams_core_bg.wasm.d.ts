@@ -27,7 +27,7 @@ export const mlsclient_exportSecret: (a: number, b: number, c: number, d: number
 export const mlsclient_fromSnapshot: (a: number, b: number) => [number, number, number];
 export const mlsclient_groupBinding: (a: number, b: number, c: number) => [number, number, number];
 export const mlsclient_groupCiphersuite: (a: number, b: number, c: number) => [number, number, number, number];
-export const mlsclient_joinFromWelcome: (a: number, b: number, c: number) => [number, number, number, number];
+export const mlsclient_joinFromWelcome: (a: number, b: number, c: number, d: any) => [number, number, number];
 export const mlsclient_keyPackage: (a: number) => [number, number, number, number];
 export const mlsclient_keyPackageCiphersuite: (a: number, b: number, c: number) => [number, number, number, number];
 export const mlsclient_keyPackageFor: (a: number, b: number, c: number) => [number, number, number, number];

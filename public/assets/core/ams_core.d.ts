@@ -45,7 +45,12 @@ export class MlsClient {
      */
     groupBinding(group_id: string): any;
     groupCiphersuite(group_id: string): string;
-    joinFromWelcome(welcome: string): string;
+    /**
+     * `admittedAt(epoch)` returns the array of {identity, signatureKey} the conversation
+     * admits at the group's epoch; it may throw. Returns {groupId, epoch, refused}: the
+     * group is stored only if `refused` is empty (see `mls::MlsClient::join_from_welcome`).
+     */
+    joinFromWelcome(welcome: string, admitted_at: (epoch: number) => Array<{identity: string, signatureKey: string}>): any;
     /**
      * Returns an object with commit and welcome (both base64 MLS messages).
      */
@@ -60,10 +65,11 @@ export class MlsClient {
     mergePendingCommit(group_id: string): void;
     constructor(identity: string);
     /**
-     * Returns an object with kind (message, commit, proposal, own, own-commit, refused), plaintext
-     * and sender when it is a message, and for refused the leaves that were not admitted.
+     * Returns an object with kind (message, commit, proposal, own, own-commit, refused), plaintext,
+     * sender and sender_key when it is a message, and for refused the leaves that were not admitted.
      * `admitted` is an array of {identity, signatureKey}: the only leaves a commit may add
-     * or replace. A commit that would put any other leaf in the tree is not merged.
+     * or replace, and the only leaves an application message is read from. Anything else
+     * is refused and leaves the group as it was.
      */
     process(group_id: string, message: string, admitted: any): any;
     removeMembers(group_id: string, leaf_indexes: Uint32Array | number[]): any;
@@ -179,7 +185,7 @@ export interface InitOutput {
     readonly mlsclient_fromSnapshot: (a: number, b: number) => [number, number, number];
     readonly mlsclient_groupBinding: (a: number, b: number, c: number) => [number, number, number];
     readonly mlsclient_groupCiphersuite: (a: number, b: number, c: number) => [number, number, number, number];
-    readonly mlsclient_joinFromWelcome: (a: number, b: number, c: number) => [number, number, number, number];
+    readonly mlsclient_joinFromWelcome: (a: number, b: number, c: number, d: any) => [number, number, number];
     readonly mlsclient_keyPackage: (a: number) => [number, number, number, number];
     readonly mlsclient_keyPackageCiphersuite: (a: number, b: number, c: number) => [number, number, number, number];
     readonly mlsclient_keyPackageFor: (a: number, b: number, c: number) => [number, number, number, number];

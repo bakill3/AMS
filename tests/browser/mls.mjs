@@ -658,8 +658,12 @@ await step('a Welcome the server delivers under another conversation on first co
     return alice.page.evaluate(async (t) => (await (await fetch('/api/conversations')).json()).conversations.find((c) => c.title === t), title);
   };
   const ids = {};
+  // Carol's tab reloads while a drain may still be fetching through these handlers; a
+  // request the reload cancelled cannot be fulfilled any more, and that is not a failure.
+  const gone = (e) => { if (!/already handled|closed|cancel/i.test(String(e))) throw e; };
   const relabel = async (route) => {
-    const res = await route.fetch();
+    const res = await route.fetch().catch(gone);
+    if (!res) return;
     const body = await res.json();
     if (ids.real && ids.decoy) {
       body.welcomes = (body.welcomes ?? []).filter((w) => w.conversation_id !== ids.decoy.id).map((w) => (w.conversation_id === ids.real.id
@@ -668,14 +672,15 @@ await step('a Welcome the server delivers under another conversation on first co
     } else {
       body.welcomes = [];
     }
-    await route.fulfill({ response: res, json: body });
+    await route.fulfill({ response: res, json: body }).catch(gone);
   };
   const repoint = async (route) => {
-    const res = await route.fetch();
+    const res = await route.fetch().catch(gone);
+    if (!res) return;
     let body;
-    try { body = await res.json(); } catch { return route.fulfill({ response: res }); }
+    try { body = await res.json(); } catch { return route.fulfill({ response: res }).catch(gone); }
     for (const c of body.conversations ?? [body.conversation]) if (c && ids.decoy && ids.real && c.id === ids.decoy.id) c.group_id = ids.real.group_id;
-    await route.fulfill({ response: res, json: body });
+    await route.fulfill({ response: res, json: body }).catch(gone);
   };
   await carol.page.route('**/api/devices/*/welcomes', relabel);
   await carol.page.route('**/api/conversations', repoint);
@@ -713,6 +718,58 @@ await step('a Welcome the server delivers under another conversation on first co
   await carol.page.waitForSelector(`#messages .msg.peer .bubble:has-text("${text}")`, { timeout: 30000 });
   // Back to the community channel for the step that follows.
   for (const s of [alice, carol]) await s.page.click(`#conversation-list .row-name:text-is("${channelName}")`);
+});
+await step('a Welcome whose tree holds a device the conversation does not admit is not joined until it is', async () => {
+  // Every leaf of a Welcome's tree is checked against the conversation's device ledger and
+  // the log before the group is stored (internal review 2, finding 1). Bob's server hides
+  // Alice's device from the ledger, so the tree holds a device nobody admitted: Bob's
+  // browser must not join, and must keep the Welcome so it can join once the true record
+  // is back.
+  const title = `Ledger ${suffix}`;
+  const hide = async (route) => {
+    const res = await route.fetch();
+    let body;
+    try { body = await res.json(); } catch { return route.fulfill({ response: res }); }
+    for (const c of body.conversations ?? [body.conversation]) {
+      if (!c || c.title !== title) continue;
+      const alice = (c.members ?? []).find((m) => m.username === 'alice');
+      c.device_ledger = (c.device_ledger ?? []).filter((d) => d.user_id !== alice?.id);
+    }
+    await route.fulfill({ response: res, json: body });
+  };
+  await bob.page.route('**/api/conversations', hide);
+  await bob.page.route('**/api/conversations/*', hide);
+  try {
+    await alice.page.click('#new-group');
+    await alice.page.fill('#modal input[placeholder^="Group name"]', title);
+    await alice.page.fill('#modal input[placeholder^="Search people"]', 'bob');
+    await alice.page.waitForSelector('#modal .picker-results .row-sub:text-is("@bob")', { timeout: 15000 });
+    await alice.page.click('#modal .picker-results .row-sub:text-is("@bob")');
+    await alice.page.click('#modal button.btn-primary:has-text("Create encrypted group")');
+    await alice.page.waitForSelector(`#peer-name:text-is("${title}")`, { timeout: 30000 });
+    await bob.page.waitForSelector(`.toast:has-text("It was not joined")`, { timeout: 30000 });
+    await bob.page.click(`#conversation-list .row-name:text-is("${title}")`);
+    await bob.page.waitForSelector('#composer-input[disabled]', { timeout: 15000 });
+    const pending = await bob.page.evaluate(async (t) => {
+      const { devices } = await (await fetch('/api/devices')).json();
+      const live = devices.filter((d) => !d.revoked_at);
+      const lists = await Promise.all(live.map(async (d) => (await (await fetch(`/api/devices/${d.device_id}/welcomes`)).json()).welcomes ?? []));
+      return lists.flat().some((w) => w.title === t);
+    }, title);
+    if (!pending) throw new Error('the refused Welcome was acknowledged');
+  } finally {
+    await bob.page.unroute('**/api/conversations', hide);
+    await bob.page.unroute('**/api/conversations/*', hide);
+  }
+  // The Welcome was not acknowledged, so with the true record it is joined.
+  await bob.page.reload();
+  await bob.page.waitForSelector(`#conversation-list .row-name:text-is("${title}")`, { timeout: 30000 });
+  const text = `Admitted at last ${suffix}`;
+  await alice.page.fill('#composer-input', text);
+  await alice.page.click('#send-btn');
+  await bob.page.click(`#conversation-list .row-name:text-is("${title}")`);
+  await bob.page.waitForSelector(`#messages .msg.peer .bubble:has-text("${text}")`, { timeout: 60000 });
+  for (const s of [alice, bob]) await s.page.click(`#conversation-list .row-name:text-is("${channelName}")`);
 });
 await step('leaving a community leaves its channels', async () => {
   await carol.page.click('#communities-btn');

@@ -264,8 +264,6 @@ function epochKey(c, epoch) {
   }
 }
 
-// The MLS credential names the sender as `username/device`. Usernames repeat across
-// servers, so a device that belongs to a member elsewhere is named by their address.
 // This device's MLS credential, which is how call signals address it.
 const callSelf = () => `${me.username}/${Mls.deviceInfo()?.device_id}`;
 
@@ -286,19 +284,28 @@ function callSender(env, msg) {
   return state.sentMls.has(env.id) || (env.sealed_tag && state.sentMls.has(env.sealed_tag)) ? callSelf() : null;
 }
 
-function senderHandle(c, credential) {
-  if (!credential) return null;
-  const [username, deviceId] = credential.split('/');
-  const remote = (c?.remote_members ?? []).find((m) => m.devices?.includes(deviceId));
-  return remote ? remote.address : username;
+// Who sent an MLS message: the admitted candidate whose credential and signature key both
+// equal the sender leaf's (Admission.attribute, internal review 2 finding 2). A leaf that
+// matches no one is shown without a sender, never under the name its credential claims.
+// Call signals name peers by leaf credential; leafNames maps those back to whoever the
+// last verified message from that leaf was attributed to.
+const leafNames = new Map();
+function senderOf(c, sender, epoch) {
+  const who = c && sender ? Admission.attribute(admissionOf(c).candidates, sender, epoch) : null;
+  if (who && c) leafNames.set(`${c.id} ${sender.identity}`, who.name);
+  return who;
+}
+function leafName(cid, credential) {
+  if (credential && credential === callSelf()) return me.username;
+  return leafNames.get(`${cid} ${credential}`) ?? null;
 }
 
-// Map the handle back to a member; someone who has since left keeps their name but has
-// no id to click on.
-function attributeMls(msg, username) {
-  if (username == null) return;
-  msg.sender_name = username;
-  msg.sender_id = username === me.username ? me.id : (userIdByName(username) ?? msg.sender_id ?? null);
+// Map a verified sender name (a local username, or the address of someone elsewhere) back
+// to a member; someone who has since left keeps their name but has no id to click on. The
+// server's own sender fields are never used for an MLS message.
+function attributeMls(msg, name) {
+  msg.sender_name = name ?? null;
+  msg.sender_id = name == null ? null : name === me.username ? me.id : (userIdByName(name) ?? null);
 }
 
 // Leaves an MLS commit may add or replace (internal review finding 2, see admission.js).
@@ -388,12 +395,16 @@ function decode(env) {
       // A commit we already applied: the Welcome put us at this epoch, or we merged it.
       msg.status = 'handshake';
     } else {
-      // Only a commit can change the tree; application messages need no admitted leaves.
-      const out = Mls.process(c, env, env.kind === 'message' ? [] : admittedAt(c, env.epoch + 1));
-      if (out.kind === 'refused' && out.problem) { msg.status = 'rebound'; msg.reason = out.problem; return msg; }
+      // A commit may add or replace only leaves admitted at the epoch it starts. The group
+      // keeps no keys for past epochs, so an application message is read at the group's
+      // current epoch, and only from a leaf admitted then.
+      const message = env.kind === 'message';
+      const now = Mls.epochOf(c) + groupBase(c);
+      const out = Mls.process(c, env, message ? admittedAt(c, now) : admittedAt(c, env.epoch + 1));
+      if (out.kind === 'refused' && out.problem && !message) { msg.status = 'rebound'; msg.reason = out.problem; return msg; }
       if (out.kind === 'refused') {
-        msg.status = 'refused';
-        msg.reason = `Not admitted: ${out.refused.map((l) => l.identity).join(', ')}`;
+        msg.status = message ? 'refused-sender' : 'refused';
+        msg.reason = out.problem ?? `Not admitted: ${out.refused.map((l) => l.identity).join(', ')}`;
         reviewRefused(c);
         return msg;
       }
@@ -405,9 +416,9 @@ function decode(env) {
       }
       state.refused.delete(c.id);
       if (out.kind === 'message') {
-        const who = senderHandle(c, out.sender);
+        const who = senderOf(c, out.sender, now)?.name ?? null;
         msg.payload = out.payload;
-        msg.sender_leaf = out.sender ?? null;
+        msg.sender_leaf = out.sender?.identity ?? null;
         attributeMls(msg, who);
         if (refusedInChannel(c, msg)) msg.payload = { ...msg.payload, channelHeld: true };
         Mls.remember(env.id, msg.payload, env.conversation_id, who);
@@ -493,7 +504,7 @@ function retryUndecoded(conversationId) {
   t.messages = t.messages.flatMap((m) => {
     if (m.payload) return [m];
     if (m.version === 4 && m.status === 'undecryptable' && !Mls.recall(m.id)) return [m];
-    if (m.status !== 'no-key' && m.status !== 'refused' && !(m.version === 4 && m.status === 'undecryptable')) return [m];
+    if (m.status !== 'no-key' && m.status !== 'refused' && m.status !== 'refused-sender' && !(m.version === 4 && m.status === 'undecryptable')) return [m];
     state.decoded.delete(m.id);
     const again = decode(m);
     if (again.status !== m.status) changed = true;
@@ -560,7 +571,7 @@ function checkGroupPin(c) {
   if (verdict.ok) {
     if (verdict.changed) { try { pinStore().setItem(groupPinsKey(), JSON.stringify(pins)); } catch { /* checked again next load */ } }
     groupRefusals.delete(c.id);
-    return { ...c, groupProblem: null };
+    return { ...c, groupProblem: Mls.haveGroup(c) ? null : welcomeRefusals.get(c.id)?.problem ?? null };
   }
   if (groupRefusals.get(c.id) !== verdict.problem) {
     groupRefusals.set(c.id, verdict.problem);
@@ -576,10 +587,19 @@ function checkGroupPin(c) {
 // for, before any conversation record can name it for another one. A group bound to
 // another conversation than the one it was delivered for is not pinned; the record check
 // in upsert() refuses it again and locks the conversation.
+//
+// A Welcome's tree is checked like a commit before anything is stored (internal review 2,
+// finding 1): every leaf in it other than this device's own must be admitted at the epoch
+// the Welcome starts at. A refused Welcome is kept on the server; the ledger, the log or a
+// lookup may just be older than it, so all three are fetched again once and the Welcome is
+// tried again (welcomeRetry). If it is still refused, it stays refused until the next
+// drain, and the conversation shows why it has no group.
 async function drainWelcomes() {
-  const joined = await Mls.drainWelcomes();
+  const { joined, refused } = await Mls.drainWelcomes(welcomeAdmission);
+  for (const r of refused) refuseWelcome(r);
   const mine = Mls.deviceInfo();
   if (!mine || !joined.length) return joined;
+  for (const { conversation_id: cid } of joined) welcomeRefusals.delete(cid);
   const pins = loadPins(mine);
   let changed = false;
   for (const { conversation_id: cid, group_id: gid, record } of joined) {
@@ -590,6 +610,66 @@ async function drainWelcomes() {
   }
   if (changed) { try { pinStore().setItem(groupPinsKey(), JSON.stringify(pins)); } catch { /* pinned on the next record check */ } }
   return joined;
+}
+
+/**
+ * For Mls.drainWelcomes: fetch the record of every conversation with a pending Welcome,
+ * make sure the log has been read for every account in their device ledgers and their
+ * remote members have been looked up, then hand back, per Welcome, the leaves admitted at
+ * a given group epoch (undefined: try later; null: the conversation is gone).
+ */
+async function welcomeAdmission(welcomes) {
+  const records = new Map();
+  await Promise.all(welcomes.map(async ({ conversation_id: id }) => {
+    try { records.set(id, (await api(`/api/conversations/${id}`)).conversation); } catch (e) { if (e.status === 404) records.set(id, null); }
+  }));
+  const known = [];
+  for (const record of records.values()) {
+    if (!record) continue;
+    upsert(record);
+    known.push(state.conversations.get(record.id));
+  }
+  await Promise.all(known.map((c) => loadRemoteProofs(c)));
+  if (known.some((c) => (c.device_ledger ?? []).some((d) => !state.trust.bound?.has(d.user_id)))) await runAudit();
+  return ({ conversation_id: id }) => {
+    if (!records.has(id)) return undefined;
+    const c = state.conversations.get(id);
+    if (!records.get(id) || !c) return null;
+    return (epoch) => admittedAt(state.conversations.get(id) ?? c, epoch + groupBase(c));
+  };
+}
+
+const welcomeRefusals = new Map();
+const welcomeRetry = { pending: false, last: 0 };
+
+function refuseWelcome({ conversation_id: cid, refused, problem }) {
+  const c = state.conversations.get(cid);
+  const why = problem
+    ? `The MLS group of this conversation could not be checked yet: ${problem}`
+    : `The MLS group this device was added to holds devices the conversation does not list or the log does not vouch for (${refused.map((l) => l.identity).join(', ')}). It was not joined.`;
+  const seen = welcomeRefusals.get(cid);
+  welcomeRefusals.set(cid, { problem: why, retried: seen?.retried ?? false });
+  if (seen?.problem !== why && !problem) {
+    console.warn('AMS: refused the MLS group of a Welcome', cid, refused);
+    let name = 'A conversation';
+    try { if (c) name = nameOf(c); } catch { /* members not loaded yet */ }
+    toast(`${name}: ${why}`);
+  }
+  if (c) state.conversations.set(cid, checkGroupPin(c));
+  if (seen?.retried) return;
+  welcomeRefusals.get(cid).retried = true;
+  if (welcomeRetry.pending) return;
+  welcomeRetry.pending = true;
+  setTimeout(async () => {
+    welcomeRetry.pending = false;
+    welcomeRetry.last = Date.now();
+    await Promise.all([...welcomeRefusals.keys()].map((id) => state.conversations.get(id)).filter(Boolean).map((x) => loadRemoteProofs(x, true)));
+    await runAudit();
+    for (const { conversation_id: id } of await drainWelcomes().catch(() => [])) {
+      await refreshConversation(id);
+      retryUndecoded(id);
+    }
+  }, Math.max(1_000, welcomeRetry.last + 15_000 - Date.now()));
 }
 
 // A group this device just created for a conversation (re-keying) is pinned directly.
@@ -1031,6 +1111,7 @@ const STATUS_TEXT = {
   undecryptable: '⚠ Failed authentication: tampered with or corrupted.',
   'no-key': '🔒 Encrypted to an epoch you were not part of.',
   refused: '⛔ Refused: a change from a member would add a device this conversation does not list, or that the transparency log does not vouch for. It was not applied, so later messages wait until it can be verified.',
+  'refused-sender': '⛔ Refused: sent from a device this conversation does not list, or that the transparency log does not vouch for. It is shown once the device can be verified.',
   rebound: '⛔ Refused: a change from a member would bind this MLS group to another conversation. It was not applied, so later changes to the group cannot be read.',
   downgrade: '⛔ Refused: this message uses a different protocol than the conversation. The server may be trying a downgrade.',
   'unknown-sender': '⚠ From a sender whose key could not be verified.',
@@ -2184,7 +2265,7 @@ function connect() {
       return { iceServers, ...(relay && Calls.relayOnly() ? { iceTransportPolicy: 'relay' } : {}) };
     },
     name(handle, cid) {
-      const who = senderHandle(state.conversations.get(cid), handle);
+      const who = leafName(cid, handle);
       const id = who === me.username ? me.id : userIdByName(who);
       return id ? userName(id) : (who ?? 'Someone');
     },

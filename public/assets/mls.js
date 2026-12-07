@@ -547,10 +547,11 @@ export function postSealed(c, message, tag) {
 
 /**
  * Feed an incoming MLS envelope through the group. Returns
- *   {kind: 'message', payload} for application data,
+ *   {kind: 'message', payload, sender: {identity, signatureKey}} for application data,
  *   {kind: 'commit'|'proposal'|'own'|'own-commit'} for handshake traffic,
  *   {kind: 'refused', refused} for a commit that would add or replace a leaf not in
- *     `admitted` (see admission.js); nothing is merged and the group is unchanged,
+ *     `admitted` (see admission.js), or an application message whose sender leaf is not
+ *     in it; nothing is merged or spent and the group is unchanged,
  *   {kind: 'refused', problem} for a commit that would change the group's conversation
  *     binding; likewise not merged,
  *   {kind: 'error', error} when the group rejects it.
@@ -564,7 +565,8 @@ export function process(c, env, admitted = []) {
     if (out.kind === 'message' && out.plaintext) {
       // Messages from before padding end in the JSON's closing brace, not in 0x80 0x00….
       const plain = out.plaintext[out.plaintext.length - 1] === 0x7d ? out.plaintext : C.unpad(out.plaintext);
-      return { kind: 'message', payload: JSON.parse(new TextDecoder().decode(plain)), sender: out.sender };
+      const sender = out.sender && out.sender_key ? { identity: out.sender, signatureKey: out.sender_key } : null;
+      return { kind: 'message', payload: JSON.parse(new TextDecoder().decode(plain)), sender };
     }
     return { kind: out.kind };
   } catch (e) {
@@ -572,10 +574,21 @@ export function process(c, env, admitted = []) {
   }
 }
 
-/** Pull and apply pending Welcomes. Returns the conversation ids we joined. */
+/**
+ * Pull and apply pending Welcomes. Returns {joined, refused}: the groups joined, and the
+ * Welcomes not joined because their tree holds a leaf the conversation does not admit
+ * (internal review 2, finding 1) or because that could not be worked out yet.
+ * `admission(welcomes)` resolves to a function that takes one of the Welcomes and returns
+ * a function from the group's epoch to the leaves admitted then (see admission.js), null
+ * if the conversation is gone, or undefined if it cannot tell yet. A Welcome that is
+ * refused or postponed stores no group and is not acknowledged, so the next drain tries it
+ * again with the same key package.
+ */
 let draining = null;
 let rerun = null;
-export function drainWelcomes() {
+let admissionOf = async () => () => undefined;
+export function drainWelcomes(admission) {
+  if (admission) admissionOf = admission;
   // Two triggers can fire together (the stream opening and an mls.welcome event);
   // a welcome fetched twice fails the second time because its key package is spent.
   if (!draining) {
@@ -585,26 +598,38 @@ export function drainWelcomes() {
   // A drain is already running, but it may have fetched the list before the Welcome
   // this caller was told about was stored. Run once more after it, shared by everyone
   // who asks in the meantime; otherwise that Welcome waits for some unrelated trigger.
-  rerun ??= draining.catch(() => []).then(() => { rerun = null; return drainWelcomes(); });
+  rerun ??= draining.catch(() => null).then(() => { rerun = null; return drainWelcomes(); });
   return rerun;
 }
 
 async function drainOnce() {
-  if (!client) return [];
+  if (!client) return { joined: [], refused: [] };
   const { welcomes } = await api(`/api/devices/${device.device_id}/welcomes`);
   const joined = [];
+  const refused = [];
+  const admitted = welcomes.length ? await admissionOf(welcomes) : null;
   for (const w of welcomes) {
+    const admittedAt = admitted(w);
+    if (admittedAt === undefined) {
+      refused.push({ conversation_id: w.conversation_id, group_id: null, refused: [], problem: 'the conversation could not be loaded' });
+      continue;
+    }
     try {
-      const groupId = client.joinFromWelcome(w.welcome);
-      joined.push({ conversation_id: w.conversation_id, group_id: groupId, record: { conversation_uid: w.conversation_uid ?? null, origin_host: w.origin_host ?? null } });
+      if (!admittedAt) throw new Error('the conversation is gone');
+      const out = client.joinFromWelcome(w.welcome, admittedAt);
+      if (out.refused.length) {
+        refused.push({ conversation_id: w.conversation_id, group_id: out.groupId, refused: out.refused, problem: null });
+        continue;
+      }
+      joined.push({ conversation_id: w.conversation_id, group_id: out.groupId, record: { conversation_uid: w.conversation_uid ?? null, origin_host: w.origin_host ?? null } });
       persist(); // joining spent the key package; the ack must not outrun the save
     } catch (e) {
       console.warn('welcome rejected', w.conversation_id, e);
     }
-    // Acknowledge either way: a welcome that failed once will fail again.
+    // Acknowledge joined Welcomes, and ones that failed: those will fail again.
     await api(`/api/devices/${device.device_id}/welcomes/${w.conversation_id}/ack`, { method: 'POST', body: {} }).catch(() => {});
   }
-  return joined;
+  return { joined, refused };
 }
 
 export const epochOf = (c) => (client && c.group_id ? Number(client.epoch(c.group_id)) : null);

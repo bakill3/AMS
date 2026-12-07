@@ -284,6 +284,11 @@ node      = SHA-256(0x01 ‖ left ‖ right)
 tree head = {tree_size, root_hash, timestamp, signature = Ed25519(log_sk, "ams:sth:v1:{size}:{root}:{timestamp}")}
 ```
 
+The log has three entry types: `identity` (above), `device` and `device-revoked`
+(§8). Clients and servers compare the type strictly and treat an entry of any other type
+as a problem: the browser's audit reports it and never reads it as an identity key, and a
+server checking another server's log refuses the lookup.
+
 `GET /api/transparency/audit?from=N&users=…` returns, in one consistent snapshot, the
 signed head, a consistency proof from size `N`, and inclusion proofs for the requested
 users. Clients:
@@ -315,7 +320,7 @@ checked: an identity key other than the one the browser holds, a device key that
 changes for the same device id, a different key for this browser's device, a logged
 entry that the per-user audit left out, a device that the log shows active but the
 server's device list (`own_devices` in the audit response) omits, and a device the log
-revoked that the server still lists. After the first complete scan, new device and
+revoked that the server still lists, and an entry of an unknown type. After the first complete scan, new device and
 revocation entries made elsewhere are shown in the trust bar until the user
 acknowledges them; revocations made from this browser are recorded and not reported.
 
@@ -527,6 +532,23 @@ messages until a member commits the leaf's removal; the next sender does that
 automatically. The leaf's key material is absent from the new epoch, so the revoked
 device cannot read what follows even if it kept its snapshot.
 
+**Admitted leaves.** OpenMLS checks that each leaf is signed by its own key, not that
+its credential belongs to whoever it names, so the browser decides which leaves may be
+in a tree (`public/assets/admission.js`). A local device is admitted for the epochs the
+ledger lists it, if the transparency log binds the same MLS key to that device of an
+account with exactly one identity key and the binding signature verifies under it. A
+device of someone on another server is admitted if their home server's log proves it
+(looked up through this server); one the conversation does not list for them only for
+epochs before the current one. The core refuses, and leaves the group as it was:
+
+- a commit that would add or replace a leaf not admitted at the epoch it starts;
+- a Welcome whose tree holds any leaf other than the joiner's own that is not admitted
+  at the epoch it starts at. Nothing is stored and the Welcome is not acknowledged, so
+  the browser can try it again once it has fetched the ledger, the log and remote
+  lookups again;
+- an application message whose sender leaf is not admitted at the current epoch. Its
+  message key is kept, so it can be read once the leaf is admitted.
+
 **My other devices.** When a device publishes its first key packages the server tells
 the owner's other sessions (`device.added`). Each session that holds a group adds the
 new device with a normal Add commit, then hands over the plaintexts it has opened in
@@ -643,8 +665,14 @@ scheduled messages, which stay in the browser that queued them.
 session: no cookie, no CSRF token, no `device_id`. The row the server stores has
 `sender_id` and `device_id` null, so the server knows which group a message belongs
 to and when it arrived, and nothing about who in the group wrote it. Recipients learn
-the sender from the credential inside the MLS message (`username/device_id`), which
-the group's own signature check already authenticates.
+the sender from the leaf that sent the MLS message, which the group's own signature
+check authenticates: a browser reads the message only if that leaf, its credential
+(`username/device_id` or `address/device_id`) together with its signature key, is
+admitted at the current epoch (see admitted leaves above), and
+attributes it to the person whose admitted device it is. Device ids are chosen by
+clients and unique only per account, so the credential's name and device id alone
+decide nothing; a leaf that matches no admitted device, or devices of two different
+people, is shown without a sender.
 
 What stops an outsider from posting into a group is a per-epoch delivery key that
 only members can derive:
@@ -936,9 +964,9 @@ A **channel** is a community conversation with `broadcast` set: only the owner a
 admins post, and everyone else reads. Posts in MLS conversations are sealed (§8), so
 the server does not know who wrote them and cannot enforce this. Every browser does
 instead. The conversation lists the community's admins, and a browser drops any
-channel post whose MLS sender is not one of them. The sender is the username in the
-credential that signed the message (`username/device_id`), which the server does not
-control. Control payloads (reactions, read state) and call signals are not posts and
+channel post whose MLS sender is not one of them. The sender is the person whose
+admitted device matches the leaf that signed the message, credential and signature key
+both (§8), which the server does not control; a post attributed to nobody is dropped. Control payloads (reactions, read state) and call signals are not posts and
 are not filtered; calls are not offered in channels. The composer is disabled for
 members who cannot post, but the rule holds even when a member bypasses their own UI.
 The test suite forges such a post from a member's browser and checks that the other

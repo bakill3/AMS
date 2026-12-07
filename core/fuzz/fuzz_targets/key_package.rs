@@ -16,6 +16,6 @@ fuzz_target!(|data: &[u8]| {
             assert!(STANDARD.decode(&info.signature_key).is_ok());
         }
         let _ = c.key_package_ciphersuite(&input);
-        let _ = c.join_from_welcome(&input);
+        let _ = c.join_from_welcome(&input, |_| Ok(Vec::new()));
     });
 });

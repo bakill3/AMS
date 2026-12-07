@@ -11,6 +11,7 @@ use Deost\Ams\Federation\Transport;
 use Deost\Ams\Http\HttpError;
 use Deost\Ams\Http\Request;
 use Deost\Ams\Mls\DeliveryService;
+use Deost\Ams\Transparency\TransparencyLog;
 
 /**
  * Two servers, a.test and b.test, built on the same database so one transparency log
@@ -187,6 +188,27 @@ final class FederationTest extends IntegrationTestCase
             self::fail('A shrunken log was accepted.');
         } catch (FederationException $e) {
             self::assertStringContainsString('not signed by its pinned log key', $e->getMessage());
+        }
+    }
+
+    /**
+     * The log has three entry types. One of any other type is refused, never read as an
+     * identity: PHP's loose switch took `"type": true` for `identity` (internal review 2,
+     * findings 3 and 4).
+     */
+    public function testALogEntryOfAnUnknownTypeIsRefused(): void
+    {
+        $append = new \ReflectionMethod(TransparencyLog::class, 'appendPayload');
+        foreach (['x', true, null] as $type) {
+            $user = $this->makeUser('typed');
+            $entry = ['v' => 1, 'type' => $type, 'user_id' => $user['id'], 'username' => $user['username'], 'box_public' => base64_encode($user['box_public']), 'sign_public' => base64_encode($user['sign_public'])];
+            $append->invoke($this->appWithDatabase()->transparency(), $user['id'], $entry);
+            try {
+                $this->server('a.test')->lookup("{$user['username']}@b.test");
+                self::fail('A log entry of type ' . json_encode($type) . ' was accepted.');
+            } catch (FederationException $e) {
+                self::assertStringContainsString('unknown type', $e->getMessage());
+            }
         }
     }
 

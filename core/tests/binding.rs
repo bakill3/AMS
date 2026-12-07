@@ -14,7 +14,7 @@ fn suite() -> openmls::prelude::Ciphersuite {
 fn join(creator: &MlsClient, joiner: &MlsClient, gid: &str) -> String {
     let add = creator.add_members(gid, &[joiner.key_package().unwrap()]).unwrap();
     creator.merge_pending_commit(gid).unwrap();
-    joiner.join_from_welcome(add.welcome.as_deref().unwrap()).unwrap()
+    joiner.join_from_welcome(add.welcome.as_deref().unwrap(), |_| Ok(vec![creator.leaf()])).unwrap().group_id
 }
 
 #[test]
@@ -60,7 +60,7 @@ fn a_welcome_for_a_group_bound_to_another_conversation_is_detected() {
     alice.merge_pending_commit("gb").unwrap();
 
     // Delivered as if it were conversation A's Welcome.
-    let joined = bob.join_from_welcome(to_b.welcome.as_deref().unwrap()).unwrap();
+    let joined = bob.join_from_welcome(to_b.welcome.as_deref().unwrap(), |_| Ok(vec![alice.leaf()])).unwrap().group_id;
     let found = bob.group_binding(&joined).unwrap().unwrap();
     assert_eq!(found.uid, UID_B);
     assert_ne!(found.uid, UID_A, "the joiner sees that the group belongs to another conversation");
@@ -79,7 +79,7 @@ fn migrating_keeps_the_binding() {
     alice.create_bound_group("new", classical, &carried).unwrap();
     let add = alice.add_members("new", &[bob.key_package_for(classical).unwrap()]).unwrap();
     alice.merge_pending_commit("new").unwrap();
-    bob.join_from_welcome(add.welcome.as_deref().unwrap()).unwrap();
+    bob.join_from_welcome(add.welcome.as_deref().unwrap(), |_| Ok(vec![alice.leaf()])).unwrap();
 
     assert_eq!(bob.group_ciphersuite("new").unwrap(), "MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519");
     assert_eq!(bob.group_binding("new").unwrap(), bob.group_binding("old").unwrap());

@@ -29,7 +29,8 @@ fn group(n: usize, tag: &str) -> (MlsClient, Vec<MlsClient>) {
         let kps: Vec<String> = others.iter().map(|c| c.key_package().unwrap()).collect();
         let out = creator.add_members(tag, &kps).unwrap();
         creator.merge_pending_commit(tag).unwrap();
-        for c in &others { c.join_from_welcome(out.welcome.as_deref().unwrap()).unwrap(); }
+        let all: Vec<_> = std::iter::once(creator.leaf()).chain(others.iter().map(|c| c.leaf())).collect();
+        for c in &others { c.join_from_welcome(out.welcome.as_deref().unwrap(), |_| Ok(all.clone())).unwrap(); }
     }
     (creator, others)
 }
@@ -73,7 +74,7 @@ fn main() {
         row(format!("MLS decrypt 1 KiB in a group of {n}"), median((0..51).map(|_| {
             let m = alice.encrypt(&tag, &payload).unwrap();
             let t = Instant::now();
-            bob.process(&tag, &m, &[]).unwrap();
+            bob.process(&tag, &m, &[alice.leaf()]).unwrap();
             t.elapsed().as_secs_f64() * 1e3
         }).collect()), "ms");
         // A member rotating its own leaf, and a receiver applying that commit. bob stays in
