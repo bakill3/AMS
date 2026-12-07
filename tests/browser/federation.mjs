@@ -217,6 +217,28 @@ await step('a call between the two servers connects, with signalling inside MLS'
   await hangUp();
 });
 
+// The new-group picker finds people on other servers by address; a group with one of them
+// and a local contact must reach both.
+await step('a group made from the picker includes a contact on another server', async () => {
+  const group = `Across ${suffix}`;
+  await alice.page.click('#new-group');
+  await alice.page.fill('#modal input[placeholder^="Group name"]', group);
+  for (const [query, handle] of [[address, `@${address}`], ['carol', '@carol']]) {
+    await alice.page.fill('#modal input[placeholder^="Search people"]', query);
+    const row = `#modal .picker-results .row-sub:text-is("${handle}")`;
+    await alice.page.waitForSelector(row, { timeout: 20000 });
+    await alice.page.click(row);
+  }
+  await alice.page.click('#modal button.btn-primary:has-text("Create encrypted group")');
+  await alice.page.waitForSelector(`#peer-name:text-is("${group}")`, { timeout: 45000 });
+  const text = `group across servers ${suffix}`;
+  await alice.page.fill('#composer-input', text);
+  await alice.page.click('#send-btn');
+  await bob.page.waitForSelector(`#conversation-list .row-name:text-is("${group}")`, { timeout: 45000 });
+  await bob.page.click(`#conversation-list .row-name:text-is("${group}")`);
+  await bob.page.waitForSelector(`#messages .msg.peer .bubble:has-text("${text}")`, { timeout: 45000 });
+});
+
 // The relay step needs a TURN server behind both servers' ICE settings. CI starts coturn
 // and sets AMS_TURN=1, which turns a missing relay into a failure instead of a skip.
 const relayOffered = await alice.page.evaluate(async () => (await (await fetch('/api/calls/ice-servers')).json()).relay === true);

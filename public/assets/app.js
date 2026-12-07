@@ -629,16 +629,26 @@ async function freshKey() {
 
 /** Make sure every recipient's keys are in the transparency log before sealing anything to them. */
 async function vetRecipients(users) {
-  const unknown = users.filter((u) => u.id !== me.id);
-  if (!unknown.length) return;
-  const result = await audit(window.sodium, api, unknown.map((u) => u.id));
-  for (const [id, list] of result.keys) state.trust.keys.set(id, list);
-  for (const u of unknown) {
-    const latest = state.trust.keys.get(u.id)?.at(-1);
-    if (!latest || latest.box !== u.box_public || latest.sign !== u.sign_public) {
-      throw new Error(`${u.display_name}'s keys are not in the transparency log. Refusing to encrypt to them.`);
+  const others = users.filter((u) => u.id !== me.id);
+  const local = others.filter((u) => !u.remote);
+  if (local.length) {
+    const result = await audit(window.sodium, api, local.map((u) => u.id));
+    for (const [id, list] of result.keys) state.trust.keys.set(id, list);
+    for (const u of local) {
+      const latest = state.trust.keys.get(u.id)?.at(-1);
+      if (!latest || latest.box !== u.box_public || latest.sign !== u.sign_public) {
+        throw new Error(`${u.display_name}'s keys are not in the transparency log. Refusing to encrypt to them.`);
+      }
     }
   }
+  // People on other servers are in their own server's log, which this server checks on
+  // lookup (the same proof a federated key-package claim relies on).
+  await Promise.all(others.filter((u) => u.remote).map(async (u) => {
+    const { user } = await lookupRemote(u.id);
+    if (user.box_public !== u.box_public || user.sign_public !== u.sign_public) {
+      throw new Error(`${u.display_name}'s keys do not match their server's transparency log. Refusing to encrypt to them.`);
+    }
+  }));
 }
 
 function sealFor(key, users) {
@@ -693,6 +703,8 @@ async function createGroup(title, users) {
       if (!/MLS-capable device/.test(e.message)) throw e;
     }
   }
+  // v3 keys are sealed through this server's log only; people elsewhere need MLS.
+  if (users.some((u) => u.remote)) throw new Error('Groups with people on other servers need MLS, and not everyone has an MLS device yet.');
   const { key, draw, verified } = await freshKey();
   const { conversation } = await api('/api/conversations', {
     method: 'POST',
@@ -2500,6 +2512,14 @@ async function searchUsers(q) {
   if (/^[a-z0-9_]{3,24}$/.test(handle) && !known.some((u) => u.username === handle)) {
     const found = await discoverByUsername(handle);
     if (found) { state.users.set(found.id, found); known.unshift(found); }
+  } else if (REMOTE_ADDRESS.test(handle) && !known.some((u) => u.id === handle)) {
+    // Someone on another server, as the member list names them: the address is their id.
+    const found = await lookupRemote(handle).catch(() => null);
+    if (found?.devices.length) {
+      const u = { id: found.address, username: found.address, display_name: found.user.display_name, box_public: found.user.box_public, sign_public: found.user.sign_public, remote: true };
+      state.users.set(u.id, u);
+      known.unshift(u);
+    }
   }
   return known.sort((a, b) => a.display_name.localeCompare(b.display_name));
 }
@@ -2513,8 +2533,7 @@ const REMOTE_ADDRESS = /^@?([a-z0-9_]{3,24})@([a-z0-9.-]+(?::\d{1,5})?)$/i;
 
 /**
  * `name@host` asks our server to fetch that person from theirs and prove the answer
- * against the other transparency log. What comes back is shown for verification only;
- * conversations across servers do not exist yet.
+ * against the other transparency log.
  */
 async function lookupRemote(address) {
   const { user, devices, log, host } = await api(`/api/federation/lookup?address=${encodeURIComponent(address)}`);
