@@ -313,6 +313,8 @@ added.
 
 ### 9. Forged sealed posts used up a group's limit (fixed)
 
+The [second review](INTERNAL-REVIEW-2-2026-12.md) found this fix incomplete (its finding 5).
+
 The per-group limit was charged before the delivery tag was checked. It is now charged
 only after the tag verifies; unauthenticated posts still pay a per-address limit first.
 Integration test added.
@@ -357,6 +359,8 @@ Trade-off: a peer whose name resolves to both a public and an internal address i
 refused, since the attacker could control which one is used.
 
 ### 12. Any member account could claim an epoch's delivery key first (fixed)
+
+The [second review](INTERNAL-REVIEW-2-2026-12.md) found the per-account limit racy (its finding 8).
 
 The first registration of an epoch's delivery key won and any different key was
 refused, so a member account (or a peer server, for a federated conversation) could
@@ -414,6 +418,7 @@ setting must be off for any deployment that federates with real servers.
 
 Federation signatures do not name the receiving server, so a request could be replayed
 to a third server within five minutes; no handler was found where that causes harm.
+The second review found one (its finding 7), and signatures now name the receiver.
 Browser storage write failures are ignored, so a full quota could restore an older MLS
 snapshot after reload; the reuse guard should turn that into decryption failures.
 
