@@ -22,12 +22,18 @@ const fail = (n, e) => { const line = `FAIL ${n}: ${e?.message ?? e}`; results.p
 // so the next step reports its own result instead of a click blocked by a backdrop.
 const tidy = async () => { for (const t of tabs) await t.page.evaluate(() => { document.getElementById('modal').hidden = true; document.getElementById('reauth')?.remove(); document.getElementById('drawer')?.classList.remove('open'); const s = document.getElementById('scrim'); if (s) s.hidden = true; }).catch(() => {}); };
 const tabs = [];
-const step = async (n, fn) => { try { await fn(); ok(n); } catch (e) { fail(n, e); await tidy(); } };
+let running = '';
+const step = async (n, fn) => { running = n; try { await fn(); ok(n); } catch (e) { fail(n, e); await tidy(); } };
 async function session(label) {
   const ctx = await browser.newContext({ viewport: { width: 1280, height: 820 }, colorScheme: 'dark', permissions: ['microphone'] });
   const page = await ctx.newPage();
   page.on('pageerror', (e) => errors.push(`${label}: ${e.message}`));
   page.on('console', (m) => { if (m.type() === 'error' || m.type() === 'warning') { errors.push(`${label} console.${m.type()}: ${m.text()}`); console.log(`[${label}] ${m.text()}`); } });
+  // A crashed tab fails every later step with "Target crashed"; say which step it died in and
+  // what it logged last, since the steps after it only report the crash.
+  const recent = [];
+  page.on('console', (m) => { recent.push(`${m.type()}: ${m.text().slice(0, 200)}`); if (recent.length > 12) recent.shift(); });
+  page.on('crash', () => fail(`${label}'s tab crashed during "${running}"`, recent.join(' | ') || 'no console output'));
   // AMS_CPU_THROTTLE=4 slows every tab down like a busy CI runner, to shake out races.
   if (Number(process.env.AMS_CPU_THROTTLE) > 1) await (await ctx.newCDPSession(page)).send('Emulation.setCPUThrottlingRate', { rate: Number(process.env.AMS_CPU_THROTTLE) });
   const tab = { ctx, page, label };
@@ -202,13 +208,17 @@ await step('sealed sender: the stored row names no sender, members still see the
   if (!label?.includes('stored with no sender')) throw new Error(`cipher view says ${JSON.stringify(label)}`);
   if (!banner.includes('MLS')) throw new Error(`cipher banner describes the wrong protocol: ${banner}`);
   // Replaying a stored blob with its tag is refused, and a cookie-less post with a bad tag is too.
+  // The server turns away a post for an epoch the group has left before looking at its tag, so
+  // a bad tag is a 403 only while the row's epoch is still the current one.
   const replay = await alice.page.evaluate(async ({ id, row }) => {
     const r = await fetch(`/api/mls/conversations/${id}/sealed`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, credentials: 'omit', body: JSON.stringify({ epoch: row.epoch, message: row.ciphertext, tag: row.sealed_tag }) });
     const bad = await fetch(`/api/mls/conversations/${id}/sealed`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, credentials: 'omit', body: JSON.stringify({ epoch: row.epoch, message: row.ciphertext, tag: btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32)))) }) });
-    return [r.status, bad.status];
-  }, { id: c, row: msgs[0] });
+    const { conversation } = await (await fetch(`/api/conversations/${id}`)).json();
+    return [r.status, bad.status, conversation.current_epoch];
+  }, { id: c, row: msgs[msgs.length - 1] });
+  const badTag = msgs[msgs.length - 1].epoch === replay[2] ? 403 : 409;
   if (replay[0] !== 409) throw new Error(`replay returned ${replay[0]}, expected 409`);
-  if (replay[1] !== 403) throw new Error(`bad tag returned ${replay[1]}, expected 403`);
+  if (replay[1] !== badTag) throw new Error(`bad tag returned ${replay[1]}, expected ${badTag} (row epoch ${msgs[msgs.length - 1].epoch}, group at ${replay[2]})`);
 });
 await step('bob replies; alice and carol decrypt', async () => {
   const text = `bob replies ${suffix}`;
