@@ -1,15 +1,15 @@
 # Testing
 
-AMS has five layers of automated tests. CI runs all of them on every push.
+CI runs every layer below on each push and pull request.
 
 | Layer | Where | What it covers |
 | --- | --- | --- |
 | PHP unit and integration | `tests/Unit`, `tests/Integration` | Server logic against MariaDB and Redis |
-| Rust example tests | `core/tests/sessions.rs` | Olm, Megolm and MLS flows with fixed inputs |
-| Rust property tests | `core/tests/properties.rs` | The same code with generated and damaged inputs |
-| Fuzzing | `core/fuzz` | Every parser in the core that reads bytes from a server or from storage |
-| JavaScript | `tests/js` | CRDT convergence, Merkle proofs, envelopes, and PHP/JavaScript agreement |
-| Browser scenarios | `tests/browser` | Full flows in Chromium against a running server |
+| Rust example tests | `core/tests/sessions.rs`, `admission.rs`, `binding.rs` | Olm, Megolm and MLS flows with fixed inputs, Welcome and sender admission, the conversation binding extension |
+| Rust property tests | `core/tests/properties.rs`, `pq_seal.rs` | The same code with generated and damaged inputs, and the post-quantum seal |
+| Fuzzing | `core/fuzz` | Every parser in the core that reads bytes from a server, from storage or from a backup file |
+| JavaScript | `tests/js` | CRDT convergence, Merkle proofs, envelopes, PHP/JavaScript agreement, leaf admission, group pins, the log self-audit, device sync, backups and the thread model |
+| Browser scenarios | `tests/browser` | Full flows in Chromium against a running server and a second, federated one |
 
 ## Property tests
 
@@ -34,9 +34,15 @@ panicking:
 
 ```sh
 cd core
-cargo test --test properties                       # 256 cases per property
+cargo test --test properties                       # 256, 48 or 24 cases per property
 PROPTEST_CASES=5000 cargo test --release --test properties
 ```
+
+The garbage-input properties run 256 cases, the damaged-output ones 48 and the snapshot
+round trip 24; `PROPTEST_CASES` overrides all three. `core/tests/pq_seal.rs` runs 24
+cases per property: a sealed object round-trips, and a wrong key, wrong purpose, changed
+byte, truncation, extension or unknown version is refused, and so is a body without the
+hybrid header or one with the header in front of anything but a real seal. A fixed sealed object in `core/tests/pq_seal_vector.hex` must keep opening.
 
 A failing case is written to `core/tests/properties.proptest-regressions`. Commit that
 file: proptest runs those cases first on every later run.
@@ -71,7 +77,7 @@ Without PHP the differential tests are skipped and reported as skipped. CI sets
 
 ## Fuzzing
 
-`core/fuzz` holds four [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) targets.
+`core/fuzz` holds five [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) targets.
 They need a nightly toolchain and run on Linux or macOS.
 
 | Target | Input |
@@ -80,6 +86,7 @@ They need a nightly toolchain and run on Linux or macOS.
 | `mls_message` | Application messages, commits and proposals for a member of a live group |
 | `olm_message` | Olm pre-key and normal messages, Megolm messages |
 | `stored_state` | MLS snapshots and Olm/Megolm pickles read back from storage |
+| `pq_seal` | Sealed history blobs and backup files |
 
 ```sh
 cargo install cargo-fuzz

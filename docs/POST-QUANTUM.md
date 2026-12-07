@@ -25,16 +25,16 @@ one that verifies against today's public key.
 | Area | Today | Status |
 |---|---|---|
 | MLS group key establishment | X-Wing (ML-KEM-768 + X25519), OpenMLS 0.9.2 | Done |
-| MLS ciphersuite floor in the browser | Refuses any policy allowing a non-hybrid suite | Done (before this change) |
-| MLS ciphersuite floor on the server | Refuses a non-hybrid suite in `MLS_CIPHERSUITES` (configuration error) | Done (this change) |
-| New v3 conversations when everyone has a device | Refused (409) | Done (before this change) |
-| Upgrading a v3 conversation to MLS in place | Manual, from the key panel | Done (before this change) |
-| Retiring v3: `V3_CONVERSATIONS=no-new` / `read-only` | Operator switch, default `allow` | Done (this change) |
-| Counting what still uses v3 (`php bin/ams protocol:stats`) | CLI | Done (this change) |
+| MLS ciphersuite floor in the browser | Refuses any policy allowing a non-hybrid suite | Done |
+| MLS ciphersuite floor on the server | Refuses a non-hybrid suite in `MLS_CIPHERSUITES` (configuration error) | Done |
+| New v3 conversations when everyone has a device | Refused (409) | Done |
+| Upgrading a v3 conversation to MLS in place | Manual, from the key panel | Done |
+| Retiring v3: `V3_CONVERSATIONS=no-new` / `read-only` | Operator switch, default `allow` | Done |
+| Counting what still uses v3 (`php bin/ams protocol:stats`) | CLI | Done |
 | Transparency log Merkle proofs | SHA-256 hashes | Not affected by known quantum attacks |
 | Identity wrapping (password, recovery code, passkey PRF) | Symmetric (Argon2id / BLAKE2b, AEAD) | Not affected beyond Grover; no action |
-| History handed to a new device of the same account | HPKE with X-Wing (ML-KEM-768 + X25519) to a key derived from the identity secret; v2 X25519 blobs from older clients read unless `CLASSICAL_SEALS=refuse` | Done for new blobs (this change); blobs sent before stay classical |
-| Backup files | Version 2: HPKE with X-Wing, same key derivation; version 1 (X25519) files still restore | Done for new files (this change); existing v1 files stay classical |
+| History handed to a new device of the same account | HPKE with X-Wing (ML-KEM-768 + X25519) to a key derived from the identity secret; v2 X25519 blobs from older clients read unless `CLASSICAL_SEALS=refuse` | Done for new blobs; blobs sent before stay classical |
+| Backup files | Version 2: HPKE with X-Wing, same key derivation; version 1 (X25519) files still restore | Done for new files; existing v1 files stay classical |
 | v3 conversations | X25519 sealed epoch keys | Being retired, plan below |
 | Call media (WebRTC DTLS-SRTP) | Whatever the browser negotiates; usually classical | Deferred, depends on browsers |
 | TLS to the server and between servers | Whatever the TLS terminator negotiates | Operator configuration, implementable now |
@@ -63,7 +63,7 @@ already supports.
 
 The browser refuses a signed ciphersuite policy that allows anything but the two
 hybrid suites (`MINIMUM_SUITES` in `public/assets/mls.js`) and re-keys a group found
-on a weaker suite. As of this change the server refuses the same configuration
+on a weaker suite. The server refuses the same configuration
 (`SuitePolicy::HYBRID_SUITES`): an operator who lists
 `MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519` in `MLS_CIPHERSUITES` gets a
 configuration error (the policy endpoint and federation fail with it until fixed)
@@ -83,7 +83,7 @@ happening now.
 ### 2.1 History sync, and the hybrid seal it shares with backups
 
 History handed to a new device and backup files have one thing in common: the sender
-and the recipient are the same account. As of this change both are sealed with one
+and the recipient are the same account. Both are sealed with one
 primitive in the Rust core, `core/src/pq_seal.rs`, exposed to the browser through the
 existing wasm module (`pqPublicKey`, `pqSeal`, `pqOpen`, `pqVersion`) and wrapped by
 `public/assets/pq-seal.js`.
@@ -157,7 +157,8 @@ version 1 and the new one gets version 2; the header already carries the version
 
 #### History sync to a new device
 
-When a device of mine registers, an open session adds it to each MLS group and then
+When a device of mine registers, an open session asks me to confirm it (unless another
+tab of the same browser registered it), adds it to each MLS group and then
 hands over the plaintexts it has read through `POST /api/devices/{device}/sync`
 (`welcomeOwnDevice` in `public/assets/app.js`, `public/assets/device-sync.js`,
 PROTOCOL.md "My other devices").
@@ -195,9 +196,9 @@ publish the policy, as it is for the ciphersuite policy floor beyond what the br
 hard-codes; the sticky rule stops it from loosening the policy later.
 
 **Not done.** Version 2 blobs already delivered or still stored stay classical: a
-copy taken before this change can be opened by a future quantum computer. The server
-deletes a blob when the recipient fetches it, so the exposure is copies made in that
-window. The signature inside the blob is still Ed25519.
+copy taken before clients moved to the hybrid seal can be opened by a future quantum
+computer. The server deletes a blob when the recipient fetches it, so the exposure is
+copies made in that window. The signature inside the blob is still Ed25519.
 
 ### 2.2 Backup files
 
@@ -432,12 +433,12 @@ its RNG and is not worth the risk.
   exported, but nothing in `public/assets` calls it. It is classical and unused; it
   is not part of v3 either.
 
-`php bin/ams protocol:stats` (this change) reports, from the database: the number of
+`php bin/ams protocol:stats` reports, from the database: the number of
 v3 conversations, how many are ready to move (every member has an active device, which
 the upgrade requires), how many are waiting, how many distinct members of v3
 conversations have no device, and how many MLS conversations still carry v3 history.
 
-### The switch (this change)
+### The switch
 
 `V3_CONVERSATIONS` in `.env`:
 
@@ -461,10 +462,9 @@ every new conversation gets hybrid key establishment.
 
 ### Plan
 
-1. Now: deploy this change, run `protocol:stats`, and set `V3_CONVERSATIONS=no-new`
-   on deployments that can accept the cost above. Nothing else changes.
-2. Next release, client side (implementable now, not done here because it touches
-   the `app.js` and `mls.js` code another change is editing): when a v3 conversation
+1. Now: run `protocol:stats`, and set `V3_CONVERSATIONS=no-new` on deployments that
+   can accept the cost above. Nothing else changes.
+2. Client side (implementable now, not done yet): when a v3 conversation
    is opened and every member has a device, offer the existing in-place upgrade
    prominently instead of only in the key panel, or run it automatically for the first
    member who opens it. The server already refuses the upgrade unless every member is
@@ -492,9 +492,9 @@ written before the hybrid seal (sections 2.1, 2.2) stay classical.
 ## 6. Recommended order
 
 1. Operators: terminate TLS with X25519MLKEM768 (section 2.5). Configuration only.
-2. Deploy this change; measure with `protocol:stats`; set `V3_CONVERSATIONS=no-new`.
+2. Measure with `protocol:stats`; set `V3_CONVERSATIONS=no-new`.
 3. History sync and backups off X25519 (sections 2.1, 2.2): done for new objects in
-   this change (HPKE with X-Wing to a key derived from the identity secret). Left:
+   current clients (HPKE with X-Wing to a key derived from the identity secret). Left:
    set `CLASSICAL_SEALS=refuse` once no older client is in use; prompt users to
    replace version 1 backup files; consider a self group in MLS for history (forward
    secrecy, revocation).

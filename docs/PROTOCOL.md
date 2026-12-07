@@ -24,8 +24,13 @@ It never receives the password or `unlock_key`, so it cannot open the identity.
 
 Login: `GET /api/auth/params?username=` returns `salt, ops, mem`. For unknown usernames the
 server returns a stable decoy salt (`BLAKE2b(master, "decoy-salt:" ‖ username)`), so the
-endpoint does not reveal which accounts exist. The browser derives `auth_key`, posts it,
-receives the encrypted identity and opens it locally with `unlock_key`.
+endpoint does not reveal which accounts exist. The browser derives `auth_key`, posts it
+to `POST /login`, receives the encrypted identity and opens it locally with
+`unlock_key`. A username that registration could not have produced (once trimmed and
+lowercased, anything but 3 to 24 ASCII letters, digits and underscores) gets the
+wrong-password answer before it is looked up or counted. Wrong passwords are counted per account and address, per
+address and per account; an IPv6 address counts as its /64 ([SECURITY.md](../SECURITY.md)
+has the limits).
 
 The unlocked identity lives only in the tab's `sessionStorage`.
 
@@ -41,12 +46,14 @@ wrapped       = nonce₂₄ ‖ XChaCha20-Poly1305(box_sk ‖ sign_sk, ad = "ams
 and stores `SHA-256(recovery_auth)` and `wrapped` on the server (`POST /api/account/recovery`,
 one per account; posting again replaces it, `/api/account/recovery/delete` removes it). To
 recover, the browser posts `username, recovery_auth` to `/recover/start` and receives
-`wrapped`; unknown users, accounts without a code and wrong codes get the same answer, and
-the endpoint shares the login rate limit. It opens the identity, derives keys for a new
-password as at registration, and posts them with `recovery_auth` again to
-`/recover/finish`, which replaces `auth_hash`, the KDF parameters and `identity`. The
-public keys, the log entries, every device and every passkey are untouched, so the safety
-number does not change and no conversation is re-keyed. The server never holds the code
+`wrapped`; unknown users, accounts without a code and wrong codes get the same answer.
+The browser opens the identity, derives keys for a new password as at registration, and
+posts them with `recovery_auth` again to `/recover/finish`, which replaces `auth_hash`,
+the KDF parameters and `identity`, ends every session of the account and signs this
+browser in. The two
+endpoints share a limit of 10 requests per 5 minutes per address. The public keys, the
+log entries, every device and every passkey are untouched, so the safety number does not
+change and no conversation is re-keyed. The server never holds the code
 or `recovery_wrap`; whoever holds the code holds the account.
 
 ### Finding people
@@ -319,8 +326,9 @@ Every leaf whose `user_id` is the user's, or whose `username` is theirs, is kept
 checked: an identity key other than the one the browser holds, a device key that
 changes for the same device id, a different key for this browser's device, a logged
 entry that the per-user audit left out, a device that the log shows active but the
-server's device list (`own_devices` in the audit response) omits, and a device the log
-revoked that the server still lists, and an entry of an unknown type. After the first complete scan, new device and
+server's device list (`own_devices` in the audit response) omits, a device the log
+revoked that the server still lists, and an entry of an unknown type. After the first
+complete scan, new device and
 revocation entries made elsewhere are shown in the trust bar until the user
 acknowledges them; revocations made from this browser are recorded and not reported.
 
@@ -513,8 +521,8 @@ messages must name the current epoch too. History is filtered by the epochs a me
 belonged to, as for v3.
 
 **One protocol per conversation.** A conversation keeps the protocol it was created
-with. The server refuses a v3 envelope in an MLS conversation and an MLS envelope in a
-v3 one (422), and refuses to *create* a v3 conversation when every participant has a
+with until a member moves it onto MLS (below). The server refuses a v3 envelope in an
+MLS conversation and an MLS envelope in a v3 one (422), and refuses to *create* a v3 conversation when every participant has a
 registered device (409), so a server cannot talk a client down to the weaker protocol
 by claiming the others lack MLS. Clients apply the same rule when decoding: an
 envelope of the wrong version is shown as refused, never decrypted.
@@ -550,9 +558,10 @@ epochs before the current one. The core refuses, and leaves the group as it was:
   message key is kept, so it can be read once the leaf is admitted.
 
 **My other devices.** When a device publishes its first key packages the server tells
-the owner's other sessions (`device.added`). Each session that holds a group adds the
-new device with a normal Add commit, then hands over the plaintexts it has opened in
-that group through `POST /api/devices/{device}/sync`:
+the owner's other sessions (`device.added`). Each session that holds a group asks the
+owner to confirm that the device is theirs, unless another tab of the same browser
+registered it, then adds the new device with a normal Add commit and hands over the
+plaintexts it has opened in that group through `POST /api/devices/{device}/sync`:
 
 ```
 blob = pq_seal(purpose 1, sig₆₄ ‖ json)
@@ -580,8 +589,11 @@ reused as the other kind or relabelled.
 
 A seal alone does not say who made it, so the JSON is signed the way backups are. The
 server routes the blob and deletes it once the recipient takes it (`POST
-/api/devices/{device}/sync/take`, from a session acting for that device); it cannot
-open it.
+/api/devices/{device}/sync/take`, a POST that carries the CSRF token, from a session
+acting for that device); it cannot open it. A session acts for a device only if it
+registered or used the device within five minutes of proving the password or a passkey
+(signing in counts, and registering a new device always needs such a proof); any other
+session must re-authenticate first.
 The receiving device opens it and applies it only if the signature verifies under the
 account's own signing key (the key the transparency audit compares with the log), `to`
 names this device, and `conversation_id` and `from.row` match what the server says it
@@ -593,8 +605,8 @@ the label `ams:device-sync:v2:` and `v: 2`. A blob that starts with the `AMS-PQ`
 is opened only with `pq_seal` and must hold a v3 body under the v3 label; a blob
 without the header is read only while classical blobs are allowed and must hold a v2
 body under the v2 label. Whether they are allowed is the server's `CLASSICAL_SEALS`
-(`allow` by default), returned as `classical_seals` with `GET
-/api/devices/{device}/sync`; with `refuse` the server answers 422 to a history blob
+(`allow` by default), returned as `classical_seals` by `POST
+/api/devices/{device}/sync/take`; with `refuse` the server answers 422 to a history blob
 without the header and drops queued ones instead of handing them out, and a browser
 that has seen `refuse` keeps refusing. Blobs from before signing (the bare sealed JSON)
 cannot be told apart from forgeries and are ignored. A device fetches pending Welcomes
@@ -684,12 +696,16 @@ delivery_key = MLS-Exporter("ams:sealed-sender:v1", "", 32)       (RFC 9420 §8.
 tag          = HMAC-SHA-256(delivery_key, "ams:sealed:v1:" ‖ conversation_id ‖ ":" ‖ epoch ‖ ":" ‖ message)
 ```
 
-The first member to send in an epoch registers the key through
+The member who made a commit registers the new epoch's key right after it, through
 `POST /api/mls/conversations/{id}/delivery-key` (authenticated, so only a member can).
+The commit already told the server who made it, so this links that member to nothing
+new. If it did not happen (the tab closed first), the first member to send in the epoch
+registers the key with their session just before posting.
 Every member derives the same bytes, but the server cannot tell them from a wrong value,
 so an epoch holds up to four candidate keys: each account may add one new candidate
-per epoch and each peer server two, and registering a key already held is free. A
-sealed post carries `epoch`, `message` and `tag`. A post for an earlier epoch is refused
+per epoch and each peer server two, and registering a key already held is free. The
+slot is reserved atomically before the key is stored and given back if storing fails,
+so concurrent requests cannot exceed these numbers. A sealed post carries `epoch`, `message` and `tag`. A post for an earlier epoch is refused
 with 409 whatever its tag; otherwise the server recomputes the tag under each candidate
 of the current epoch and refuses a post that matches none (403), or a later epoch or one
 with no key yet (404). When the group moves to a new epoch the earlier epochs' keys are
@@ -1100,7 +1116,7 @@ settings, and it is offered only when the server has the models installed.
 - **Per-message forward secrecy only in MLS conversations.** v3 conversations rotate
   keys per epoch, and an identity key compromise exposes the epoch keys sealed to it.
   New conversations use MLS when every participant has a device with key packages;
-  older ones stay on v3 until they are recreated.
+  older ones stay on v3 until a member moves them onto MLS from the key panel (§8).
 - **Post-quantum only for key establishment, and only in MLS, history sync and
   backups.** New MLS groups use the hybrid X-Wing KEM (ML-KEM-768 + X25519) from
   draft-ietf-mls-pq-ciphersuites, through OpenMLS; history-sync blobs and new backup
@@ -1108,16 +1124,17 @@ settings, and it is offered only when the server has the models installed.
   Signatures are still Ed25519, v3 conversations seal epoch keys with X25519
   only, history-sync blobs and backup files made before the post-quantum seal (and
   v2 blobs older clients still send while `CLASSICAL_SEALS=allow`) are sealed to the
-  account X25519 key ([POST-QUANTUM.md](POST-QUANTUM.md)), and a group stays on its suite until a member re-keys it (§8). The draft's
-  ciphersuite number may change before it is an RFC. Post-quantum *authentication*
+  account X25519 key ([POST-QUANTUM.md](POST-QUANTUM.md)), and a group stays on its
+  suite until a member re-keys it (§8). The draft's ciphersuite number may change
+  before it is an RFC. Post-quantum *authentication*
   (ML-DSA credentials) is deliberately not attempted yet; [PQ-AUTH.md](PQ-AUTH.md)
   records what the standards and libraries offer today and why we wait.
 - **A device is a browser profile.** Clearing site data loses the device. History
-  reaches a new device only from a session that is open when it registers; a device
-  added while every other session is closed starts from the epoch it joined, unless the
-  user restores a backup file.
-- **Counters detect, they do not prevent.** A server that drops a message can still do
-  so; the recipient only learns that it happened. A server cannot forge a counter
+  reaches a new device only from a session of the same account that is open when it
+  registers. If none is, another member who shares a group can add the device, and it
+  starts from the epoch it joined unless the user restores a backup file.
+- **v3 counters detect, they do not prevent.** A server that drops a message can still
+  do so; the recipient only learns that it happened. A server cannot forge a counter
   because it sits inside the signature.
 - **Web delivery.** The server serves the JavaScript that does the cryptography. The page
   pins every module (import map integrity and `Integrity-Policy`) and the wasm core by
@@ -1132,6 +1149,9 @@ settings, and it is offered only when the server has the models installed.
   another server is added if its key package matches the binding your server proved
   against that server's log. A malicious home server could vouch for a device the
   remote log never listed; the inspector shows the remote proof status.
+- **Remote logs are not witnessed.** Your server reads another server's whole log, so
+  an answer cannot leave out an entry, but it does not check that log's witnesses: a
+  server that shows different peers different logs is not caught (§9).
 - **Offline password guessing.** A database copy lets an attacker test passwords
   against the stored hash at Argon2id cost (64 MiB, 2 passes per guess). Long
   passphrases or passkeys are the defence.
@@ -1143,7 +1163,7 @@ settings, and it is offered only when the server has the models installed.
   does not. Padding hides message length, not timing. v3 conversations name their
   sender.
 - **Log monitoring.** Witnesses cross-check each other through the server, which can
-  withhold a cosignature from a witness but not forge one. Nobody runs a public
-  witness for this project yet, so in practice there is one witness and it belongs to
-  the operator.
+  withhold a cosignature from a witness but not forge one. Witnesses are optional
+  (`TRANSPARENCY_WITNESSES` is empty by default) and nobody runs a public witness for
+  this project yet, so a deployment has only the witnesses its operator sets up.
 - **Not audited.** Nobody outside the project has reviewed any of this.
