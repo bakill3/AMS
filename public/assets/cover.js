@@ -45,7 +45,7 @@ export function start(d) {
 }
 
 export function setEnabled(on) {
-  try { localStorage.setItem(KEY, on ? '1' : '0'); } catch { /* ignore */ }
+  try { localStorage.setItem(KEY, on ? '1' : '0'); } catch { /* storage unavailable: the choice lasts until reload */ }
   schedule();
 }
 

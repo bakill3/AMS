@@ -186,16 +186,19 @@ export async function init(me, identity) {
       // Registering it again ties this session to the device, so it may ack the device's
       // Welcomes and take its history. The server keeps the label as it was.
       const binding = C.utf8(`ams:device:v1:${me.id}:${device.device_id}:${device.mlsSign}`);
-      await api('/api/devices', { method: 'POST', reauth: false, body: { device_id: device.device_id, label: device.label, mls_signature_public: device.mlsSign, registration_signature: C.b64(C.signDetached(binding, identity.signSecret)) } }).catch(() => {});
+      await api('/api/devices', { method: 'POST', reauth: false, body: { device_id: device.device_id, label: device.label, mls_signature_public: device.mlsSign, registration_signature: C.b64(C.signDetached(binding, identity.signSecret)) } }).catch(() => {}); // retried on the next load
       if (device.suite !== suite() || device.packages !== KEY_PACKAGE_FORMAT) {
         // Packages published under the old suite, or without the binding extension, would
-        // make adds fail; replace them.
-        await topUpKeyPackages(true).catch(() => {});
-        device.suite = suite();
-        device.packages = KEY_PACKAGE_FORMAT;
-        persist();
+        // make adds fail; replace them. Only a successful replacement marks the device
+        // current, so a failed one is tried again on the next load.
+        const replaced = await topUpKeyPackages(true).then(() => true, () => false);
+        if (replaced) {
+          device.suite = suite();
+          device.packages = KEY_PACKAGE_FORMAT;
+          persist();
+        }
       } else {
-        await topUpKeyPackages().catch(() => {});
+        await topUpKeyPackages().catch(() => {}); // topped up again on the next load
       }
       return true;
     }
@@ -694,7 +697,7 @@ export function* kept() {
 /** Drop the kept plaintext of one message, e.g. when it disappears. */
 export function forgetMessage(messageId) {
   if (!store || !keys) return;
-  try { store.removeItem(`${keys.snapshot}.m.${messageId}`); } catch { /* ignore */ }
+  try { store.removeItem(`${keys.snapshot}.m.${messageId}`); } catch { /* storage access denied: nothing was kept either */ }
 }
 
 /** Drop this device's local state (after the server revoked it). */
@@ -706,7 +709,7 @@ export function forget() {
 function forgetAll() {
   try {
     for (const k of Object.keys(store)) if (k.startsWith(keys.snapshot)) store.removeItem(k);
-  } catch { /* ignore */ }
+  } catch { /* storage access denied: nothing was kept either */ }
 }
 
 /** Revoke a device on the server. Revoking this one also wipes its local state. */

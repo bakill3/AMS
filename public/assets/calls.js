@@ -241,7 +241,7 @@ export function decline() {
   const { id, cid, from } = incoming;
   incoming = null;
   render();
-  signal(cid, { id, op: 'decline', to: from }).catch(() => {});
+  signal(cid, { id, op: 'decline', to: from }).catch(() => {}); // unanswered, the ring stops after RING_MS
 }
 
 // Our join has a server id now: offer to anyone who joined after us while it was in flight.
@@ -258,7 +258,7 @@ function leave(notify = true) {
   // only known from their signals, and a device the call ended on never sends a leave.
   if (notify && active.peers.size === 0) live.delete(id);
   end();
-  if (notify) signal(cid, { id, op: 'leave' }).catch(() => {});
+  if (notify) signal(cid, { id, op: 'leave' }).catch(() => {}); // a call nobody signals about ends after LIVE_MS
 }
 export const hangUp = () => leave(true);
 

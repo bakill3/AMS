@@ -210,7 +210,8 @@ public/assets/            Browser client (ES modules, no build step)
   mls.js                  Devices, key packages, Welcomes, sealed sender and group state on top of core/
   crypto.js               v3 protocol, Argon2id, entropy verification
   transparency.js         RFC 9162 proof verification, witness quorum
-  app.js · auth.js        Chat UI · sign-in · passkeys.js · vault.js
+  app.js · chat/          Chat entry (unlock, wiring, boot) · chat UI modules
+  auth.js                 Sign-in · passkeys.js · vault.js
 src/
   Mls/DeliveryService.php Devices, key packages, commit ordering, Welcome and sealed delivery
   Chat/ChatService.php    v3 relay: membership, epochs, signature checks

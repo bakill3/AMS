@@ -126,23 +126,8 @@ export async function audit(sodium, api, userIds) {
   const devices = new Map();
   const indices = new Map();
   for (const [userId, list] of Object.entries(entries)) {
-    const verified = [];
-    const bound = [];
-    const seen = new Set();
+    const { verified, bound, seen } = await verifyEntries(userId, list, head, problems);
     indices.set(Number(userId), seen);
-    for (const entry of list) {
-      if (await verifyInclusion(await leafHash(entry.payload), entry.index, head.tree_size, entry.proof, head.root_hash)) {
-        const p = JSON.parse(entry.payload);
-        if (p.user_id !== Number(userId)) continue;
-        seen.add(entry.index);
-        if (p.type === 'device') bound.push({ deviceId: p.device_id, mlsSign: p.mls_signature_public, username: p.username, index: entry.index });
-        else if (p.type === 'device-revoked') { for (const b of bound) if (b.deviceId === p.device_id) b.revoked = entry.index; }
-        else if (p.type === 'identity') verified.push({ box: p.box_public, sign: p.sign_public, username: p.username, index: entry.index });
-        else problems.push(`Log entry #${entry.index} for user #${userId} has an unknown type (${unknownType(p.type)}).`);
-      } else {
-        problems.push(`An inclusion proof for user #${userId} is invalid.`);
-      }
-    }
     keys.set(Number(userId), verified);
     devices.set(Number(userId), bound);
   }
@@ -154,6 +139,28 @@ export async function audit(sodium, api, userIds) {
   }
 
   return { ok: problems.length === 0, size: head.tree_size, problems, witnesses: seenBy, witnessTotal: pinnedWitnesses.size, keys, devices, head, headTrusted, indices, ownDevices };
+}
+
+// One user's entries, each proven included in the head. An entry logged under another
+// user is skipped; a bad proof or an unknown type is a problem.
+async function verifyEntries(userId, list, head, problems) {
+  const verified = [];
+  const bound = [];
+  const seen = new Set();
+  for (const entry of list) {
+    if (!await verifyInclusion(await leafHash(entry.payload), entry.index, head.tree_size, entry.proof, head.root_hash)) {
+      problems.push(`An inclusion proof for user #${userId} is invalid.`);
+      continue;
+    }
+    const p = JSON.parse(entry.payload);
+    if (p.user_id !== Number(userId)) continue;
+    seen.add(entry.index);
+    if (p.type === 'device') bound.push({ deviceId: p.device_id, mlsSign: p.mls_signature_public, username: p.username, index: entry.index });
+    else if (p.type === 'device-revoked') { for (const b of bound) if (b.deviceId === p.device_id) b.revoked = entry.index; }
+    else if (p.type === 'identity') verified.push({ box: p.box_public, sign: p.sign_public, username: p.username, index: entry.index });
+    else problems.push(`Log entry #${entry.index} for user #${userId} has an unknown type (${unknownType(p.type)}).`);
+  }
+  return { verified, bound, seen };
 }
 
 async function witnessed(sodium, head, witnesses, problems) {

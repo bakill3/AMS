@@ -44,39 +44,58 @@ export function absorb(t, msg, hooks = {}) {
     t.orphans.get(pid).push(msg);
     return true;
   }
+  applyControl(t, pid, target, msg, hooks);
+  return true;
+}
+
+// A payload names one kind of change; the first kind that is valid for this target applies.
+function applyControl(t, pid, target, msg, hooks) {
+  const p = msg.payload;
   const same = (target.sender_id ?? target.sender_name) === (msg.sender_id ?? msg.sender_name) && (target.sender_id != null || target.sender_name != null);
-  if (p.react && typeof p.react.emoji === 'string' && REACTIONS.includes(p.react.emoji)) {
-    target.reactions ??= new Map();
-    const who = msg.sender_id ?? msg.sender_name ?? '?';
-    const perEmoji = target.reactions.get(p.react.emoji) ?? new Map();
-    const prev = perEmoji.get(who);
-    if (!prev || prev.id < msg.id) perEmoji.set(who, { on: p.react.on !== false, id: msg.id });
-    target.reactions.set(p.react.emoji, perEmoji);
-  } else if (p.edit && same && typeof p.text === 'string' && !target.deleted) {
-    if (!target.editedId || target.editedId < msg.id) {
-      target.payload = { ...target.payload, text: p.text };
-      target.editedId = msg.id;
-    }
-  } else if (p.del && same) {
+  const who = msg.sender_id ?? msg.sender_name ?? '?';
+  if (p.react && typeof p.react.emoji === 'string' && REACTIONS.includes(p.react.emoji)) return applyReaction(target, msg, who);
+  if (p.edit && same && typeof p.text === 'string' && !target.deleted) return applyEdit(target, msg);
+  if (p.del && same) {
     target.deleted = true;
     target.payload = { ...target.payload, text: '', att: [] };
-  } else if (p.pin) {
+    return;
+  }
+  if (p.pin) {
     // Any member may pin or unpin; the newest change wins.
     const prev = t.pins.get(pid);
     if (!prev || prev.id < msg.id) t.pins.set(pid, { on: p.pin.on !== false, id: msg.id, by: msg.sender_id ?? msg.sender_name ?? null });
-  } else if (p.docop && docOf(target.payload) && !target.deleted && Array.isArray(p.docop.ops)) {
-    hooks.onDocOp?.(target, p.docop.ops.slice(0, 200), msg.sender_id ?? msg.sender_name ?? '?');
-  } else if (p.vote && pollOf(target.payload) && Array.isArray(p.vote.choices)) {
-    // One ballot per sender, newest wins; out-of-range or duplicate choices void it.
-    const poll = pollOf(target.payload);
-    const choices = p.vote.choices;
-    const valid = choices.every((i) => Number.isInteger(i) && i >= 0 && i < poll.options.length) && new Set(choices).size === choices.length && (poll.multi || choices.length <= 1);
-    const who = msg.sender_id ?? msg.sender_name ?? '?';
-    target.votes ??= new Map();
-    const prev = target.votes.get(who);
-    if (valid && (!prev || prev.id < msg.id)) target.votes.set(who, { choices, id: msg.id });
+    return;
   }
-  return true;
+  if (p.docop && docOf(target.payload) && !target.deleted && Array.isArray(p.docop.ops)) {
+    hooks.onDocOp?.(target, p.docop.ops.slice(0, 200), who);
+    return;
+  }
+  if (p.vote && pollOf(target.payload) && Array.isArray(p.vote.choices)) applyVote(target, msg, who);
+}
+
+function applyReaction(target, msg, who) {
+  const { emoji, on } = msg.payload.react;
+  target.reactions ??= new Map();
+  const perEmoji = target.reactions.get(emoji) ?? new Map();
+  const prev = perEmoji.get(who);
+  if (!prev || prev.id < msg.id) perEmoji.set(who, { on: on !== false, id: msg.id });
+  target.reactions.set(emoji, perEmoji);
+}
+
+function applyEdit(target, msg) {
+  if (target.editedId && target.editedId >= msg.id) return;
+  target.payload = { ...target.payload, text: msg.payload.text };
+  target.editedId = msg.id;
+}
+
+// One ballot per sender, newest wins; out-of-range or duplicate choices void it.
+function applyVote(target, msg, who) {
+  const poll = pollOf(target.payload);
+  const choices = msg.payload.vote.choices;
+  const valid = choices.every((i) => Number.isInteger(i) && i >= 0 && i < poll.options.length) && new Set(choices).size === choices.length && (poll.multi || choices.length <= 1);
+  target.votes ??= new Map();
+  const prev = target.votes.get(who);
+  if (valid && (!prev || prev.id < msg.id)) target.votes.set(who, { choices, id: msg.id });
 }
 
 /** Index a shown message by its payload id and apply anything that was waiting for it. */

@@ -33,7 +33,7 @@ export function load(expectedUserId) {
 }
 
 export function clear() {
-  try { sessionStorage.removeItem(KEY); } catch { /* ignore */ }
+  try { sessionStorage.removeItem(KEY); } catch { /* storage access denied: nothing was stored either */ }
 }
 
 /**

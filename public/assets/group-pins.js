@@ -53,7 +53,7 @@ export function parse(raw, deviceId) {
       // Pins saved before conversation uids existed have no uid maps yet.
       return { ...p, uidOf: isMap(p.uidOf) ? p.uidOf : {}, byUid: isMap(p.byUid) ? p.byUid : {} };
     }
-  } catch { /* fall through */ }
+  } catch { /* unreadable: start over with no pins, as a new device does */ }
   return empty(deviceId);
 }
 

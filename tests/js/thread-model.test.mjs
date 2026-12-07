@@ -120,3 +120,41 @@ test('polls, documents, mentions and timers', () => {
   assert.equal(M.timeLeft(90 * 60 * 1000), '2h');
   assert.ok(M.isHidden({ cover: true }) && M.isHidden({ call: { op: 'offer' } }) && !M.isHidden({ call: { op: 'ring' } }));
 });
+
+test('a payload naming several changes applies only the first valid one', () => {
+  const t = M.newThread();
+  const docOps = [];
+  const hooks = { onDocOp: (target, ops, who) => docOps.push({ pid: target.payload.id, ops, who }) };
+  const send = (m) => { if (!M.absorb(t, m, hooks)) { t.messages.push(m); M.indexMessage(t, m, hooks); } };
+  send(msg(1, { id: 'm', text: 'hello' }));
+  send(msg(1, { id: 'd', text: 'Plan', doc: { title: 'Plan' } }));
+  send(msg(1, { id: 'p', text: 'q?', poll: { q: 'q?', options: ['a', 'b'] } }));
+  const m = t.byPid.get('m');
+
+  // A valid reaction wins over everything after it.
+  send(msg(1, { react: { to: 'm', emoji: '👍' }, edit: { of: 'm' }, text: 'edited', del: { of: 'm' } }));
+  assert.equal(m.payload.text, 'hello');
+  assert.ok(!m.deleted);
+  // An invalid reaction falls through to the edit, which wins over the deletion.
+  send(msg(1, { react: { to: 'm', emoji: '💩' }, edit: { of: 'm' }, text: 'edited', del: { of: 'm' } }));
+  assert.equal(m.payload.text, 'edited');
+  assert.ok(!m.deleted);
+  // Someone else's edit is not allowed, and neither is their deletion; their pin is.
+  send(msg(2, { edit: { of: 'm' }, text: 'forged', del: { of: 'm' }, pin: { of: 'm' } }));
+  assert.equal(m.payload.text, 'edited');
+  assert.ok(!m.deleted);
+  assert.equal(t.pins.get('m').on, true);
+  // A pin wins over document edits and votes.
+  send(msg(2, { pin: { of: 'd', on: false }, docop: { of: 'd', ops: [] } }));
+  assert.equal(docOps.length, 0);
+  // Document edits reach the hook, capped at 200 operations.
+  send(msg(2, { docop: { of: 'd', ops: Array.from({ length: 250 }, (_, i) => i) } }));
+  assert.equal(docOps.length, 1);
+  assert.equal(docOps[0].ops.length, 200);
+  assert.equal(docOps[0].who, 2);
+  // A ballot on something that is not a poll changes nothing; on the poll it counts.
+  send(msg(2, { vote: { of: 'm', choices: [0] } }));
+  assert.equal(m.votes, undefined);
+  send(msg(2, { vote: { of: 'p', choices: [1] } }));
+  assert.deepEqual(t.byPid.get('p').votes.get(2).choices, [1]);
+});

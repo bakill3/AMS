@@ -160,7 +160,7 @@ version 1 and the new one gets version 2; the header already carries the version
 When a device of mine registers, an open session asks me to confirm it (unless another
 tab of the same browser registered it), adds it to each MLS group and then
 hands over the plaintexts it has read through `POST /api/devices/{device}/sync`
-(`welcomeOwnDevice` in `public/assets/app.js`, `public/assets/device-sync.js`,
+(`welcomeOwnDevice` in `public/assets/chat/membership.js`, `public/assets/device-sync.js`,
 PROTOCOL.md "My other devices").
 
 **Done.** Every current client writes version 3 blobs: the signed JSON is sealed with
@@ -423,7 +423,7 @@ its RNG and is not worth the risk.
 - Conversations created while some participant had no registered device. The server
   refuses a new v3 conversation only when *every* participant has a device
   (`ChatService::refuseDowngrade`); otherwise the browser falls back to v3
-  (`startDirect` and `createGroup` in `public/assets/app.js`), and it goes straight
+  (`startDirect` and `createGroup` in `public/assets/chat/membership.js`), and it goes straight
   to v3 when the browser could not start the MLS core.
 - A device is registered by the browser at sign-in, so the people who keep v3 alive
   are accounts that have not signed in since MLS shipped, or that only use a browser
