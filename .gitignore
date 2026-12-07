@@ -15,3 +15,6 @@ tests/browser/package-lock.json
 /public/ai/
 tests/js/node_modules/
 bench/out/
+
+# Local quality-tool state
+.desloppify/

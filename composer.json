@@ -1,9 +1,9 @@
 {
     "name": "bakill3/ams",
-    "description": "Real-time encrypted messaging where every conversation key is seeded by atmospheric noise. PHP 8, libsodium, Redis Streams, Server-Sent Events.",
+    "description": "Experimental end-to-end encrypted messenger: hybrid post-quantum MLS in the browser, key transparency, federation and sealed sender, on PHP 8 with Redis Streams.",
     "type": "project",
     "license": "MIT",
-    "keywords": ["messaging", "encryption", "libsodium", "xchacha20-poly1305", "random.org", "redis-streams", "server-sent-events"],
+    "keywords": ["messaging", "end-to-end-encryption", "mls", "post-quantum", "key-transparency", "federation", "libsodium", "redis-streams"],
     "authors": [
         {
             "name": "Gabriel Brandão",
