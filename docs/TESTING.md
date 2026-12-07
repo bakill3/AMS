@@ -11,6 +11,33 @@ CI runs every layer below on each push and pull request.
 | JavaScript | `tests/js` | CRDT convergence, Merkle proofs, envelopes, PHP/JavaScript agreement, leaf admission, group pins, the log self-audit, device sync, backups and the thread model |
 | Browser scenarios | `tests/browser` | Full flows in Chromium against a running server and a second, federated one |
 
+## Browser scenarios
+
+`npm test` in `tests/browser` runs four suites in turn: `epoch-keys.mjs` (v3 epoch keys,
+passkeys, recovery), `mls.mjs` (MLS groups, channels, calls, devices and the attacks a
+server could try), `returning-user.mjs` and `federation.mjs`. They share `harness.mjs`:
+step reporting, browser sessions and the common moves (sign in, open a conversation, send,
+wait for a message). Each step ends as one PASS, FAIL or SKIP line. A step that needs setup
+from an earlier step says so and fails at once when that setup failed; in `mls.mjs` the
+`made` record and `need()` name those dependencies.
+
+Environment: `AMS_URL` is the server under test, `AMS_PEER_URL` the second server and
+`AMS_PEER` its federation host. `AMS_CHROME` picks a Chrome binary, `AMS_SHOTS` the
+screenshot directory and `AMS_CPU_THROTTLE=4` slows every tab like a busy runner.
+`AMS_DIAG=1` (always on under GitHub Actions) prints each tab's JS heap, wasm memory and
+open stream connections after every step; a crashed tab reports the step, those figures and
+its last console lines, and the browser log is printed.
+
+Two steps skip on a stack that cannot run them, and fail under GitHub Actions: the relay
+call needs a TURN server (`AMS_TURN=1` makes its absence a failure), and search by meaning
+needs the model files from `bin/ams ai:fetch` (`AMS_AI=1` makes their absence a failure).
+
+Two `php -S` servers (one worker each) cannot answer each other's first federation lookup:
+the asked server fetches the asker's `/.well-known/ams` while the asker is still blocked on
+the lookup, so both wait for the 8 s timeout. `introduceServers()` in `harness.mjs` makes
+the two servers pin each other first, so the federated steps run locally too. The Docker
+image runs Apache with several workers and does not need it.
+
 ## Property tests
 
 A property test states something that must hold for every input and lets a generator

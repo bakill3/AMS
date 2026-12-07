@@ -1,59 +1,82 @@
-import { chromium } from 'playwright';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { BASE, OUT, answerReauth, apiGet, closeSession, createGroup, createReport, introduceServers, launchBrowser, openConversation, openConversationId, openSession, pickPeople, replacePage, send, signIn, skipStep, threadText, waitForDevice, waitForMessage, waitForSettledText, watchPage } from './harness.mjs';
 
 // Drives the real app in a real browser. Needs a running AMS with the demo users seeded
-// (SEED_DEMO=true). AMS_URL picks the server, AMS_CHROME a Chrome binary instead of the
-// Playwright one, and screenshots land in AMS_SHOTS (default: tests/browser/out).
-const BASE = process.env.AMS_URL || 'http://localhost:8080';
-const OUT = process.env.AMS_SHOTS || join(dirname(fileURLToPath(import.meta.url)), 'out');
-mkdirSync(OUT, { recursive: true });
-const FIXTURE = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'docs', 'screenshots', 'mobile.png');
-// Fake media devices let the voice-message and call steps run without hardware or a
-// prompt; plain host candidates let two profiles on one machine reach each other.
-const browser = await chromium.launch({ executablePath: process.env.AMS_CHROME || undefined, args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream', '--disable-features=WebRtcHideLocalIpsWithMdns'] });
-const results = []; const errors = [];
-const ok = (n) => { results.push(`PASS ${n}`); console.log(`PASS ${n}`); };
-// Under GitHub Actions a failure is also an annotation, readable from the checks API.
-const fail = (n, e) => { const line = `FAIL ${n}: ${e?.message ?? e}`; results.push(line); console.log(line); if (process.env.GITHUB_ACTIONS) console.log(`::error title=mls::${line.split(String.fromCharCode(10)).join(" | ").slice(0, 900)}`); };
-// A failed step still fails; afterwards every tab dismisses panels it may have left open,
-// so the next step reports its own result instead of a click blocked by a backdrop.
-const tidy = async () => { for (const t of tabs) await t.page.evaluate(() => { document.getElementById('modal').hidden = true; document.getElementById('reauth')?.remove(); document.getElementById('drawer')?.classList.remove('open'); const s = document.getElementById('scrim'); if (s) s.hidden = true; }).catch(() => {}); };
-const tabs = [];
-let running = '';
-const step = async (n, fn) => { running = n; try { await fn(); ok(n); } catch (e) { fail(n, e); await tidy(); } };
-async function session(label) {
-  const ctx = await browser.newContext({ viewport: { width: 1280, height: 820 }, colorScheme: 'dark', permissions: ['microphone'] });
-  const page = await ctx.newPage();
-  page.on('pageerror', (e) => errors.push(`${label}: ${e.message}`));
-  page.on('console', (m) => { if (m.type() === 'error' || m.type() === 'warning') { errors.push(`${label} console.${m.type()}: ${m.text()}`); console.log(`[${label}] ${m.text()}`); } });
-  // A crashed tab fails every later step with "Target crashed"; say which step it died in and
-  // what it logged last, since the steps after it only report the crash.
-  const recent = [];
-  page.on('console', (m) => { recent.push(`${m.type()}: ${m.text().slice(0, 200)}`); if (recent.length > 12) recent.shift(); });
-  page.on('crash', () => fail(`${label}'s tab crashed during "${running}"`, recent.join(' | ') || 'no console output'));
-  // AMS_CPU_THROTTLE=4 slows every tab down like a busy CI runner, to shake out races.
-  if (Number(process.env.AMS_CPU_THROTTLE) > 1) await (await ctx.newCDPSession(page)).send('Emulation.setCPUThrottlingRate', { rate: Number(process.env.AMS_CPU_THROTTLE) });
-  const tab = { ctx, page, label };
-  tabs.push(tab);
-  return tab;
-}
-async function login(s, user) {
-  await s.page.goto(`${BASE}/login`);
-  await s.page.fill('input[name=username]', user);
-  await s.page.fill('input[name=password]', 'atmospheric');
-  await Promise.all([s.page.waitForURL('**/chat**', { timeout: 30000 }), s.page.click('#auth-submit')]);
-  await s.page.waitForSelector('.conversation-list .row', { timeout: 20000 });
-}
-// Account changes ask for the password again once the sign-in is a few minutes old.
-// Answer the prompt if it shows up; the caller waits for the change itself.
-const answerReauth = (page) => page.waitForSelector('#reauth input[name=password]', { timeout: 15000 })
-  .then(async (input) => { await input.fill('atmospheric'); await page.click('#reauth button[type=submit]'); })
-  .catch(() => {});
+// (SEED_DEMO=true); see harness.mjs for AMS_URL, AMS_CHROME and AMS_SHOTS. AMS_PEER (and
+// AMS_PEER_URL, to introduce the two servers first) enable the federation lookup step.
+const browser = await launchBrowser({ media: true });
+const report = createReport('mls');
+const { step } = report;
+const session = (label) => openSession(browser, report, label, { permissions: ['microphone'] });
 const suffix = Math.random().toString(16).slice(2, 8);
 const alice = await session('alice'); const bob = await session('bob'); const carol = await session('carol');
+// When bob last posted to a conversation: the cover-traffic step waits out the read marker
+// that his browser sends a few seconds after each of his sealed posts.
+let bobLastSealedPost = 0;
+bob.page.on('request', (r) => { if (r.method() === 'POST' && /\/(sealed|messages)$/.test(r.url())) bobLastSealedPost = Date.now(); });
+
+// What later steps build on. The step that makes each one fills it in; a step that needs one
+// calls need() first, so when the setup step failed it fails at once and names the missing
+// setup, instead of timing out on a selector. inGroup() then puts the tabs it uses on the
+// group, so a step does not depend on where the previous one left them.
+const groupName = `MLS squad ${suffix}`;
+const communityName = `Hill Runners ${suffix}`;
+const channelName = `Announcements ${suffix}`;
+const made = { group: null, community: false, channel: false, secondDevice: false };
+const SETUP = {
+  group: 'alice creates an MLS group with bob and carol',
+  community: 'alice starts a community and adds bob and carol',
+  channel: 'a channel: the owner posts, members read, and a member\'s forged post is dropped by every browser',
+  secondDevice: 'a second device of alice joins the group and receives history',
+};
+function need(...what) {
+  for (const w of what) if (!made[w]) throw new Error(`needs the setup from "${SETUP[w]}", which did not complete`);
+}
+/** Opens the MLS group in each tab that is not already showing it. */
+async function inGroup(...sessions) {
+  need('group');
+  for (const s of sessions) {
+    if ((await s.page.textContent('#peer-name').catch(() => null)) === groupName) continue;
+    const row = `#conversation-list .row[data-id="${made.group.id}"]`;
+    await s.page.waitForSelector(row, { timeout: 30000 });
+    await s.page.click(row);
+    await s.page.waitForSelector(`#peer-name:text-is("${groupName}")`, { timeout: 15000 });
+  }
+}
+/** Opens the community's channel in each tab that is not already showing it. */
+async function openChannel(...sessions) {
+  need('channel');
+  for (const s of sessions) {
+    if ((await s.page.textContent('#peer-name').catch(() => null)) === channelName) continue;
+    await s.page.click(`#conversation-list .row[data-id="${made.channel.id}"]`);
+    await s.page.waitForSelector(`#peer-name:text-is("${channelName}")`, { timeout: 15000 });
+  }
+}
+/**
+ * Has the peer server (AMS_PEER_URL) and this one pin each other before alice's lookup, as
+ * federation.mjs does; see introduceServers for why a local stack needs it. Signs in the
+ * peer's seeded carol, an account no other suite uses, and closes that tab again.
+ */
+async function introducePeer() {
+  if (!process.env.AMS_PEER_URL) return;
+  const peerCarol = await openSession(browser, report, 'carol on the peer', { base: process.env.AMS_PEER_URL });
+  try {
+    await signIn(peerCarol, 'carol');
+    await introduceServers(alice, peerCarol);
+  } finally {
+    await closeSession(report, peerCarol);
+  }
+}
+/** Shows the community in the side drawer, where its owner manages channels and members. */
+async function openCommunity(s) {
+  need('community');
+  if (await s.page.locator(`#drawer.open #drawer-title:text-is("${communityName}")`).count()) return;
+  await s.page.click('#communities-btn');
+  await s.page.click(`.drawer .community-row:has-text("${communityName}")`);
+  await s.page.waitForSelector(`#drawer-title:text-is("${communityName}")`, { timeout: 15000 });
+}
 await step('the page pins every module and the wasm core: altered or unlisted code is refused', async () => {
   const page = await alice.ctx.newPage();
   try {
@@ -72,10 +95,10 @@ await step('the page pins every module and the wasm core: altered or unlisted co
     await page.close();
   }
 });
-await step('three users sign in', async () => { await Promise.all([login(alice, 'alice'), login(bob, 'bob'), login(carol, 'carol')]); });
+await step('three users sign in', async () => { await Promise.all([signIn(alice, 'alice'), signIn(bob, 'bob'), signIn(carol, 'carol')]); });
 await step('each tab registered an MLS device', async () => {
   for (const s of [alice, bob, carol]) {
-    await s.page.waitForFunction(() => Object.keys(localStorage).some((k) => k.endsWith('.device')), undefined, { timeout: 30000, polling: 250 });
+    await waitForDevice(s.page);
   }
   const devices = await alice.page.evaluate(async () => (await (await fetch('/api/devices')).json()).devices);
   if (!devices.some((d) => d.packages >= 10)) throw new Error('no key packages published: ' + JSON.stringify(devices));
@@ -99,7 +122,6 @@ await step('contact discovery sends a hash bucket, never the name', async () => 
     if (u.includes(handle) || u.includes('carol')) throw new Error('the username reached the server: ' + u);
   }
 });
-const groupName = `MLS squad ${suffix}`;
 await step('a key package the server swaps between devices is refused before anyone is added', async () => {
   // The server rotates the packages so each row carries the next device's package. Every
   // package is validly signed, but by a device other than the one its row names.
@@ -148,48 +170,43 @@ await step('a device the server slips into a claim for someone else is refused',
   }
 });
 await step('alice creates an MLS group with bob and carol', async () => {
-  await alice.page.click('#new-group');
-  await alice.page.fill('#modal input[placeholder^="Group name"]', groupName);
-  for (const u of ['bob', 'carol']) {
-    // By handle, not display name: a person on another server can have the same name.
-    await alice.page.fill('#modal input[placeholder^="Search people"]', u);
-    await alice.page.waitForSelector(`#modal .picker-results .row-sub:text-is("@${u}")`, { timeout: 15000 });
-    await alice.page.click(`#modal .picker-results .row-sub:text-is("@${u}")`);
-  }
-  await alice.page.click('#modal button.btn-primary:has-text("Create encrypted group")');
-  await alice.page.waitForSelector(`#peer-name:text-is("${groupName}")`, { timeout: 30000 });
-  const c = await alice.page.evaluate(() => { const m = location.hash.match(/#c(\d+)/); return m && Number(m[1]); });
-  const info = await alice.page.evaluate(async (id) => (await (await fetch(`/api/conversations/${id}`)).json()).conversation, c);
+  await createGroup(alice, groupName, ['bob', 'carol']);
+  const c = await openConversationId(alice);
+  const info = (await apiGet(alice, `/api/conversations/${c}`)).conversation;
   if (info.protocol !== 'mls') throw new Error('conversation is not MLS: ' + JSON.stringify(info));
+  made.group = { id: c };
 });
 await step('bob and carol receive the welcome and see the group', async () => {
-  for (const s of [bob, carol]) await s.page.waitForSelector(`#conversation-list .row-name:text-is("${groupName}")`, { timeout: 30000 });
+  need('group');
+  for (const s of [bob, carol]) await s.page.waitForSelector(`#conversation-list .row[data-id="${made.group.id}"] .row-name:text-is("${groupName}")`, { timeout: 30000 });
 });
 await step('alice sends; bob and carol decrypt through MLS', async () => {
+  await inGroup(alice);
   const text = `mls hello ${suffix}`;
   await alice.page.fill('#composer-input', text);
   await alice.page.click('#send-btn');
   for (const s of [bob, carol]) {
-    await s.page.click(`#conversation-list .row-name:text-is("${groupName}")`);
+    await inGroup(s);
     try {
       await s.page.waitForSelector(`#messages .msg.peer .bubble:has-text("${text}")`, { timeout: 30000 });
     } catch (e) {
-      const dump = await s.page.evaluate(() => [...document.querySelectorAll('#messages .msg')].map((n) => n.className + ' | ' + n.textContent.trim().slice(0, 120) + ' | ' + (n.querySelector('[title]')?.title ?? '')));
-      console.log('THREAD DUMP for', s.name, JSON.stringify(dump, null, 1));
+      console.log('THREAD DUMP for', s.label, JSON.stringify(await threadText(s), null, 1));
       throw e;
     }
   }
   await alice.page.waitForSelector(`#messages .msg.me .bubble:has-text("${text}")`, { timeout: 15000 });
 });
 await step('server stored ciphertext only', async () => {
-  const c = await alice.page.evaluate(() => Number(location.hash.match(/#c(\d+)/)[1]));
+  need('group');
+  const c = made.group.id;
   const rows = await alice.page.evaluate(async (id) => (await (await fetch(`/api/conversations/${id}/messages`)).json()).messages, c);
   const dump = JSON.stringify(rows);
   if (dump.includes('mls hello')) throw new Error('plaintext leaked');
   if (!rows.some((r) => r.version === 4 && r.kind === 'message')) throw new Error('no v4 message rows: ' + dump.slice(0, 300));
 });
 await step('sealed sender: the stored row names no sender, members still see the name', async () => {
-  const c = await alice.page.evaluate(() => Number(location.hash.match(/#c(\d+)/)[1]));
+  await inGroup(bob);
+  const c = made.group.id;
   const rows = await alice.page.evaluate(async (id) => (await (await fetch(`/api/conversations/${id}/messages`)).json()).messages, c);
   const msgs = rows.filter((r) => r.version === 4 && r.kind === 'message');
   if (msgs.some((r) => r.sender_id !== null || r.device_id !== null)) throw new Error('a sealed message row names its sender: ' + JSON.stringify(msgs));
@@ -201,7 +218,8 @@ await step('sealed sender: the stored row names no sender, members still see the
   if (!sender || !sender.startsWith('Alice')) throw new Error(`bob sees sender ${JSON.stringify(sender)}, expected Alice`);
   // The cipher view shows the stored row, not the sender bob's browser worked out.
   await bob.page.click('#cipher-toggle');
-  await bob.page.waitForTimeout(900); // the toggle scrambles visible text for 700 ms
+  await bob.page.waitForSelector('.messages.cipher .cipher-nonce');
+  await waitForSettledText(bob.page, '#messages');
   const label = await bob.page.evaluate((s) => [...document.querySelectorAll('#messages .msg.peer')].find((n) => n.dataset.id && n.querySelector('.cipher-nonce'))?.querySelector('.cipher-nonce')?.textContent ?? null, suffix);
   const banner = await bob.page.textContent('#cipher-banner');
   await bob.page.click('#cipher-toggle');
@@ -221,6 +239,7 @@ await step('sealed sender: the stored row names no sender, members still see the
   if (replay[1] !== badTag) throw new Error(`bad tag returned ${replay[1]}, expected ${badTag} (row epoch ${msgs[msgs.length - 1].epoch}, group at ${replay[2]})`);
 });
 await step('bob replies; alice and carol decrypt', async () => {
+  await inGroup(alice, bob, carol);
   const text = `bob replies ${suffix}`;
   await bob.page.fill('#composer-input', text);
   await bob.page.click('#send-btn');
@@ -228,6 +247,7 @@ await step('bob replies; alice and carol decrypt', async () => {
   await carol.page.waitForSelector(`#messages .msg.peer .bubble:has-text("${text}")`, { timeout: 30000 });
 });
 await step('a file sent in an MLS group decrypts for others; the server holds ciphertext', async () => {
+  await inGroup(alice, bob);
   const marker = `plain file body ${suffix}`;
   const name = `notes-${suffix}.txt`;
   const upload = alice.page.waitForRequest((r) => r.method() === 'POST' && /\/attachments\/[0-9a-f]{32}$/.test(r.url()), { timeout: 15000 });
@@ -244,6 +264,7 @@ await step('a file sent in an MLS group decrypts for others; the server holds ci
   if (body !== marker) throw new Error(`bob decrypted ${JSON.stringify(body.slice(0, 40))}`);
 });
 await step('a large file uploads in sealed chunks, resumes after a reload, and decrypts for others', async () => {
+  await inGroup(alice, bob);
   // 2.5 MiB of random bytes: three chunks, the last one short.
   const size = Math.floor(2.5 * 1024 * 1024);
   const body = Buffer.alloc(size);
@@ -269,7 +290,7 @@ await step('a large file uploads in sealed chunks, resumes after a reload, and d
   // A reload forgets the file but not the upload: the tray offers to resume it.
   await alice.page.goto(`${BASE}/chat`);
   await alice.page.waitForSelector('.conversation-list .row', { timeout: 20000 });
-  await alice.page.click(`#conversation-list .row-name:text-is("${groupName}")`);
+  await inGroup(alice);
   const chip = alice.page.locator(`#attach-tray .tray-chip:has-text("Unfinished upload: ${name}")`);
   await chip.waitFor({ timeout: 15000 });
   const before = sent.length;
@@ -291,9 +312,11 @@ await step('a large file uploads in sealed chunks, resumes after a reload, and d
   if (!got.equals(body)) throw new Error(`bob got ${got.length} bytes that do not match the ${body.length} sent`);
 });
 await step('a voice message records, encrypts and plays back on another device', async () => {
+  await inGroup(alice, bob);
   await alice.page.click('#mic-btn');
   await alice.page.waitForSelector('#attach-tray .tray-chip.recording', { timeout: 10000 });
-  await alice.page.waitForTimeout(1600);
+  // Record until the tray's own clock shows the clip is long enough to have a length to show.
+  await alice.page.waitForSelector('#attach-tray .tray-chip.recording:has-text("Recording 0:02")', { timeout: 10000 });
   await alice.page.click('#attach-tray button[aria-label="Stop and attach"]');
   await alice.page.waitForSelector('#attach-tray .tray-chip:has-text("voice-message"):not(.busy)', { timeout: 15000 });
   await alice.page.click('#send-btn');
@@ -318,6 +341,7 @@ await step('a group call connects over WebRTC with signalling only inside MLS me
   // Everything alice posts during the call: none of it may carry SDP in the clear.
   const bodies = [];
   const watch = (r) => { if (r.method() === 'POST') bodies.push(r.postDataBuffer() ?? Buffer.alloc(0)); };
+  await inGroup(alice, bob, carol);
   alice.page.on('request', watch);
   try {
     await alice.page.click('#call-voice');
@@ -328,8 +352,9 @@ await step('a group call connects over WebRTC with signalling only inside MLS me
     const connected = '#call-panel .call-tile figcaption small:text-is("connected")';
     await alice.page.waitForSelector(connected, { timeout: 30000 });
     await bob.page.waitForSelector(connected, { timeout: 30000 });
-    // Audio actually flows: bob's connection to alice has received RTP.
-    await bob.page.waitForFunction(async () => {
+    // Audio actually flows: bob's tile for alice holds a live audio track. A plain function:
+    // waitForFunction takes the promise an async one returns as truthy and never checks.
+    await bob.page.waitForFunction(() => {
       for (const v of document.querySelectorAll('#call-panel .call-tile video')) {
         const track = v.srcObject?.getAudioTracks?.()[0];
         if (track && track.readyState === 'live' && !v.classList.contains('self')) return true;
@@ -355,9 +380,9 @@ await step('a group call connects over WebRTC with signalling only inside MLS me
 });
 await step('call signals that are stale, unattributed or from outside the group do not ring', async () => {
   // Fed straight to the call module that the app uses, as decrypted payloads would be.
-  const outcome = await carol.page.evaluate(async () => {
+  await inGroup(carol);
+  const outcome = await carol.page.evaluate(async (cid) => {
     const Calls = await import('/assets/calls.js');
-    const cid = Number(location.hash.match(/#c(\d+)/)[1]);
     const mls = await import('/assets/mls.js');
     const c = (await (await fetch(`/api/conversations/${cid}`)).json()).conversation;
     const member = mls.membersOf(c).map((m) => m.identity).find((id) => id.startsWith('bob/'));
@@ -372,12 +397,13 @@ await step('call signals that are stale, unattributed or from outside the group 
     ring(member, Date.now()); const valid = banner();
     Calls.decline();
     return { member: !!member, old, unsigned, outsider, unattributed, valid };
-  });
+  }, made.group.id);
   if (!outcome.member) throw new Error('bob has no leaf in carol\'s tree');
   if (!outcome.valid) throw new Error('control: a fresh ring from a member did not ring');
   for (const k of ['old', 'unsigned', 'outsider', 'unattributed']) if (outcome[k]) throw new Error(`a ${k} ring was shown`);
 });
 await step('polls, pins and on-device search work inside the MLS group, server-blind', async () => {
+  await inGroup(alice, bob, carol);
   const question = `Which storm next ${suffix}?`;
   const posted = [];
   const watch = (r) => { if (r.method() === 'POST') posted.push(r.postDataBuffer() ?? Buffer.alloc(0)); };
@@ -443,7 +469,7 @@ await step('polls, pins and on-device search work inside the MLS group, server-b
   // this device kept, encrypted at rest, for MLS history.
   await alice.page.goto(`${BASE}/chat`);
   await alice.page.waitForSelector('.conversation-list .row', { timeout: 20000 });
-  await alice.page.waitForFunction(() => Object.keys(localStorage).some((k) => k.endsWith('.device')), null, { timeout: 30000 });
+  await waitForDevice(alice.page);
   const loaded = await alice.page.evaluate(() => document.querySelectorAll('#messages .msg').length);
   if (loaded) throw new Error('expected no conversation open after the reload');
   const stored = await alice.page.evaluate((n) => Object.values(localStorage).some((v) => v.includes(n)), needle);
@@ -455,6 +481,18 @@ await step('polls, pins and on-device search work inside the MLS group, server-b
   await alice.page.waitForSelector(`#messages .msg .bubble:has-text("${needle}")`, { timeout: 20000 });
 });
 await step('search by meaning runs a model in the browser and finds what shares no words with the query', async () => {
+  // The model files are installed by `bin/ams ai:fetch` (the Docker image does it at build
+  // time). Without them the setting stays disabled and the step cannot run, so it is skipped,
+  // except under GitHub Actions or with AMS_AI=1, where the image is expected to have them.
+  const ready = await alice.page.evaluate(async () => {
+    const r = await fetch('/ai/ready.json', { cache: 'no-cache' });
+    return r.ok ? (await r.json().catch(() => null))?.features ?? null : null;
+  });
+  if (!ready?.embed) {
+    if (process.env.GITHUB_ACTIONS || process.env.AMS_AI === '1') throw new Error('the server has no embedding model under /ai/ (bin/ams ai:fetch)');
+    skipStep('no embedding model under /ai/ on this server (run bin/ams ai:fetch to install it)');
+  }
+  await inGroup(alice, bob);
   const said = `My flight lands around nine tomorrow morning ${suffix}`;
   await bob.page.fill('#composer-input', said);
   await bob.page.click('#send-btn');
@@ -480,6 +518,7 @@ await step('search by meaning runs a model in the browser and finds what shares 
   await alice.page.waitForSelector(`#messages .msg .bubble:has-text("${said}")`, { timeout: 10000 });
 });
 await step('a reply starts a thread that members open and continue in a side panel', async () => {
+  await inGroup(alice, bob, carol);
   const root = `thread root ${suffix}`;
   await alice.page.fill('#composer-input', root);
   await alice.page.click('#send-btn');
@@ -505,6 +544,8 @@ await step('a reply starts a thread that members open and continue in a side pan
   await alice.page.waitForSelector(`.drawer.open .thread-item:has-text("third in thread ${suffix}")`, { timeout: 30000 });
   // Closing the panel while a reply is still being sent must keep it closed.
   for (const s of [alice, bob, carol]) { await s.page.keyboard.press('Escape'); await s.page.waitForSelector('#scrim', { state: 'hidden', timeout: 5000 }); }
+  // This checks that something does not happen, so there is no state to wait for: give a
+  // late re-render from the reply in flight time to reopen the panel.
   await bob.page.waitForTimeout(1500);
   if (await bob.page.locator('.drawer.open').count()) throw new Error('the thread panel reopened after it was closed');
 });
@@ -512,19 +553,19 @@ await step('a scheduled message stays in the browser until its time, then arrive
   const text = `scheduled ${suffix}`;
   const posted = [];
   const watch = (r) => { if (r.method() === 'POST') posted.push(r.postDataBuffer() ?? Buffer.alloc(0)); };
+  await inGroup(alice, bob);
   alice.page.on('request', watch);
   try {
     await alice.page.fill('#composer-input', text);
     await alice.page.click('#send-btn', { button: 'right' });
     await alice.page.waitForSelector('#schedule-at', { timeout: 5000 });
     // A few seconds out; the input works in local minutes, so set the time directly.
-    const at = await alice.page.evaluate(async (t) => {
+    const at = await alice.page.evaluate(async ([t, cid]) => {
       const S = await import('/assets/scheduled.js');
-      const cid = Number(location.hash.match(/#c(\d+)/)[1]);
       const when = Date.now() + 6000;
       S.add(cid, when, { v: 2, text: t });
       return when;
-    }, text);
+    }, [text, made.group.id]);
     await alice.page.keyboard.press('Escape');
     await alice.page.evaluate(() => { document.querySelector('#composer-input').value = ''; });
     await alice.page.click(`#conversation-list .row-name:text-is("${groupName}")`);
@@ -543,34 +584,31 @@ await step('a scheduled message stays in the browser until its time, then arrive
     alice.page.off('request', watch);
   }
 });
-const communityName = `Hill Runners ${suffix}`;
-const channelName = `Announcements ${suffix}`;
 await step('alice starts a community and adds bob and carol', async () => {
   await alice.page.click('#communities-btn');
   await alice.page.fill('#community-title', communityName);
   await alice.page.click('#community-create');
   await alice.page.waitForSelector(`#drawer-title:text-is("${communityName}")`, { timeout: 15000 });
   await alice.page.click('#community-add');
-  for (const u of ['bob', 'carol']) {
-    // By handle, not display name: a person on another server can have the same name.
-    await alice.page.fill('#modal input[placeholder^="Search people"]', u);
-    await alice.page.waitForSelector(`#modal .picker-results .row-sub:text-is("@${u}")`, { timeout: 15000 });
-    await alice.page.click(`#modal .picker-results .row-sub:text-is("@${u}")`);
-  }
+  await pickPeople(alice.page, ['bob', 'carol']);
   await alice.page.click('#modal button.btn-primary:has-text("Add to community")');
   await alice.page.waitForSelector('.drawer .member[data-username="carol"]', { timeout: 15000 });
+  made.community = true;
   // The others learn about it from the realtime event, without reloading.
   await bob.page.click('#communities-btn');
   await bob.page.waitForSelector(`.drawer .community-row:has-text("${communityName}")`, { timeout: 15000 });
   await bob.page.keyboard.press('Escape');
 });
 await step('a channel: the owner posts, members read, and a member\'s forged post is dropped by every browser', async () => {
+  await openCommunity(alice);
   await alice.page.click('#community-new-channel');
   await alice.page.fill('#community-conv-title', channelName);
   await alice.page.click('#community-conv-create');
   await alice.page.waitForSelector(`#peer-name:text-is("${channelName}")`, { timeout: 30000 });
-  const info = await alice.page.evaluate(async () => (await (await fetch(`/api/conversations/${location.hash.match(/#c(\d+)/)[1]}`)).json()).conversation);
+  const channelId = await openConversationId(alice);
+  const info = (await apiGet(alice, `/api/conversations/${channelId}`)).conversation;
   if (!info.broadcast || info.protocol !== 'mls' || !info.community_id) throw new Error('not an MLS channel: ' + JSON.stringify({ b: info.broadcast, p: info.protocol, k: info.community_id }));
+  made.channel = { id: channelId };
   for (const s of [bob, carol]) {
     await s.page.waitForSelector(`#conversation-list .row-name:text-is("${channelName}")`, { timeout: 30000 });
     await s.page.click(`#conversation-list .row-name:text-is("${channelName}")`);
@@ -584,25 +622,24 @@ await step('a channel: the owner posts, members read, and a member\'s forged pos
   // Bob goes around his own UI and posts straight into the channel. The server cannot
   // tell (the post is sealed); alice's and carol's browsers check the MLS sender.
   const forged = `Forged by a member ${suffix}`;
-  await bob.page.evaluate(async (text) => {
+  await bob.page.evaluate(async ([text, cid]) => {
     const m = await import('/assets/mls.js');
-    const c = (await (await fetch(`/api/conversations/${location.hash.match(/#c(\d+)/)[1]}`)).json()).conversation;
+    const c = (await (await fetch(`/api/conversations/${cid}`)).json()).conversation;
     const id = [...crypto.getRandomValues(new Uint8Array(8))].map((b) => b.toString(16).padStart(2, '0')).join('');
     const { message, tag } = m.seal(c, { v: 2, id, ts: Date.now(), text });
     await m.postSealed(c, message, tag);
-  }, forged);
+  }, [forged, channelId]);
   const after = `Meet at the gate instead ${suffix}`;
   await alice.page.fill('#composer-input', after);
   await alice.page.click('#send-btn');
   for (const s of [alice, carol]) {
     await s.page.waitForSelector(`#messages .bubble:has-text("${after}")`, { timeout: 30000 });
-    if (await s.page.locator(`#messages .bubble:has-text("${forged}")`).count()) throw new Error(`${s.name} shows the forged channel post`);
-    if (await s.page.locator(`#conversation-list .row:has-text("${forged}")`).count()) throw new Error(`${s.name} previews the forged channel post`);
+    if (await s.page.locator(`#messages .bubble:has-text("${forged}")`).count()) throw new Error(`${s.label} shows the forged channel post`);
+    if (await s.page.locator(`#conversation-list .row:has-text("${forged}")`).count()) throw new Error(`${s.label} previews the forged channel post`);
   }
 
   // Made an admin, bob can post, and the others accept it.
-  await alice.page.click('#communities-btn');
-  await alice.page.click(`.drawer .community-row:has-text("${communityName}")`);
+  await openCommunity(alice);
   await alice.page.click('.drawer .member[data-username="bob"] button:has-text("Make admin")');
   await bob.page.waitForSelector('#composer-input:not([disabled])', { timeout: 30000 });
   const byAdmin = `Water at the 10k mark ${suffix}`;
@@ -614,6 +651,9 @@ await step('a channel: the owner posts, members read, and a member\'s forged pos
 await step('a conversation the server points at another of the device\'s groups is refused, not switched', async () => {
   // Bob holds the group and the channel. The server now says the channel runs on the
   // group's MLS group: replies would be encrypted to the group, in the channel's name.
+  need('group', 'channel');
+  // Bob's tab shows the channel, so the reloads below reopen it from the URL.
+  await openChannel(bob);
   const ids = await bob.page.evaluate(async ([g, k]) => {
     const list = (await (await fetch('/api/conversations')).json()).conversations;
     const pick = (t) => list.find((c) => c.title === t);
@@ -642,8 +682,7 @@ await step('a conversation the server points at another of the device\'s groups 
   await bob.page.reload();
   await bob.page.waitForSelector(`#peer-name:text-is("${channelName}")`, { timeout: 30000 });
   const again = `Still the right channel ${suffix}`;
-  await alice.page.click(`#conversation-list .row-name:text-is("${channelName}")`);
-  await alice.page.waitForSelector(`#peer-name:text-is("${channelName}")`, { timeout: 15000 });
+  await openChannel(alice);
   await alice.page.fill('#composer-input', again);
   await alice.page.click('#send-btn');
   await bob.page.waitForSelector(`#messages .msg.peer .bubble:has-text("${again}")`, { timeout: 30000 });
@@ -658,14 +697,8 @@ await step('a Welcome the server delivers under another conversation on first co
   const realName = `Bound ${suffix}`;
   const decoyName = `Decoy ${suffix}`;
   const startGroup = async (title) => {
-    await alice.page.click('#new-group');
-    await alice.page.fill('#modal input[placeholder^="Group name"]', title);
-    await alice.page.fill('#modal input[placeholder^="Search people"]', 'carol');
-    await alice.page.waitForSelector('#modal .picker-results .row-sub:text-is("@carol")', { timeout: 15000 });
-    await alice.page.click('#modal .picker-results .row-sub:text-is("@carol")');
-    await alice.page.click('#modal button.btn-primary:has-text("Create encrypted group")');
-    await alice.page.waitForSelector(`#peer-name:text-is("${title}")`, { timeout: 30000 });
-    return alice.page.evaluate(async (t) => (await (await fetch('/api/conversations')).json()).conversations.find((c) => c.title === t), title);
+    await createGroup(alice, title, ['carol']);
+    return (await apiGet(alice, '/api/conversations')).conversations.find((c) => c.title === title);
   };
   const ids = {};
   // Carol's tab reloads while a drain may still be fetching through these handlers; a
@@ -721,13 +754,10 @@ await step('a Welcome the server delivers under another conversation on first co
   await carol.page.reload();
   await carol.page.waitForSelector(`#conversation-list .row-name:text-is("${realName}")`, { timeout: 30000 });
   const text = `Only in the bound group ${suffix}`;
-  await alice.page.click(`#conversation-list .row-name:text-is("${realName}")`);
-  await alice.page.fill('#composer-input', text);
-  await alice.page.click('#send-btn');
-  await carol.page.click(`#conversation-list .row-name:text-is("${realName}")`);
-  await carol.page.waitForSelector(`#messages .msg.peer .bubble:has-text("${text}")`, { timeout: 30000 });
-  // Back to the community channel for the step that follows.
-  for (const s of [alice, carol]) await s.page.click(`#conversation-list .row-name:text-is("${channelName}")`);
+  await openConversation(alice, realName);
+  await send(alice, text);
+  await openConversation(carol, realName);
+  await waitForMessage(carol, text);
 });
 await step('a Welcome whose tree holds a device the conversation does not admit is not joined until it is', async () => {
   // Every leaf of a Welcome's tree is checked against the conversation's device ledger and
@@ -750,13 +780,7 @@ await step('a Welcome whose tree holds a device the conversation does not admit 
   await bob.page.route('**/api/conversations', hide);
   await bob.page.route('**/api/conversations/*', hide);
   try {
-    await alice.page.click('#new-group');
-    await alice.page.fill('#modal input[placeholder^="Group name"]', title);
-    await alice.page.fill('#modal input[placeholder^="Search people"]', 'bob');
-    await alice.page.waitForSelector('#modal .picker-results .row-sub:text-is("@bob")', { timeout: 15000 });
-    await alice.page.click('#modal .picker-results .row-sub:text-is("@bob")');
-    await alice.page.click('#modal button.btn-primary:has-text("Create encrypted group")');
-    await alice.page.waitForSelector(`#peer-name:text-is("${title}")`, { timeout: 30000 });
+    await createGroup(alice, title, ['bob']);
     await bob.page.waitForSelector(`.toast:has-text("It was not joined")`, { timeout: 30000 });
     await bob.page.click(`#conversation-list .row-name:text-is("${title}")`);
     await bob.page.waitForSelector('#composer-input[disabled]', { timeout: 15000 });
@@ -775,30 +799,25 @@ await step('a Welcome whose tree holds a device the conversation does not admit 
   await bob.page.reload();
   await bob.page.waitForSelector(`#conversation-list .row-name:text-is("${title}")`, { timeout: 30000 });
   const text = `Admitted at last ${suffix}`;
-  await alice.page.fill('#composer-input', text);
-  await alice.page.click('#send-btn');
-  await bob.page.click(`#conversation-list .row-name:text-is("${title}")`);
-  await bob.page.waitForSelector(`#messages .msg.peer .bubble:has-text("${text}")`, { timeout: 60000 });
-  for (const s of [alice, bob]) await s.page.click(`#conversation-list .row-name:text-is("${channelName}")`);
+  await openConversation(alice, title);
+  await send(alice, text);
+  await openConversation(bob, title);
+  await waitForMessage(bob, text, { timeout: 60000 });
 });
 await step('leaving a community leaves its channels', async () => {
-  await carol.page.click('#communities-btn');
-  await carol.page.click(`.drawer .community-row:has-text("${communityName}")`);
+  need('channel');
+  await openCommunity(carol);
   carol.page.once('dialog', (d) => d.accept());
   await carol.page.click('#community-leave');
   await carol.page.waitForSelector(`#conversation-list .row-name:text-is("${channelName}")`, { state: 'detached', timeout: 30000 });
   await carol.page.waitForSelector('#scrim', { state: 'hidden', timeout: 15000 });
-  await alice.page.click('#communities-btn');
-  await alice.page.click(`.drawer .community-row:has-text("${communityName}")`);
+  await openCommunity(alice);
   await alice.page.waitForSelector('.drawer .member[data-username="carol"]', { state: 'detached', timeout: 15000 });
   await alice.page.keyboard.press('Escape');
-  // Back to the group for the steps that follow.
-  for (const s of [alice, bob, carol]) {
-    await s.page.waitForSelector('#scrim', { state: 'hidden', timeout: 5000 });
-    await s.page.click(`#conversation-list .row-name:text-is("${groupName}")`);
-  }
+  await alice.page.waitForSelector('#scrim', { state: 'hidden', timeout: 5000 });
 });
 await step('folders are sealed in the browser, filter the list and follow the account to other tabs', async () => {
+  need('group');
   const folderName = `Crew ${suffix}`;
   await alice.page.click('#folders-edit');
   await alice.page.click('#folder-new');
@@ -815,7 +834,7 @@ await step('folders are sealed in the browser, filter the list and follow the ac
   if (bytes.includes(Buffer.from(folderName)) || bytes.includes(Buffer.from(groupName))) throw new Error('the folder blob is readable');
   // Another tab of the account unlocks and sees the same folder, then picks up a rename live.
   const tab = await alice.ctx.newPage();
-  tab.on('pageerror', (e) => errors.push(`alice-folders: ${e.message}`));
+  watchPage(report, alice, tab, 'alice-folders');
   try {
     await tab.goto(`${BASE}/chat`);
     await tab.waitForSelector('#unlock:not([hidden])');
@@ -830,17 +849,16 @@ await step('folders are sealed in the browser, filter the list and follow the ac
   } finally {
     await tab.close();
   }
-  // Back to everything for the steps that follow.
+  // Leave the list showing everything: later steps find conversations in it.
   await alice.page.click('#folder-tabs .folder-tab[data-folder="all"]');
-  await alice.page.waitForSelector(`#conversation-list .row-name:text-is("${channelName}")`, { timeout: 10000 }).catch(() => {});
+  await alice.page.waitForSelector('#folder-tabs .folder-tab.active[data-folder="all"]', { timeout: 10000 });
 });
 await step('a backup restores history this browser lost, and a forged backup is refused', async () => {
   const text = `kept by backup ${suffix}`;
-  await alice.page.click(`#conversation-list .row-name:text-is("${groupName}")`);
-  await alice.page.fill('#composer-input', text);
-  await alice.page.click('#send-btn');
+  await inGroup(alice);
+  await send(alice, text);
   await alice.page.waitForSelector(`#messages .msg.me .bubble:has-text("${text}")`, { timeout: 30000 });
-  const gid = await alice.page.evaluate(() => Number(location.hash.match(/#c(\d+)/)[1]));
+  const gid = made.group.id;
 
   await alice.page.click('#me-button');
   const [download] = await Promise.all([alice.page.waitForEvent('download', { timeout: 30000 }), alice.page.click('#backup-download')]);
@@ -861,7 +879,7 @@ await step('a backup restores history this browser lost, and a forged backup is 
   if (!dropped) throw new Error('nothing was kept to lose');
   await alice.page.goto(`${BASE}/chat`);
   await alice.page.waitForSelector('.conversation-list .row', { timeout: 20000 });
-  await alice.page.click(`#conversation-list .row-name:text-is("${groupName}")`);
+  await inGroup(alice);
   await alice.page.waitForSelector('#messages .msg', { timeout: 20000 });
   if (await alice.page.locator(`#messages .bubble:has-text("${text}")`).count()) throw new Error('history survived without the backup');
 
@@ -896,12 +914,8 @@ await step('a backup restores history this browser lost, and a forged backup is 
 });
 await step('a shared document: members edit at once, every copy converges, the server sees ciphertext', async () => {
   const docTitle = `Trip plan ${suffix}`;
-  for (const s of [alice, bob]) {
-    await s.page.click('#folder-tabs .folder-tab[data-folder="all"]').catch(() => {});
-    await s.page.click(`#conversation-list .row-name:text-is("${groupName}")`);
-    await s.page.waitForSelector(`#peer-name:text-is("${groupName}")`, { timeout: 15000 });
-  }
-  const gid = await alice.page.evaluate(() => Number(location.hash.match(/#c(\d+)/)[1]));
+  await inGroup(alice, bob);
+  const gid = made.group.id;
   const since = await alice.page.evaluate(async (id) => Math.max(0, ...(await (await fetch(`/api/conversations/${id}/messages`)).json()).messages.map((r) => r.id)), gid);
 
   await alice.page.click('#doc-btn');
@@ -928,12 +942,11 @@ await step('a shared document: members edit at once, every copy converges, the s
   const want = `Packing list. ${opening} Day two: lake.`;
   for (const s of [alice, bob]) {
     await s.page.waitForFunction((t) => document.querySelector('#doc-editor')?.value === t, want, { timeout: 30000 })
-      .catch(async () => { throw new Error(`${s.name} has ${JSON.stringify(await s.page.inputValue('#doc-editor'))}, wanted ${JSON.stringify(want)}`); });
+      .catch(async () => { throw new Error(`${s.label} has ${JSON.stringify(await s.page.inputValue('#doc-editor'))}, wanted ${JSON.stringify(want)}`); });
   }
 
   // Carol, who never opened it, rebuilds the same text from the messages.
-  await carol.page.click('#folder-tabs .folder-tab[data-folder="all"]').catch(() => {});
-  await carol.page.click(`#conversation-list .row-name:text-is("${groupName}")`);
+  await inGroup(carol);
   await card(carol).waitFor({ timeout: 30000 });
   await card(carol).click();
   await carol.page.waitForFunction((t) => document.querySelector('#doc-editor')?.value === t, want, { timeout: 30000 });
@@ -956,34 +969,35 @@ await step('settings lists this device', async () => {
   await bob.page.keyboard.press('Escape');
 });
 await step('alice closes the tab, reopens, same device still reads the group', async () => {
+  need('group');
   const text = `after reopen ${suffix}`;
   const before = await alice.page.evaluate(() => Object.entries(localStorage).find(([k]) => k.endsWith('.device'))[1]);
   await alice.page.close();
   const tab = await alice.ctx.newPage();
-  tab.on('pageerror', (e) => errors.push(`alice-reopen: ${e.message}`));
+  // From here on alice is this tab, also for later steps if this one fails.
+  replacePage(report, alice, tab);
   await tab.goto(`${BASE}/chat`);
   await tab.waitForSelector('#unlock:not([hidden])');
   await tab.fill('#unlock-form input[name=password]', 'atmospheric');
   await tab.click('#unlock-form button[type=submit]');
   await tab.waitForSelector('.conversation-list .row', { timeout: 20000 });
-  alice.page = tab;
   const after = await tab.evaluate(() => Object.entries(localStorage).find(([k]) => k.endsWith('.device'))[1]);
   if (JSON.parse(before).device_id !== JSON.parse(after).device_id) throw new Error('device changed across reopen');
-  await tab.click(`#conversation-list .row-name:text-is("${groupName}")`);
+  await inGroup(alice, bob);
   await tab.waitForSelector(`#messages .msg.peer .bubble:has-text("bob replies ${suffix}")`, { timeout: 15000 });
   await tab.fill('#composer-input', text);
   await tab.click('#send-btn');
   await bob.page.waitForSelector(`#messages .msg.peer .bubble:has-text("${text}")`, { timeout: 30000 });
 });
 await step('every tab agrees on the MLS epoch', async () => {
+  need('group');
   const epochs = [];
   for (const s of [alice, bob, carol]) {
-    const e = await s.page.evaluate(async () => {
+    const e = await s.page.evaluate(async (id) => {
       const m = await import('/assets/mls.js');
-      const id = Number(location.hash.match(/#c(\d+)/)[1]);
       const c = (await (await fetch(`/api/conversations/${id}`)).json()).conversation;
       return m.epochOf(c);
-    });
+    }, made.group.id);
     epochs.push(e);
   }
   if (new Set(epochs).size !== 1 || epochs[0] === null) throw new Error('epochs differ: ' + epochs.join(','));
@@ -995,12 +1009,13 @@ await step('every tab agrees on the MLS epoch', async () => {
 // (internal review #4); she says yes.
 const alice2 = await session('alice2');
 await step('a second device of alice joins the group and receives history', async () => {
+  need('group');
   let asked = null;
   alice.page.once('dialog', (d) => { asked = d.message(); d.accept(); });
-  await login(alice2, 'alice');
+  await signIn(alice2, 'alice');
   await alice2.page.waitForSelector(`#conversation-list .row-name:text-is("${groupName}")`, { timeout: 30000 });
   if (!asked?.includes('new device')) throw new Error(`the first tab added the new device without asking: ${asked}`);
-  await alice2.page.click(`#conversation-list .row-name:text-is("${groupName}")`);
+  await inGroup(alice2, bob);
   // "bob replies" was sent before this device existed: it can only come from the history sync.
   await alice2.page.waitForSelector(`#messages .msg.peer .bubble:has-text("bob replies ${suffix}")`, { timeout: 30000 });
   const text = `from my second device ${suffix}`;
@@ -1008,18 +1023,20 @@ await step('a second device of alice joins the group and receives history', asyn
   await alice2.page.click('#send-btn');
   await bob.page.waitForSelector(`#messages .msg.peer .bubble:has-text("${text}")`, { timeout: 30000 }).catch(async (e) => {
     // Say where the message stopped: never posted, posted at another epoch, or not decoded.
-    const view = (s) => s.page.evaluate(async () => {
+    const view = (s) => s.page.evaluate(async (id) => {
       const m = await import('/assets/mls.js');
-      const id = Number(location.hash.match(/#c(\d+)/)?.[1]);
       const c = (await (await fetch(`/api/conversations/${id}`)).json()).conversation;
       const last = [...document.querySelectorAll('#messages .msg')].slice(-3).map((n) => `${n.className}: ${n.textContent.slice(0, 60)}`);
       return { local: m.epochOf(c), server: c.current_epoch, last };
-    }).catch((err) => ({ error: err.message }));
+    }, made.group.id).catch((err) => ({ error: err.message }));
     throw new Error(`${e.message.split(String.fromCharCode(10))[0]} bob=${JSON.stringify(await view(bob))} alice2=${JSON.stringify(await view(alice2))}`);
   });
   await alice.page.waitForSelector(`#messages .msg .bubble:has-text("${text}")`, { timeout: 30000 });
+  made.secondDevice = true;
 });
 await step('sync blobs the server makes are not applied and never replace kept history', async () => {
+  need('secondDevice');
+  await inGroup(alice2);
   // The server can seal anything to alice's account box key. It tries an unsigned blob
   // in the old layout, a signed one under a key that is not alice's, and that one again
   // behind the post-quantum header, all rewriting bob's reply that alice's second device
@@ -1030,6 +1047,7 @@ await step('sync blobs the server makes are not applied and never replace kept h
   }, `bob replies ${suffix}`);
   if (!target) throw new Error('no kept message to aim at on the second device');
   const forgedText = `server wrote this ${suffix}`;
+  const pulled = alice2.page.waitForResponse((r) => r.request().method() === 'POST' && r.url().endsWith('/sync/take'), { timeout: 15000 });
   await alice.page.evaluate(async ([id, text, title]) => {
     const C = await import('/assets/crypto.js');
     const { api } = await import('/assets/api.js');
@@ -1052,16 +1070,20 @@ await step('sync blobs the server makes are not applied and never replace kept h
       await api(`/api/devices/${fromId}/sync`, { method: 'POST', body: { to_device: to.id, conversation_id: cid, blob: C.b64(blob) } });
     }
   }, [target, forgedText, groupName]);
-  // The second device pulls them on the realtime event, and again on reload.
-  await alice2.page.waitForTimeout(3000);
+  // The second device pulls them on the realtime event, and again on reload. Wait for the
+  // first pull to be answered; if no event comes, the reload still pulls them.
+  await pulled.catch(() => console.log('NOTE the second device did not pull its sync queue on the realtime event; the reload does'));
   await alice2.page.reload();
   await alice2.page.waitForSelector(`#conversation-list .row-name:text-is("${groupName}")`, { timeout: 30000 });
-  await alice2.page.click(`#conversation-list .row-name:text-is("${groupName}")`);
+  await inGroup(alice2);
   await alice2.page.waitForSelector(`#messages .msg.peer .bubble:has-text("bob replies ${suffix}")`, { timeout: 30000 });
   if (await alice2.page.locator(`#messages .bubble:has-text("${forgedText}")`).count()) throw new Error('a sync blob the server made was applied');
 });
 
 await step('MLS inspector shows suite, epoch and every leaf', async () => {
+  // Counts alice's second device among the leaves.
+  need('secondDevice');
+  await inGroup(bob);
   await bob.page.click('#key-chip');
   await bob.page.waitForSelector('.drawer strong:has-text("MLKEM768X25519")', { timeout: 15000 });
   const leaves = await bob.page.locator('.drawer .members .member').count();
@@ -1083,6 +1105,8 @@ await step('MLS inspector shows suite, epoch and every leaf', async () => {
 });
 
 await step('revoking the second device blocks sending until a member removes its leaf', async () => {
+  need('secondDevice');
+  await inGroup(alice, bob, carol, alice2);
   const secondId = await alice2.page.evaluate(() => JSON.parse(Object.entries(localStorage).find(([k]) => k.endsWith('.device'))[1]).device_id);
   // The second device is in a call with bob when it is revoked: both ends must drop it.
   await alice2.page.click('#call-voice');
@@ -1114,7 +1138,7 @@ await step('revoking the second device blocks sending until a member removes its
   // Carol never answered; a ring from a revoked device goes away too.
   await carol.page.waitForSelector('#call-incoming', { state: 'detached', timeout: 20000 });
   // The server now refuses MLS traffic for this group until the stale leaf is gone.
-  const c = await bob.page.evaluate(() => Number(location.hash.match(/#c(\d+)/)[1]));
+  const c = made.group.id;
   const refused = await bob.page.evaluate(async (id) => {
     const r = await fetch(`/api/conversations/${id}`); const info = (await r.json()).conversation;
     return { stale: info.stale_devices?.length ?? 0, required: info.rotation_required };
@@ -1132,9 +1156,12 @@ await step('revoking the second device blocks sending until a member removes its
   const seen = await alice2.page.locator(`#messages .msg .bubble:has-text("${text}")`).count();
   if (seen) throw new Error('revoked device decrypted a message from the new epoch');
 });
+// The revoked device has no further part to play.
+await closeSession(report, alice2);
 
 await step('a v3 envelope injected into an MLS group is refused as a downgrade', async () => {
-  const c = await bob.page.evaluate(() => Number(location.hash.match(/#c(\d+)/)[1]));
+  need('group');
+  const c = made.group.id;
   const status = await bob.page.evaluate(async (id) => {
     const { api } = await import('/assets/api.js');
     try {
@@ -1154,7 +1181,8 @@ await step('transparency audit still passes with the revocation logged', async (
 await step('cover traffic adds stored rows that nobody sees as messages', async () => {
   // Cover rows are spread over every conversation this browser can send in, so count
   // the newest row id across all of Alice's conversations (row ids are global).
-  const c = await alice.page.evaluate(() => Number(location.hash.match(/#c(\d+)/)[1]));
+  await inGroup(alice, bob);
+  const c = made.group.id;
   const newest = (page) => page.evaluate(async () => {
     const { conversations } = await (await fetch('/api/conversations')).json();
     let max = 0;
@@ -1166,9 +1194,11 @@ await step('cover traffic adds stored rows that nobody sees as messages', async 
   });
   const shown = (page) => page.evaluate(() => document.querySelectorAll('#messages .msg').length);
   // A sealed post's own read marker goes out 3 to 20 s after the post (app.js markOwnRead)
-  // and clears that post from the badge. Bob posted shortly before this step, so wait the
-  // markers out before taking the baseline, or one lands inside the window.
-  await bob.page.waitForTimeout(21000);
+  // and clears that post from the badge. Wait until 21 s after bob's last sealed post before
+  // taking the baseline, or a marker lands inside the window. The app gives no signal when
+  // that random timer has run, so this wait is on the clock.
+  const markerDue = bobLastSealedPost + 21000 - Date.now();
+  if (markerDue > 0) await bob.page.waitForTimeout(markerDue);
   const before = await newest(alice.page);
   const bobShown = await shown(bob.page);
   // Unread badges must not move: seeded messages Bob never opened stay unread, cover rows add nothing.
@@ -1204,7 +1234,6 @@ await step('cover traffic adds stored rows that nobody sees as messages', async 
 const X25519_ONLY = 'MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519';
 const HYBRID = 'MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519';
 const HYBRID_256 = 'MLS_128_MLKEM768X25519_AES256GCM_SHA384_Ed25519';
-const groupConvId = await alice.page.evaluate((name) => Number([...document.querySelectorAll('#conversation-list .row')].find((r) => r.querySelector('.row-name')?.textContent === name)?.dataset.id ?? location.hash.match(/#c(\d+)/)?.[1]), groupName);
 const reopen = async (s, expectSuite) => {
   // Same tab, so the unlocked identity is still in sessionStorage; the MLS core and the
   // policy are loaded again from scratch. A device whose preferred suite changed
@@ -1216,8 +1245,7 @@ const reopen = async (s, expectSuite) => {
     const entry = Object.entries(localStorage).find(([k]) => k.endsWith('.device'));
     return !!entry && JSON.parse(entry[1]).suite === want;
   }, expectSuite, { timeout: 30000 });
-  await s.page.click(`#conversation-list .row-name:text-is("${groupName}")`);
-  await s.page.waitForSelector(`#peer-name:text-is("${groupName}")`, { timeout: 15000 });
+  await inGroup(s);
 };
 const suiteShown = async (s) => {
   await s.page.click('#key-chip');
@@ -1227,6 +1255,7 @@ const suiteShown = async (s) => {
   return r;
 };
 await step('the ciphersuite policy is signed by the log key and a tampered one is refused', async () => {
+  await inGroup(bob);
   const r = await bob.page.evaluate(async () => {
     const C = await import('/assets/crypto.js');
     const { policy } = await (await fetch('/api/mls/policy')).json();
@@ -1245,6 +1274,7 @@ await step('the ciphersuite policy is signed by the log key and a tampered one i
   if (shown.suite !== r.preferred || !shown.status.includes('Preferred')) throw new Error('inspector does not show the preferred suite: ' + JSON.stringify(shown));
 });
 await step('a deprecated suite re-keys the group before the next send, and back again', async () => {
+  need('group');
   // Pretend every tab has already seen a newer policy that moves to the other hybrid suite.
   const fake = { allowed: [HYBRID_256], preferred: HYBRID_256, deprecated: [HYBRID], version: 99 };
   for (const s of [alice, bob, carol]) {
@@ -1255,19 +1285,25 @@ await step('a deprecated suite re-keys the group before the next send, and back 
   if (!problem || !problem.includes('older')) throw new Error('the server\'s older policy was not refused: ' + problem);
   let shown = await suiteShown(bob);
   if (!shown.status.includes('Deprecated')) throw new Error('inspector does not flag the deprecated suite: ' + JSON.stringify(shown));
-  const first = await alice.page.evaluate(async (id) => (await (await fetch(`/api/conversations/${id}`)).json()).conversation.group_id, groupConvId);
+  const first = (await apiGet(alice, `/api/conversations/${made.group.id}`)).conversation.group_id;
   // Hold one Welcome fetch of alice's, answered before bob re-keys, so bob's Welcome
   // arrives while that stale drain is still running: it must still be picked up.
   let held = false;
+  let holding;
+  const fetchHeld = new Promise((resolve) => { holding = resolve; });
   await alice.page.route('**/welcomes', async (route) => {
     if (held) return route.continue();
     held = true;
+    holding();
     const response = await route.fetch();
     await new Promise((r) => setTimeout(r, 4000));
     await route.fulfill({ response });
   });
   await alice.page.evaluate(async () => { (await import('/assets/mls.js')).drainWelcomes(); });
-  await alice.page.waitForTimeout(500);
+  // Bob sends once alice's drain is waiting on the held fetch (the old fixed 500 ms wait
+  // assumed it got there by then).
+  const drainWaiting = await Promise.race([fetchHeld.then(() => true), alice.page.waitForTimeout(10000).then(() => false)]);
+  if (!drainWaiting) console.log('NOTE alice\'s drain had not fetched its welcomes after 10 s; bob sends anyway');
   const text = `after re-key ${suffix}`;
   await bob.page.fill('#composer-input', text);
   await bob.page.click('#send-btn');
@@ -1275,7 +1311,7 @@ await step('a deprecated suite re-keys the group before the next send, and back 
   await carol.page.waitForSelector(`#messages .msg.peer .bubble:has-text("${text}")`, { timeout: 45000 });
   await alice.page.unroute('**/welcomes');
   if (!held) throw new Error('the Welcome fetch was not held');
-  const second = await alice.page.evaluate(async (id) => (await (await fetch(`/api/conversations/${id}`)).json()).conversation.group_id, groupConvId);
+  const second = (await apiGet(alice, `/api/conversations/${made.group.id}`)).conversation.group_id;
   if (second === first) throw new Error('the group was not re-keyed');
   shown = await suiteShown(bob);
   if (shown.suite !== HYBRID_256) throw new Error('group is not on the new suite: ' + JSON.stringify(shown));
@@ -1301,6 +1337,7 @@ await step('a policy that drops to classical key exchange is refused', async () 
   // A newer, validly versioned policy that only allows the classical suite: what a
   // server holding the log key could sign. The browser's floor must refuse it.
   // Planted as if this tab had already accepted it, then the page is loaded again.
+  need('group');
   const fake = { allowed: [X25519_ONLY], preferred: X25519_ONLY, deprecated: [HYBRID], version: 999 };
   await bob.page.evaluate((p) => localStorage.setItem('ams.mls.policy', JSON.stringify(p)), fake);
   await reopen(bob, HYBRID);
@@ -1318,6 +1355,7 @@ await step('a policy that drops to classical key exchange is refused', async () 
 // Replies, reactions, edits and deletions travel inside the encrypted payload. The
 // server stores one more opaque row for each; only members see what it did.
 await step('replies, reactions, edits and deletions stay inside the ciphertext', async () => {
+  await inGroup(alice, bob, carol);
   const hello = `mls hello ${suffix}`;
   const bobMsg = bob.page.locator(`#messages .msg.peer:has-text("${hello}")`).first();
   await bobMsg.hover();
@@ -1355,7 +1393,7 @@ await step('replies, reactions, edits and deletions stay inside the ciphertext',
   await carol.page.waitForSelector('#messages .msg.deleted:has-text("Message deleted")', { timeout: 45000 });
   const leaked = await alice.page.evaluate((s) => document.querySelector('#messages').textContent.includes(`reply ${s}`), suffix);
   if (leaked) throw new Error('the deleted text is still shown');
-  const rows = await alice.page.evaluate(async (id) => (await (await fetch(`/api/conversations/${id}/messages`)).json()).messages, groupConvId);
+  const rows = (await apiGet(alice, `/api/conversations/${made.group.id}/messages`)).messages;
   const dump = JSON.stringify(rows);
   if (dump.includes('reply ') || dump.includes('👍') || dump.includes('"react"') || dump.includes('"edit"') || dump.includes('"del"')) throw new Error('control payloads are visible to the server');
   await alice.page.screenshot({ path: `${OUT}/mls-replies.png` });
@@ -1363,6 +1401,7 @@ await step('replies, reactions, edits and deletions stay inside the ciphertext',
 
 // Disappearing messages, mentions and forwarding ride inside the payload too.
 await step('a timer makes messages vanish from every device; mentions and forwards render', async () => {
+  await inGroup(alice, bob, carol);
   // Bob sets a 30 second timer; everyone sees the notice.
   await bob.page.click('#timer-btn');
   await bob.page.waitForSelector('#modal #timer-30', { timeout: 10000 });
@@ -1403,7 +1442,7 @@ await step('a timer makes messages vanish from every device; mentions and forwar
   await alice.page.waitForFunction((t) => !document.querySelector('#messages').textContent.includes(t), text, { timeout: 60000 });
   const kept = await alice.page.evaluate((id) => Object.keys(localStorage).some((k) => k.endsWith(`.m.${id}`)), rowId);
   if (kept) throw new Error('alice still keeps the plaintext of the vanished message');
-  const stillStored = await alice.page.evaluate(async ([cid, mid]) => (await (await fetch(`/api/conversations/${cid}/messages`)).json()).messages.some((m) => m.id === mid), [groupConvId, rowId]).catch(() => null);
+  const stillStored = await alice.page.evaluate(async ([cid, mid]) => (await (await fetch(`/api/conversations/${cid}/messages`)).json()).messages.some((m) => m.id === mid), [made.group.id, rowId]).catch(() => null);
   if (stillStored === false) throw new Error('the server row vanished too, which the protocol does not promise');
   await bob.page.click('#timer-btn');
   await bob.page.waitForSelector('#modal #timer-0', { timeout: 10000 });
@@ -1417,7 +1456,8 @@ await step('a timer makes messages vanish from every device; mentions and forwar
 // AMS_PEER names a host that reaches an AMS server from where ours runs.
 await step('a remote address resolves to keys proven by the other transparency log', async () => {
   const peer = process.env.AMS_PEER;
-  if (!peer) { console.log('SKIP federation: AMS_PEER unset'); return; }
+  if (!peer) skipStep('AMS_PEER is not set, so there is no other server to look up');
+  await introducePeer();
   // Focusing the box first lists people alice knows; the remote row replaces that list.
   await alice.page.fill('#search', `bob@${peer}`);
   await alice.page.waitForSelector(`#search-results .row-sub:text-is("@bob@${peer}"), #search-results #remote-error`, { timeout: 30000 });
@@ -1440,7 +1480,8 @@ await step('a remote address resolves to keys proven by the other transparency l
 // seals each request to that key with a fresh reply key.
 await step('a sealed post through the privacy relay arrives with no sender and no session', async () => {
   const info = await carol.page.evaluate(async () => (await (await fetch('/api/relay/key')).json()).relay);
-  if (!info.relays.length) { console.log('SKIP relay: the server lists no relays (RELAY_URLS unset)'); return; }
+  if (!info.relays.length) skipStep('the server lists no relays (RELAY_URLS unset)');
+  await inGroup(alice, bob, carol);
   const relayUrl = info.relays[0];
   await carol.page.click('#me-button');
   await carol.page.waitForSelector('.drawer #relay-select', { timeout: 15000 });
@@ -1458,7 +1499,7 @@ await step('a sealed post through the privacy relay arrives with no sender and n
   await bob.page.waitForSelector(`#messages .msg.peer .bubble:has-text("${text}")`, { timeout: 45000 });
   carol.page.off('request', onRequest);
   if (!seen.includes('POST')) throw new Error(`no POST went to the relay; relay requests seen: ${seen.join(', ') || 'none'}`);
-  const rows = await alice.page.evaluate(async (id) => (await (await fetch(`/api/conversations/${id}/messages`)).json()).messages, groupConvId);
+  const rows = (await apiGet(alice, `/api/conversations/${made.group.id}/messages`)).messages;
   const last = rows[rows.length - 1];
   if (last.sender_id !== null || last.sender) throw new Error('the relayed row names a sender: ' + JSON.stringify({ sender_id: last.sender_id, sender: last.sender }));
   await carol.page.evaluate(() => localStorage.removeItem('ams.relay'));
@@ -1467,8 +1508,4 @@ await step('a sealed post through the privacy relay arrives with no sender and n
 
 await alice.page.screenshot({ path: `${OUT}/alice.png` });
 await bob.page.screenshot({ path: `${OUT}/bob.png` });
-await browser.close();
-console.log('\n' + results.join('\n'));
-const relevant = errors.filter((e) => !/favicon|Download the React/.test(e));
-if (relevant.length) { console.log('\nBrowser errors:'); relevant.slice(0, 20).forEach((e) => console.log('  ' + e)); }
-process.exit(results.some((r) => r.startsWith('FAIL')) ? 1 : 0);
+await report.finish(browser);
