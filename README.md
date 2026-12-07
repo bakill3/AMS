@@ -5,7 +5,7 @@
 <p align="center">
   <a href="https://github.com/bakill3/AMS/actions/workflows/ci.yml"><img src="https://github.com/bakill3/AMS/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="LICENSE.md"><img src="https://img.shields.io/badge/license-MIT-2dd4bf" alt="MIT license"></a>
-  <a href="https://github.com/bakill3/AMS/releases/tag/v0.2.0-experimental"><img src="https://img.shields.io/badge/release-v0.2.0--experimental-818cf8" alt="Release v0.2.0-experimental"></a>
+  <a href="https://github.com/bakill3/AMS/releases/tag/v0.2.1-experimental"><img src="https://img.shields.io/badge/release-v0.2.1--experimental-818cf8" alt="Release v0.2.1-experimental"></a>
   <img src="https://img.shields.io/badge/status-unaudited-f59e0b" alt="Not independently audited">
 </p>
 
@@ -15,7 +15,7 @@
   Today conversations run on hybrid post-quantum MLS, and every device key sits in a public log your browser verifies.
 </p>
 
-<p align="center"><sub>Experimental and not independently audited: don't rely on it for sensitive conversations yet. Latest: <a href="https://github.com/bakill3/AMS/releases/tag/v0.2.0-experimental">v0.2.0-experimental</a>.</sub></p>
+<p align="center"><sub>Experimental and not independently audited: don't rely on it for sensitive conversations yet. Latest: <a href="https://github.com/bakill3/AMS/releases/tag/v0.2.1-experimental">v0.2.1-experimental</a>.</sub></p>
 
 <p align="center"><img src="docs/demo.gif" alt="Demo: an MLS conversation, the cipher view, the key inspector, a contact on another server, a shared document and search by meaning" width="100%"></p>
 

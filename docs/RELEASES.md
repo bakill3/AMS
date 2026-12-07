@@ -67,3 +67,6 @@ cmp rebuilt/ams_core_bg.wasm public/assets/core/ams_core_bg.wasm
 - Anything about the build platform beyond what GitHub's runners and Sigstore attest.
 - Releases before the first one built by this workflow (including `v0.1.0-experimental`,
   which is a plain tag) carry no signature or provenance.
+- `v0.2.0-experimental` is a tag without a release: its workflow run stopped before
+  signing because the build container lacked `envsubst`. `v0.2.1-experimental` is the same
+  code with that fixed.
