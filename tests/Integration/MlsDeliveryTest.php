@@ -17,23 +17,6 @@ use Deost\Ams\Mls\SealPolicy;
  */
 final class MlsDeliveryTest extends IntegrationTestCase
 {
-    /** @return array{id: int, device_id: string, row: int} */
-    private function addDevice(array $user, string $label = 'laptop'): array
-    {
-        $deviceId = bin2hex(random_bytes(16));
-        $mlsKey = sodium_crypto_sign_keypair();
-        $mlsPublic = sodium_crypto_sign_publickey($mlsKey);
-        $sig = sodium_crypto_sign_detached(DeliveryService::bindingMessage($user['id'], $deviceId, base64_encode($mlsPublic)), $user['sign_secret']);
-        $device = $this->appWithDatabase()->mls()->registerDevice($user['id'], $deviceId, $label, base64_encode($mlsPublic), base64_encode($sig));
-
-        return ['id' => $user['id'], 'device_id' => $deviceId, 'row' => $device['id']];
-    }
-
-    private static function blob(int $len = 80): string
-    {
-        return base64_encode(random_bytes($len));
-    }
-
     public function testDeviceBindingMustBeSignedByTheIdentityKey(): void
     {
         $app = $this->appWithDatabase();
@@ -46,7 +29,7 @@ final class MlsDeliveryTest extends IntegrationTestCase
         $this->assertHttpError(422, fn () => $app->mls()->registerDevice($alice['id'], $deviceId, 'x', base64_encode($mlsPublic), base64_encode($wrong)));
 
         $before = $app->transparency()->head()['tree_size'];
-        $d = $this->addDevice($alice);
+        $d = $this->registerMlsDevice($alice);
         self::assertSame($before + 1, $app->transparency()->head()['tree_size'], 'device bindings are logged');
         $entries = $app->transparency()->entriesFor($alice['id']);
         $types = array_map(static fn ($e) => json_decode($e['payload'], true)['type'], $entries);
@@ -60,7 +43,7 @@ final class MlsDeliveryTest extends IntegrationTestCase
         $alice = $this->makeUser('alice');
         $bob = $this->makeUser('bob');
         $carol = $this->makeUser('carol');
-        $bobDev = $this->addDevice($bob);
+        $bobDev = $this->registerMlsDevice($bob);
 
         $this->assertHttpError(422, fn () => $app->mls()->publishKeyPackages($bob['id'], $bobDev['device_id'], ['not base64!']));
         self::assertSame(2, $app->mls()->publishKeyPackages($bob['id'], $bobDev['device_id'], [self::blob(), self::blob()]));
@@ -85,10 +68,10 @@ final class MlsDeliveryTest extends IntegrationTestCase
         $bob = $this->makeUser('bob');
         $carol = $this->makeUser('carol');
         $mallory = $this->makeUser('mallory');
-        $aDev = $this->addDevice($alice);
-        $bDev = $this->addDevice($bob);
-        $cDev = $this->addDevice($carol);
-        $mDev = $this->addDevice($mallory);
+        $aDev = $this->registerMlsDevice($alice);
+        $bDev = $this->registerMlsDevice($bob);
+        $cDev = $this->registerMlsDevice($carol);
+        $mDev = $this->registerMlsDevice($mallory);
 
         $groupId = bin2hex(random_bytes(16));
         $created = $app->mls()->create($alice['id'], $aDev['device_id'], 'group', [$bob['username']], 'Rust club', $groupId, self::blob(), [(string) $bDev['row'] => self::blob(200)]);
@@ -149,9 +132,9 @@ final class MlsDeliveryTest extends IntegrationTestCase
         $bob = $this->makeUser('bob');
         $carol = $this->makeUser('carol');
         $mallory = $this->makeUser('mallory');
-        $aDev = $this->addDevice($alice);
-        $bDev = $this->addDevice($bob);
-        $cDev = $this->addDevice($carol);
+        $aDev = $this->registerMlsDevice($alice);
+        $bDev = $this->registerMlsDevice($bob);
+        $cDev = $this->registerMlsDevice($carol);
         $created = $app->mls()->create($alice['id'], $aDev['device_id'], 'group', [$bob['username']], 'Quiet room', bin2hex(random_bytes(16)), self::blob(), [(string) $bDev['row'] => self::blob(200)]);
         $cid = $created['conversation']['id'];
         $app->mls()->ackWelcome($bob['id'], $bDev['device_id'], $cid);
@@ -224,9 +207,9 @@ final class MlsDeliveryTest extends IntegrationTestCase
         $alice = $this->makeUser('alice');
         $bob = $this->makeUser('bob');
         $carol = $this->makeUser('carol');
-        $aDev = $this->addDevice($alice);
-        $bDev = $this->addDevice($bob);
-        $cDev = $this->addDevice($carol);
+        $aDev = $this->registerMlsDevice($alice);
+        $bDev = $this->registerMlsDevice($bob);
+        $cDev = $this->registerMlsDevice($carol);
         $cid = $app->mls()->create($alice['id'], $aDev['device_id'], 'group', [$bob['username']], 'Limits', bin2hex(random_bytes(16)), self::blob(), [(string) $bDev['row'] => self::blob(200)])['conversation']['id'];
         $old = random_bytes(32);
         $app->mls()->registerDeliveryKey($bob['id'], $cid, 1, base64_encode($old));
@@ -275,10 +258,10 @@ final class MlsDeliveryTest extends IntegrationTestCase
         $app = $this->appWithDatabase();
         $alice = $this->makeUser('alice');
         $mallory = $this->makeUser('mallory');
-        $aDev = $this->addDevice($alice);
+        $aDev = $this->registerMlsDevice($alice);
         $bob = $this->makeUser('bob');
-        $mDev = $this->addDevice($mallory);
-        $bDev = $this->addDevice($bob);
+        $mDev = $this->registerMlsDevice($mallory);
+        $bDev = $this->registerMlsDevice($bob);
         $cid = $app->mls()->create($alice['id'], $aDev['device_id'], 'group', [$mallory['username'], $bob['username']], 'Race', bin2hex(random_bytes(16)), self::blob(), [(string) $mDev['row'] => self::blob(200), (string) $bDev['row'] => self::blob(200)])['conversation']['id'];
         $svc = new DeliveryService($app->devices(), $app->users(), $app->conversations(), $app->messages(), $app->transparency(), $app->events(), $app->chat(), limiter: $app->rateLimiter());
 
@@ -321,9 +304,9 @@ final class MlsDeliveryTest extends IntegrationTestCase
         $alice = $this->makeUser('alice');
         $bob = $this->makeUser('bob');
         $mallory = $this->makeUser('mallory');
-        $aDev = $this->addDevice($alice);
-        $bDev = $this->addDevice($bob);
-        $mDev = $this->addDevice($mallory);
+        $aDev = $this->registerMlsDevice($alice);
+        $bDev = $this->registerMlsDevice($bob);
+        $mDev = $this->registerMlsDevice($mallory);
         $created = $app->mls()->create($alice['id'], $aDev['device_id'], 'group', [$bob['username'], $mallory['username']], 'Crowded', bin2hex(random_bytes(16)), self::blob(), [(string) $bDev['row'] => self::blob(200), (string) $mDev['row'] => self::blob(200)]);
         $cid = $created['conversation']['id'];
 
@@ -356,9 +339,9 @@ final class MlsDeliveryTest extends IntegrationTestCase
         $app = $this->appWithDatabase();
         $alice = $this->makeUser('alice');
         $bob = $this->makeUser('bob');
-        $aDev = $this->addDevice($alice);
-        $bDev = $this->addDevice($bob);
-        $old = $this->addDevice($alice, 'old phone');
+        $aDev = $this->registerMlsDevice($alice);
+        $bDev = $this->registerMlsDevice($bob);
+        $old = $this->registerMlsDevice($alice, 'old phone');
 
         self::assertCount(2, $app->mls()->devicesOf($alice['id']));
         $app->mls()->revokeDevice($alice['id'], $old['device_id']);
@@ -379,9 +362,9 @@ final class MlsDeliveryTest extends IntegrationTestCase
         $app = $this->appWithDatabase();
         $alice = $this->makeUser('alice');
         $bob = $this->makeUser('bob');
-        $laptop = $this->addDevice($alice);
-        $phone = $this->addDevice($alice, 'phone');
-        $bDev = $this->addDevice($bob);
+        $laptop = $this->registerMlsDevice($alice);
+        $phone = $this->registerMlsDevice($alice, 'phone');
+        $bDev = $this->registerMlsDevice($bob);
         $cid = $app->mls()->create($alice['id'], $laptop['device_id'], 'direct', [$bob['username']], null, bin2hex(random_bytes(16)), self::blob(), [(string) $bDev['row'] => self::blob()])['conversation']['id'];
 
         // What the browser writes: the hybrid header, then X-Wing enc and ciphertext.

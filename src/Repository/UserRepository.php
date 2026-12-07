@@ -175,11 +175,6 @@ final class UserRepository
         ];
     }
 
-    /**
-     * People you could talk to: prefix match on username, substring on display name.
-     *
-     * @return list<array<string, mixed>>
-     */
     /** The bucket a username falls in for private discovery: the first byte of a domain-separated SHA-256. */
     public static function discoveryBucket(string $username): int
     {

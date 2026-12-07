@@ -124,21 +124,12 @@ final class FederatedConversationTest extends IntegrationTestCase
     /** @return array{id: int, device_id: string, row: int} */
     private function addDevice(array $user, bool $withPackages = true): array
     {
-        $deviceId = bin2hex(random_bytes(16));
-        $mlsPublic = sodium_crypto_sign_publickey(sodium_crypto_sign_keypair());
-        $sig = sodium_crypto_sign_detached(DeliveryService::bindingMessage($user['id'], $deviceId, base64_encode($mlsPublic)), $user['sign_secret']);
-        $mls = $this->appWithDatabase()->mls();
-        $device = $mls->registerDevice($user['id'], $deviceId, 'laptop', base64_encode($mlsPublic), base64_encode($sig));
+        $device = $this->registerMlsDevice($user);
         if ($withPackages) {
-            $mls->publishKeyPackages($user['id'], $deviceId, [base64_encode(random_bytes(300)), base64_encode(random_bytes(300))]);
+            $this->appWithDatabase()->mls()->publishKeyPackages($user['id'], $device['device_id'], [base64_encode(random_bytes(300)), base64_encode(random_bytes(300))]);
         }
 
-        return ['id' => $user['id'], 'device_id' => $deviceId, 'row' => $device['id']];
-    }
-
-    private static function blob(int $bytes = 120): string
-    {
-        return base64_encode(random_bytes($bytes));
+        return ['id' => $device['id'], 'device_id' => $device['device_id'], 'row' => $device['row']];
     }
 
     /**

@@ -8,7 +8,6 @@ use Deost\Ams\App;
 use Deost\Ams\Chat\ChatService;
 use Deost\Ams\Chat\LegacyProtocol;
 use Deost\Ams\Crypto\Protocol;
-use Deost\Ams\Mls\DeliveryService;
 
 /**
  * V3_CONVERSATIONS retires the classical-only v3 protocol in steps: first no new v3
@@ -19,14 +18,6 @@ final class LegacyProtocolTest extends IntegrationTestCase
     private static function chat(App $app, LegacyProtocol $mode): ChatService
     {
         return new ChatService($app->users(), $app->conversations(), $app->messages(), $app->attachments(), $app->entropy(), $app->events(), $app->devices(), 500, 7 * 86400, $app->communityRepository(), $mode);
-    }
-
-    private function addDevice(array $user): void
-    {
-        $deviceId = bin2hex(random_bytes(16));
-        $mlsPublic = sodium_crypto_sign_publickey(sodium_crypto_sign_keypair());
-        $sig = sodium_crypto_sign_detached(DeliveryService::bindingMessage($user['id'], $deviceId, base64_encode($mlsPublic)), $user['sign_secret']);
-        $this->appWithDatabase()->mls()->registerDevice($user['id'], $deviceId, 'laptop', base64_encode($mlsPublic), base64_encode($sig));
     }
 
     public function testNoNewRefusesCreationButExistingConversationsCarryOn(): void
@@ -77,8 +68,8 @@ final class LegacyProtocolTest extends IntegrationTestCase
         $key = Protocol::mixKey(null);
         $chat->create($alice['id'], 'direct', [$bob['username']], null, $app->entropy()->draw($alice['id'])['draw_id'], self::seal($key, [$alice, $bob]));
         $chat->create($alice['id'], 'direct', [$carol['username']], null, $app->entropy()->draw($alice['id'])['draw_id'], self::seal($key, [$alice, $carol]));
-        $this->addDevice($alice);
-        $this->addDevice($bob);
+        $this->registerMlsDevice($alice);
+        $this->registerMlsDevice($bob);
 
         $after = $app->conversations()->legacyCensus();
         self::assertSame($before['v3'] + 2, $after['v3']);

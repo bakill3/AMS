@@ -68,11 +68,7 @@ final class AccountService
             throw new HttpError(422, 'Display names are limited to 48 characters.');
         }
 
-        $ops = (int) ($input['kdf_ops'] ?? 0);
-        $mem = (int) ($input['kdf_mem'] ?? 0);
-        if ($ops < Protocol::KDF_OPS || $ops > 10 || $mem < Protocol::KDF_MEM || $mem > 512 * 1024 * 1024) {
-            throw new HttpError(422, 'Key-derivation parameters are too weak.');
-        }
+        [$ops, $mem] = self::checkedKdfParams($input);
 
         $account = [
             'username' => $username,
@@ -168,11 +164,7 @@ final class AccountService
         if ($row === null) {
             return null;
         }
-        $ops = (int) ($input['kdf_ops'] ?? 0);
-        $mem = (int) ($input['kdf_mem'] ?? 0);
-        if ($ops < Protocol::KDF_OPS || $ops > 10 || $mem < Protocol::KDF_MEM || $mem > 512 * 1024 * 1024) {
-            throw new HttpError(422, 'Key-derivation parameters are too weak.');
-        }
+        [$ops, $mem] = self::checkedKdfParams($input);
         $this->users->rotateCredentials(
             $row['user_id'],
             self::bytes($input, 'auth_key', 32),
@@ -224,6 +216,23 @@ final class AccountService
         $username = self::normalise($username);
 
         return preg_match('/^[a-z0-9_]{3,24}$/D', $username) === 1 ? $username : null;
+    }
+
+    /**
+     * The client's Argon2id parameters, between the protocol floor and a fixed ceiling.
+     *
+     * @param array<string, mixed> $input
+     * @return array{0: int, 1: int} ops, mem
+     */
+    private static function checkedKdfParams(array $input): array
+    {
+        $ops = (int) ($input['kdf_ops'] ?? 0);
+        $mem = (int) ($input['kdf_mem'] ?? 0);
+        if ($ops < Protocol::KDF_OPS || $ops > 10 || $mem < Protocol::KDF_MEM || $mem > 512 * 1024 * 1024) {
+            throw new HttpError(422, 'Key-derivation parameters are too weak.');
+        }
+
+        return [$ops, $mem];
     }
 
     /** @param array<string, mixed> $input */

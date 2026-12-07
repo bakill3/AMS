@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace Deost\Ams\Tests\Integration;
 
 use Deost\Ams\Chat\ChatService;
-use Deost\Ams\Mls\DeliveryService;
 
 /**
  * Large files: sealed chunks uploaded one by one, so a transfer resumes where it
@@ -14,26 +13,15 @@ use Deost\Ams\Mls\DeliveryService;
  */
 final class ChunkedUploadTest extends IntegrationTestCase
 {
-    /** @return array{id: int, device_id: string, row: int} */
-    private function addDevice(array $user): array
-    {
-        $deviceId = bin2hex(random_bytes(16));
-        $mlsPublic = base64_encode(sodium_crypto_sign_publickey(sodium_crypto_sign_keypair()));
-        $sig = sodium_crypto_sign_detached(DeliveryService::bindingMessage($user['id'], $deviceId, $mlsPublic), $user['sign_secret']);
-        $device = $this->appWithDatabase()->mls()->registerDevice($user['id'], $deviceId, 'laptop', $mlsPublic, base64_encode($sig));
-
-        return ['id' => $user['id'], 'device_id' => $deviceId, 'row' => $device['id']];
-    }
-
     public function testChunksUploadResumeAndDownloadOnlyWhenComplete(): void
     {
         $app = $this->appWithDatabase();
         $alice = $this->makeUser('alice');
         $bob = $this->makeUser('bob');
         $mallory = $this->makeUser('mallory');
-        $aDev = $this->addDevice($alice);
-        $bDev = $this->addDevice($bob);
-        $this->addDevice($mallory);
+        $aDev = $this->registerMlsDevice($alice);
+        $bDev = $this->registerMlsDevice($bob);
+        $this->registerMlsDevice($mallory);
         $cid = $app->mls()->create($alice['id'], $aDev['device_id'], 'direct', [$bob['username']], null, bin2hex(random_bytes(16)), base64_encode(random_bytes(80)), [(string) $bDev['row'] => base64_encode(random_bytes(200))])['conversation']['id'];
         $chat = $app->chat();
         $id = bin2hex(random_bytes(16));
@@ -78,8 +66,8 @@ final class ChunkedUploadTest extends IntegrationTestCase
         $app = $this->appWithDatabase();
         $alice = $this->makeUser('alice');
         $bob = $this->makeUser('bob');
-        $aDev = $this->addDevice($alice);
-        $bDev = $this->addDevice($bob);
+        $aDev = $this->registerMlsDevice($alice);
+        $bDev = $this->registerMlsDevice($bob);
         $cid = $app->mls()->create($alice['id'], $aDev['device_id'], 'direct', [$bob['username']], null, bin2hex(random_bytes(16)), base64_encode(random_bytes(80)), [(string) $bDev['row'] => base64_encode(random_bytes(200))])['conversation']['id'];
         $chat = $app->chat();
         $ids = [];

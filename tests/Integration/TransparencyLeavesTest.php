@@ -6,7 +6,6 @@ namespace Deost\Ams\Tests\Integration;
 
 use Deost\Ams\Controllers\ApiController;
 use Deost\Ams\Http\Request;
-use Deost\Ams\Mls\DeliveryService;
 use Deost\Ams\Transparency\MerkleTree;
 
 /**
@@ -30,23 +29,13 @@ final class TransparencyLeavesTest extends IntegrationTestCase
         return json_decode($response->body, true, flags: JSON_THROW_ON_ERROR);
     }
 
-    /** @param array{id: int, sign_secret: string} $user */
-    private function addDevice(array $user): string
-    {
-        $deviceId = bin2hex(random_bytes(16));
-        $mlsPublic = base64_encode(sodium_crypto_sign_publickey(sodium_crypto_sign_keypair()));
-        $sig = sodium_crypto_sign_detached(DeliveryService::bindingMessage($user['id'], $deviceId, $mlsPublic), $user['sign_secret']);
-        $this->appWithDatabase()->mls()->registerDevice($user['id'], $deviceId, 'laptop', $mlsPublic, base64_encode($sig));
-
-        return $deviceId;
-    }
 
     public function testLeavesRebuildTheSignedRootAndShowEveryEntryAboutTheUser(): void
     {
         $app = $this->appWithDatabase();
         $alice = $this->makeUser('tlv_alice');
-        $kept = $this->addDevice($alice);
-        $gone = $this->addDevice($alice);
+        $kept = $this->registerMlsDevice($alice)['device_id'];
+        $gone = $this->registerMlsDevice($alice)['device_id'];
         $app->mls()->revokeDevice($alice['id'], $gone);
         $this->makeUser('tlv_bob');
 

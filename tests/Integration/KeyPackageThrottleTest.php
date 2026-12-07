@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace Deost\Ams\Tests\Integration;
 
-use Deost\Ams\Mls\DeliveryService;
 use Deost\Ams\Mls\KeyPackageThrottle;
 
 /**
@@ -17,18 +16,14 @@ final class KeyPackageThrottleTest extends IntegrationTestCase
     /** @return array{id: int, device_id: string} */
     private function addDevice(array $user, int $packages): array
     {
-        $deviceId = bin2hex(random_bytes(16));
-        $mlsPublic = sodium_crypto_sign_publickey(sodium_crypto_sign_keypair());
-        $sig = sodium_crypto_sign_detached(DeliveryService::bindingMessage($user['id'], $deviceId, base64_encode($mlsPublic)), $user['sign_secret']);
-        $mls = $this->appWithDatabase()->mls();
-        $mls->registerDevice($user['id'], $deviceId, 'phone', base64_encode($mlsPublic), base64_encode($sig));
+        $device = $this->registerMlsDevice($user, 'phone');
         $blobs = [];
         for ($i = 0; $i < $packages; $i++) {
             $blobs[] = base64_encode(random_bytes(300));
         }
-        $mls->publishKeyPackages($user['id'], $deviceId, $blobs);
+        $this->appWithDatabase()->mls()->publishKeyPackages($user['id'], $device['device_id'], $blobs);
 
-        return ['id' => $user['id'], 'device_id' => $deviceId];
+        return ['id' => $device['id'], 'device_id' => $device['device_id']];
     }
 
     public function testOneAccountCannotDrainAnothersPackages(): void

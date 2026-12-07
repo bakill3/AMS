@@ -4,29 +4,16 @@ declare(strict_types=1);
 
 namespace Deost\Ams\Tests\Integration;
 
-use Deost\Ams\Mls\DeliveryService;
 use Deost\Ams\Repository\DeviceRepository;
 
 final class KeyPackageExpiryTest extends IntegrationTestCase
 {
-    /** @return array{id: int, device_id: string, row: int} */
-    private function addDevice(array $user): array
-    {
-        $deviceId = bin2hex(random_bytes(16));
-        $mlsKey = sodium_crypto_sign_keypair();
-        $mlsPublic = sodium_crypto_sign_publickey($mlsKey);
-        $sig = sodium_crypto_sign_detached(DeliveryService::bindingMessage($user['id'], $deviceId, base64_encode($mlsPublic)), $user['sign_secret']);
-        $device = $this->appWithDatabase()->mls()->registerDevice($user['id'], $deviceId, 'laptop', base64_encode($mlsPublic), base64_encode($sig));
-
-        return ['id' => $user['id'], 'device_id' => $deviceId, 'row' => (int) $device['id']];
-    }
-
     public function testStalePackagesAreNeitherCountedNorClaimedAndAreDroppedOnPublish(): void
     {
         $app = $this->appWithDatabase();
         $alice = $this->makeUser('alice');
         $bob = $this->makeUser('bob');
-        $bDev = $this->addDevice($bob);
+        $bDev = $this->registerMlsDevice($bob);
         $fresh = static fn (int $n) => array_map(static fn () => base64_encode(random_bytes(120)), range(1, $n));
 
         self::assertSame(3, $app->mls()->publishKeyPackages($bob['id'], $bDev['device_id'], $fresh(3)));
@@ -55,7 +42,7 @@ final class KeyPackageExpiryTest extends IntegrationTestCase
     {
         $app = $this->appWithDatabase();
         $bob = $this->makeUser('bob');
-        $bDev = $this->addDevice($bob);
+        $bDev = $this->registerMlsDevice($bob);
         $app->mls()->publishKeyPackages($bob['id'], $bDev['device_id'], [base64_encode(random_bytes(120))]);
         $app->pdo()->prepare('UPDATE key_packages SET created_at = NOW(3) - INTERVAL 5 DAY WHERE device_id = ?')->execute([$bDev['row']]);
 

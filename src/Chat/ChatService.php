@@ -439,7 +439,6 @@ final class ChatService
      *
      * @param list<int> $memberIds
      */
-    /** @param list<int> $memberIds */
     private function refuseDowngrade(array $memberIds): void
     {
         $withDevice = array_unique(array_column($this->devices->forUsers($memberIds), 'user_id'));
@@ -513,38 +512,9 @@ final class ChatService
         $id = (int) $row['id'];
         $keys = $this->conversations->keysFor($id, $userId);
         $currentEpoch = (int) $row['current_epoch'];
-
-        $epochStarted = null;
-        foreach ($keys as $key) {
-            if ($key['epoch'] === $currentEpoch) {
-                $epochStarted = strtotime($key['created_at'] . ' UTC');
-            }
-        }
-        $rotationDue = (int) $row['rotation_required'] === 1
-            || ($epochStarted !== null && time() - $epochStarted > $this->rotateEverySeconds)
-            || $this->messages->countInEpoch($id, $currentEpoch) >= $this->rotateEveryMessages;
-
+        $rotationDue = $this->rotationDue($row, $keys);
         $remote = $this->remoteSide($id);
-
-        $last = null;
-        if ($row['last_id'] !== null && (int) $row['last_epoch'] >= (int) $row['my_joined_epoch']) {
-            $last = MessageRepository::envelope([
-                'id' => $row['last_id'],
-                'conversation_id' => $id,
-                'epoch' => $row['last_epoch'],
-                'sender_id' => $row['last_sender_id'],
-                'device_id' => $row['last_device_id'],
-                'sender_address' => $row['last_sender_address'] ?? null,
-                'version' => $row['last_version'],
-                'counter' => $row['last_counter'],
-                'kind' => $row['last_kind'],
-                'nonce' => $row['last_nonce'],
-                'ciphertext' => $row['last_ciphertext'],
-                'signature' => $row['last_signature'],
-                'sealed_tag' => $row['last_sealed_tag'],
-                'created_at' => $row['last_created_at'],
-            ]);
-        }
+        $isMls = ($row['protocol'] ?? 'v3') === 'mls';
 
         return [
             'id' => $id,
@@ -563,11 +533,11 @@ final class ChatService
             'rotation_due' => $rotationDue,
             'sealed' => (int) ($row['sealed'] ?? 0) === 1,
             'members' => $this->conversations->members($id),
-            'devices' => ($row['protocol'] ?? 'v3') === 'mls' ? $this->conversations->devicesIn($id) : [],
+            'devices' => $isMls ? $this->conversations->devicesIn($id) : [],
             // Every local device that has been in the tree, with epochs and binding signatures, so
             // clients can refuse a commit that adds a leaf nobody announced (public/assets/admission.js).
-            'device_ledger' => ($row['protocol'] ?? 'v3') === 'mls' ? $this->conversations->deviceLedger($id) : [],
-            'stale_devices' => ($row['protocol'] ?? 'v3') === 'mls' ? [...$this->conversations->staleDevices($id), ...$remote['stale']] : [],
+            'device_ledger' => $isMls ? $this->conversations->deviceLedger($id) : [],
+            'stale_devices' => $isMls ? [...$this->conversations->staleDevices($id), ...$remote['stale']] : [],
             // Conversations that span servers: where it is hosted, and who lives elsewhere.
             'origin_host' => $row['origin_host'] ?? null,
             'conversation_uid' => $row['conversation_uid'] ?? null,
@@ -578,10 +548,63 @@ final class ChatService
             'admins' => isset($row['community_id']) && $this->communities !== null ? $this->communities->adminIds((int) $row['community_id']) : [],
             'remote_members' => $remote['members'],
             'keys' => $keys,
-            'last_message' => $last,
+            'last_message' => self::lastMessage($row),
             'unread' => (int) $row['unread'],
             'created_at' => (new \DateTimeImmutable($row['created_at'], new \DateTimeZone('UTC')))->format('Y-m-d\TH:i:s.v\Z'),
         ];
+    }
+
+    /**
+     * A conversation is due for a new epoch when a commit is required, or the current
+     * epoch is older or has carried more messages than the configured limits.
+     *
+     * @param array<string, mixed>                  $row
+     * @param list<array<string, mixed>> $keys the user's epoch keys, with epoch and created_at
+     */
+    private function rotationDue(array $row, array $keys): bool
+    {
+        $currentEpoch = (int) $row['current_epoch'];
+        $epochStarted = null;
+        foreach ($keys as $key) {
+            if ($key['epoch'] === $currentEpoch) {
+                $epochStarted = strtotime($key['created_at'] . ' UTC');
+            }
+        }
+
+        return (int) $row['rotation_required'] === 1
+            || ($epochStarted !== null && time() - $epochStarted > $this->rotateEverySeconds)
+            || $this->messages->countInEpoch((int) $row['id'], $currentEpoch) >= $this->rotateEveryMessages;
+    }
+
+    /**
+     * The newest message as an envelope, or null when there is none or the user joined
+     * after its epoch.
+     *
+     * @param array<string, mixed> $row
+     * @return array<string, mixed>|null
+     */
+    private static function lastMessage(array $row): ?array
+    {
+        if ($row['last_id'] === null || (int) $row['last_epoch'] < (int) $row['my_joined_epoch']) {
+            return null;
+        }
+
+        return MessageRepository::envelope([
+            'id' => $row['last_id'],
+            'conversation_id' => (int) $row['id'],
+            'epoch' => $row['last_epoch'],
+            'sender_id' => $row['last_sender_id'],
+            'device_id' => $row['last_device_id'],
+            'sender_address' => $row['last_sender_address'] ?? null,
+            'version' => $row['last_version'],
+            'counter' => $row['last_counter'],
+            'kind' => $row['last_kind'],
+            'nonce' => $row['last_nonce'],
+            'ciphertext' => $row['last_ciphertext'],
+            'signature' => $row['last_signature'],
+            'sealed_tag' => $row['last_sealed_tag'],
+            'created_at' => $row['last_created_at'],
+        ]);
     }
 
     /**

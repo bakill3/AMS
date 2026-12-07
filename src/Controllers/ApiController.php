@@ -21,11 +21,6 @@ final class ApiController extends Controller
         return Response::json(['user' => $this->app->users()->findById($id), 'vault' => $this->app->accounts()->vaultFor($id)]);
     }
 
-    /**
-     * Private contact discovery. The client hashes the username it wants and sends the
-     * first byte; it gets the whole bucket and matches locally. No presence here: that
-     * would tell the caller who in the bucket is online, and the server which one mattered.
-     */
     /** Look a `name@server` address up on the other server, verifying its log along the way. */
     public function remoteUser(Request $request): Response
     {
@@ -57,6 +52,11 @@ final class ApiController extends Controller
         return Response::json(['recovery' => $this->app->accounts()->removeRecovery($this->userId())]);
     }
 
+    /**
+     * Private contact discovery. The client hashes the username it wants and sends the
+     * first byte; it gets the whole bucket and matches locally. No presence here: that
+     * would tell the caller who in the bucket is online, and the server which one mattered.
+     */
     public function discover(Request $request): Response
     {
         $me = $this->userId();

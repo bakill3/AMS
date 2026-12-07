@@ -80,8 +80,8 @@ final class RelayGateTest extends IntegrationTestCase
         $app = $this->appWithDatabase();
         $alice = $this->makeUser('alice');
         $bob = $this->makeUser('bob');
-        $aDev = $this->addDevice($alice);
-        $bDev = $this->addDevice($bob);
+        $aDev = $this->registerMlsDevice($alice);
+        $bDev = $this->registerMlsDevice($bob);
         $cid = $app->mls()->create($alice['id'], $aDev['device_id'], 'direct', [$bob['username']], null, bin2hex(random_bytes(16)), base64_encode(random_bytes(80)), [(string) $bDev['row'] => base64_encode(random_bytes(200))])['conversation']['id'];
         $key = random_bytes(32);
         $app->mls()->registerDeliveryKey($bob['id'], $cid, 1, base64_encode($key));
@@ -107,15 +107,4 @@ final class RelayGateTest extends IntegrationTestCase
         self::assertSame(409, $again['status']);
     }
 
-    /** @return array{id: int, device_id: string, row: int} */
-    private function addDevice(array $user): array
-    {
-        $deviceId = bin2hex(random_bytes(16));
-        $mlsKey = sodium_crypto_sign_keypair();
-        $mlsPublic = sodium_crypto_sign_publickey($mlsKey);
-        $sig = sodium_crypto_sign_detached(DeliveryService::bindingMessage($user['id'], $deviceId, base64_encode($mlsPublic)), $user['sign_secret']);
-        $device = $this->appWithDatabase()->mls()->registerDevice($user['id'], $deviceId, 'laptop', base64_encode($mlsPublic), base64_encode($sig));
-
-        return ['id' => $user['id'], 'device_id' => $deviceId, 'row' => $device['id']];
-    }
 }

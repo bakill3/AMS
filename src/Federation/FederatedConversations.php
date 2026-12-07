@@ -152,34 +152,47 @@ final class FederatedConversations
         }
         $out = [];
         foreach ($byHost as $host => $list) {
-            $vouched = [];
-            foreach ($list as $m) {
-                foreach ($m['devices'] as $d) {
-                    $vouched[$m['username'] . '/' . $d['device_id']] = ['member' => $m, 'device' => $d];
-                }
+            array_push($out, ...$this->claimKeyPackagesFrom($host, $list));
+        }
+
+        return $out;
+    }
+
+    /**
+     * @param list<array{address: string, username: string, devices: list<array<string, mixed>>}> $members resolved members on $host
+     * @return list<array<string, mixed>>
+     */
+    private function claimKeyPackagesFrom(string $host, array $members): array
+    {
+        $vouched = [];
+        foreach ($members as $m) {
+            foreach ($m['devices'] as $d) {
+                $vouched[$m['username'] . '/' . $d['device_id']] = ['member' => $m, 'device' => $d];
             }
-            $reply = $this->call($host, '/api/federation/key-packages', ['usernames' => array_column($list, 'username')]);
-            foreach (is_array($reply['devices'] ?? null) ? $reply['devices'] : [] as $d) {
-                if (!is_array($d) || !is_string($d['username'] ?? null) || !is_string($d['device_id'] ?? null) || !is_string($d['mls_signature_public'] ?? null)) {
-                    continue;
-                }
-                $known = $vouched[$d['username'] . '/' . $d['device_id']] ?? null;
-                if ($known === null || $known['device']['mls_signature_public'] !== $d['mls_signature_public']) {
-                    continue;
-                }
-                $address = $known['member']['address'];
-                $package = is_string($d['key_package'] ?? null) ? $d['key_package'] : null;
-                $out[] = [
-                    'id' => $address . '/' . $d['device_id'],
-                    'user_id' => $address,
-                    'address' => $address,
-                    'device_id' => $d['device_id'],
-                    'label' => is_string($d['label'] ?? null) ? $d['label'] : '',
-                    'mls_signature_public' => $d['mls_signature_public'],
-                    'key_package' => $package,
-                    'remote' => true,
-                ];
+        }
+        $reply = $this->call($host, '/api/federation/key-packages', ['usernames' => array_column($members, 'username')]);
+        $out = [];
+        foreach (self::arrayField($reply, 'devices') as $d) {
+            if (!is_array($d) || !is_string($d['username'] ?? null) || !is_string($d['device_id'] ?? null) || !is_string($d['mls_signature_public'] ?? null)) {
+                continue;
             }
+            // Only devices the log lookup vouched for, under the same signature key, are
+            // accepted, so the peer cannot slip a device of its own into the group.
+            $known = $vouched[$d['username'] . '/' . $d['device_id']] ?? null;
+            if ($known === null || $known['device']['mls_signature_public'] !== $d['mls_signature_public']) {
+                continue;
+            }
+            $address = $known['member']['address'];
+            $out[] = [
+                'id' => $address . '/' . $d['device_id'],
+                'user_id' => $address,
+                'address' => $address,
+                'device_id' => $d['device_id'],
+                'label' => is_string($d['label'] ?? null) ? $d['label'] : '',
+                'mls_signature_public' => $d['mls_signature_public'],
+                'key_package' => is_string($d['key_package'] ?? null) ? $d['key_package'] : null,
+                'remote' => true,
+            ];
         }
 
         return $out;
@@ -221,9 +234,7 @@ final class FederatedConversations
         return $out;
     }
 
-    // ---------------------------------------------------------------------------------
     // Origin side: a conversation hosted here.
-    // ---------------------------------------------------------------------------------
 
     /**
      * Record the remote members of a new conversation and queue the announcement for
@@ -382,9 +393,7 @@ final class FederatedConversations
         }
     }
 
-    // ---------------------------------------------------------------------------------
     // Mirror side: a local member acts in a conversation another server hosts.
-    // ---------------------------------------------------------------------------------
 
     /**
      * Forward a local member's action to the origin and return its answer.
@@ -450,9 +459,7 @@ final class FederatedConversations
         return $out;
     }
 
-    // ---------------------------------------------------------------------------------
     // Inbound: requests from pinned peers, already authenticated by Federation.
-    // ---------------------------------------------------------------------------------
 
     /**
      * Another server claims key packages for our users on behalf of its member.
@@ -550,22 +557,7 @@ final class FederatedConversations
                 break;
 
             case 'message':
-                $originMessageId = (int) ($body['id'] ?? 0);
-                if ($originMessageId < 1) {
-                    throw new HttpError(422, 'Malformed message.');
-                }
-                if ($this->messages->findByOrigin($id, $originMessageId) !== null) {
-                    break;
-                }
-                $epoch = (int) ($body['epoch'] ?? -1);
-                if ($epoch > (int) $conversation['current_epoch']) {
-                    // A commit this mirror has not seen yet: the outbox will try again.
-                    throw new HttpError(409, 'This mirror has not reached that epoch yet.');
-                }
-                $sender = $this->senderOf($body['sender'] ?? null);
-                $tag = is_string($body['tag'] ?? null) ? base64_decode($body['tag'], true) : null;
-                $row = $this->messages->createFederated($id, $epoch, 'message', self::blob($body['blob'] ?? null, 'message'), $sender['id'], null, $sender['address'], $originMessageId, $tag === false ? null : $tag);
-                $this->events->publish($this->conversations->memberIds($id), 'message.created', ['message' => MessageRepository::envelope($row)]);
+                $this->applyMessage($id, $conversation, $body);
                 break;
 
             case 'commit':
@@ -595,116 +587,154 @@ final class FederatedConversations
         $epoch = (int) ($body['epoch'] ?? -1);
         $current = (int) $conversation['current_epoch'];
 
-        switch ((string) ($body['kind'] ?? '')) {
-            case 'delivery-key':
-                if ($epoch !== $current) {
-                    throw new HttpError(409, 'The group moved to a new epoch. Process pending commits and try again.');
-                }
-                // A peer speaks for all its members in the group, any of whom may be
-                // wrong, so it may add two new candidates per epoch.
-                $raw = self::deliveryKeyBytes($body['key'] ?? null);
-                $held = in_array($raw, $this->conversations->deliveryKeys($conversationId, $epoch), true);
-                $charge = "dk:h{$host}:{$conversationId}:{$epoch}";
-                // Reserved before the key is stored, so overlapping forwards cannot exceed two.
-                if (!$held && $this->limiter !== null && !$this->limiter->reserve($charge, 2, DeliveryService::DELIVERY_KEY_WINDOW)) {
-                    throw new HttpError(409, 'Your server already registered two delivery keys for this epoch.');
-                }
-                try {
-                    $this->applyDeliveryKey($conversationId, $epoch, $raw);
-                } catch (\Throwable $e) {
-                    if (!$held) {
-                        $this->limiter?->release($charge);
-                    }
-                    throw $e;
-                }
-                if (!$held) {
-                    $this->fanOutDeliveryKey($conversationId, $epoch, $raw, $host);
-                }
+        return match ((string) ($body['kind'] ?? '')) {
+            'delivery-key' => $this->forwardedDeliveryKey($host, $conversationId, $epoch, $current, $body),
+            'device-revoked' => $this->forwardedRevocation($host, $body),
+            'message' => $this->forwardedMessage($host, $conversationId, $conversation, $epoch, $current, $body),
+            'commit' => $this->forwardedCommit($host, $conversationId, $epoch, $body),
+            default => throw new HttpError(422, 'Unknown message kind.'),
+        };
+    }
 
-                return ['epoch' => $epoch, 'sealed' => true];
-
-            case 'device-revoked':
-                $this->applyRevocation($host, $body, true);
-
-                return ['ok' => true];
-
-            case 'message':
-                if ($epoch !== $current) {
-                    throw new HttpError(409, 'The group moved to a new epoch. Process pending commits and try again.');
-                }
-                if ((int) $conversation['rotation_required'] === 1) {
-                    throw new HttpError(409, 'A revoked or departed device is still in the group: remove it with a commit before sending.');
-                }
-                // A sealed post names nobody: the mirror checked its tag against the
-                // delivery key and vouches only that it came from one of its members.
-                $sender = ($body['sealed'] ?? false) === true ? null : $this->remoteMember($conversationId, $body['sender'] ?? null, $host);
-                $tag = null;
-                if ($sender === null) {
-                    $tag = is_string($body['tag'] ?? null) ? base64_decode($body['tag'], true) : false;
-                    if ($tag === false || strlen($tag) !== SODIUM_CRYPTO_AUTH_BYTES) {
-                        throw new HttpError(422, 'A sealed message carries its delivery tag.');
-                    }
-                    // The browser bound the tag to the mirror's id for the conversation.
-                    // The origin holds the same delivery key, so it checks the tag too
-                    // instead of taking the mirror's word for it.
-                    $blobB64 = is_string($body['blob'] ?? null) ? $body['blob'] : '';
-                    if (!DeliveryService::tagVerifies($tag, DeliveryService::sealedMessage((int) ($body['mirror_id'] ?? 0), $epoch, $blobB64), $this->conversations->deliveryKeys($conversationId, $epoch))) {
-                        throw new HttpError(403, 'The delivery tag does not match this group and epoch.');
-                    }
-                }
-                // Every message goes on to all other mirrors, so each peer gets the
-                // group's local sealed budget for itself: one peer cannot flood the
-                // others, nor use up what this server's own members may send.
-                if ($this->limiter !== null && !$this->limiter->attempt("fwd:{$host}:{$conversationId}", DeliveryService::SEALED_PER_GROUP, DeliveryService::SEALED_WINDOW)) {
-                    throw new HttpError(429, "{$host} is forwarding messages to this group too quickly.");
-                }
-                try {
-                    $row = $this->messages->createFederated($conversationId, $epoch, 'message', self::blob($body['blob'] ?? null, 'message'), null, null, $sender['address'] ?? null, null, $tag);
-                } catch (\PDOException $e) {
-                    if ((string) $e->getCode() === '23000') {
-                        throw new HttpError(409, 'That message was already delivered.');
-                    }
-                    throw $e;
-                }
-                $envelope = MessageRepository::envelope($row);
-                $this->events->publish($this->conversations->memberIds($conversationId), 'message.created', ['message' => $envelope]);
-                $this->fanOut($conversationId, $row, [], $host);
-
-                return ['message' => $envelope];
-
-            case 'commit':
-                $sender = $this->remoteMember($conversationId, $body['sender'] ?? null, $host);
-                $blob = self::blob($body['blob'] ?? null, 'commit');
-                $drop = $this->originDrops($conversationId, is_array($body['removed_devices'] ?? null) ? $body['removed_devices'] : []);
-                $added = $this->ownDevices($sender['address'], is_array($body['added_devices'] ?? null) ? $body['added_devices'] : []);
-                try {
-                    [$newEpoch, $row] = $this->conversations->transaction(function () use ($conversationId, $epoch, $blob, $sender, $drop, $added): array {
-                        $newEpoch = $this->conversations->advanceMlsEpoch($conversationId, $epoch, [], []);
-                        $this->conversations->removeRemoteDevices($conversationId, $drop['remote'], $newEpoch);
-                        $this->conversations->removeDevices($conversationId, $drop['local'], $newEpoch);
-                        $this->conversations->addRemoteDevices($conversationId, $sender['address'], $added, $newEpoch);
-                        $row = $this->messages->createFederated($conversationId, $epoch, 'commit', $blob, null, null, $sender['address'], null);
-                        $this->conversations->setRotationRequired($conversationId, $this->blocked($conversationId));
-
-                        return [$newEpoch, $row];
-                    });
-                } catch (\DomainException $e) {
-                    throw new HttpError(409, $e->getMessage());
-                }
-                $envelope = MessageRepository::envelope($row);
-                $members = $this->conversations->memberIds($conversationId);
-                $this->events->publish($members, 'message.created', ['message' => $envelope]);
-                $this->events->publish($members, 'conversation.updated', ['conversation_id' => $conversationId, 'epoch' => $newEpoch]);
-                $this->fanOut($conversationId, $row, [
-                    'new_epoch' => $newEpoch,
-                    'removed_devices' => $drop['wire'],
-                    'added_devices' => array_map(static fn (string $d) => ['address' => $sender['address'], 'device_id' => $d], $added),
-                ], $host);
-
-                return ['message' => $envelope, 'epoch' => $newEpoch];
+    /**
+     * @param array<string, mixed> $body
+     * @return array{epoch: int, sealed: true}
+     */
+    private function forwardedDeliveryKey(string $host, int $conversationId, int $epoch, int $current, array $body): array
+    {
+        if ($epoch !== $current) {
+            throw new HttpError(409, 'The group moved to a new epoch. Process pending commits and try again.');
+        }
+        // A peer speaks for all its members in the group, any of whom may be
+        // wrong, so it may add two new candidates per epoch.
+        $raw = self::deliveryKeyBytes($body['key'] ?? null);
+        $held = in_array($raw, $this->conversations->deliveryKeys($conversationId, $epoch), true);
+        $charge = "dk:h{$host}:{$conversationId}:{$epoch}";
+        // Reserved before the key is stored, so overlapping forwards cannot exceed two.
+        if (!$held && $this->limiter !== null && !$this->limiter->reserve($charge, 2, DeliveryService::DELIVERY_KEY_WINDOW)) {
+            throw new HttpError(409, 'Your server already registered two delivery keys for this epoch.');
+        }
+        try {
+            $this->applyDeliveryKey($conversationId, $epoch, $raw);
+        } catch (\Throwable $e) {
+            if (!$held) {
+                $this->limiter?->release($charge);
+            }
+            throw $e;
+        }
+        if (!$held) {
+            $this->fanOutDeliveryKey($conversationId, $epoch, $raw, $host);
         }
 
-        throw new HttpError(422, 'Unknown message kind.');
+        return ['epoch' => $epoch, 'sealed' => true];
+    }
+
+    /**
+     * @param array<string, mixed> $body
+     * @return array{ok: true}
+     */
+    private function forwardedRevocation(string $host, array $body): array
+    {
+        $this->applyRevocation($host, $body, true);
+
+        return ['ok' => true];
+    }
+
+    /**
+     * @param array<string, mixed> $conversation
+     * @param array<string, mixed> $body
+     * @return array{message: array<string, mixed>}
+     */
+    private function forwardedMessage(string $host, int $conversationId, array $conversation, int $epoch, int $current, array $body): array
+    {
+        if ($epoch !== $current) {
+            throw new HttpError(409, 'The group moved to a new epoch. Process pending commits and try again.');
+        }
+        if ((int) $conversation['rotation_required'] === 1) {
+            throw new HttpError(409, 'A revoked or departed device is still in the group: remove it with a commit before sending.');
+        }
+        // A sealed post names nobody: the mirror checked its tag against the
+        // delivery key and vouches only that it came from one of its members.
+        $sender = ($body['sealed'] ?? false) === true ? null : $this->remoteMember($conversationId, $body['sender'] ?? null, $host);
+        $tag = $sender === null ? $this->verifiedForwardedTag($conversationId, $epoch, $body) : null;
+        // Every message goes on to all other mirrors, so each peer gets the
+        // group's local sealed budget for itself: one peer cannot flood the
+        // others, nor use up what this server's own members may send.
+        if ($this->limiter !== null && !$this->limiter->attempt("fwd:{$host}:{$conversationId}", DeliveryService::SEALED_PER_GROUP, DeliveryService::SEALED_WINDOW)) {
+            throw new HttpError(429, "{$host} is forwarding messages to this group too quickly.");
+        }
+        try {
+            $row = $this->messages->createFederated($conversationId, $epoch, 'message', self::blob($body['blob'] ?? null, 'message'), null, null, $sender['address'] ?? null, null, $tag);
+        } catch (\PDOException $e) {
+            if ((string) $e->getCode() === '23000') {
+                throw new HttpError(409, 'That message was already delivered.');
+            }
+            throw $e;
+        }
+        $envelope = MessageRepository::envelope($row);
+        $this->events->publish($this->conversations->memberIds($conversationId), 'message.created', ['message' => $envelope]);
+        $this->fanOut($conversationId, $row, [], $host);
+
+        return ['message' => $envelope];
+    }
+
+    /**
+     * The delivery tag of a sealed forwarded message, checked here too.
+     *
+     * @param array<string, mixed> $body
+     */
+    private function verifiedForwardedTag(int $conversationId, int $epoch, array $body): string
+    {
+        $tag = is_string($body['tag'] ?? null) ? base64_decode($body['tag'], true) : false;
+        if ($tag === false || strlen($tag) !== SODIUM_CRYPTO_AUTH_BYTES) {
+            throw new HttpError(422, 'A sealed message carries its delivery tag.');
+        }
+        // The browser bound the tag to the mirror's id for the conversation.
+        // The origin holds the same delivery key, so it checks the tag too
+        // instead of taking the mirror's word for it.
+        $blobB64 = is_string($body['blob'] ?? null) ? $body['blob'] : '';
+        if (!DeliveryService::tagVerifies($tag, DeliveryService::sealedMessage((int) ($body['mirror_id'] ?? 0), $epoch, $blobB64), $this->conversations->deliveryKeys($conversationId, $epoch))) {
+            throw new HttpError(403, 'The delivery tag does not match this group and epoch.');
+        }
+
+        return $tag;
+    }
+
+    /**
+     * @param array<string, mixed> $body
+     * @return array{message: array<string, mixed>, epoch: int}
+     */
+    private function forwardedCommit(string $host, int $conversationId, int $epoch, array $body): array
+    {
+        $sender = $this->remoteMember($conversationId, $body['sender'] ?? null, $host);
+        $blob = self::blob($body['blob'] ?? null, 'commit');
+        $drop = $this->originDrops($conversationId, self::arrayField($body, 'removed_devices'));
+        $added = $this->ownDevices($sender['address'], self::arrayField($body, 'added_devices'));
+        try {
+            [$newEpoch, $row] = $this->conversations->transaction(function () use ($conversationId, $epoch, $blob, $sender, $drop, $added): array {
+                $newEpoch = $this->conversations->advanceMlsEpoch($conversationId, $epoch, [], []);
+                $this->conversations->removeRemoteDevices($conversationId, $drop['remote'], $newEpoch);
+                $this->conversations->removeDevices($conversationId, $drop['local'], $newEpoch);
+                $this->conversations->addRemoteDevices($conversationId, $sender['address'], $added, $newEpoch);
+                $row = $this->messages->createFederated($conversationId, $epoch, 'commit', $blob, null, null, $sender['address'], null);
+                $this->conversations->setRotationRequired($conversationId, $this->blocked($conversationId));
+
+                return [$newEpoch, $row];
+            });
+        } catch (\DomainException $e) {
+            throw new HttpError(409, $e->getMessage());
+        }
+        $envelope = MessageRepository::envelope($row);
+        $members = $this->conversations->memberIds($conversationId);
+        $this->events->publish($members, 'message.created', ['message' => $envelope]);
+        $this->events->publish($members, 'conversation.updated', ['conversation_id' => $conversationId, 'epoch' => $newEpoch]);
+        $this->fanOut($conversationId, $row, [
+            'new_epoch' => $newEpoch,
+            'removed_devices' => $drop['wire'],
+            'added_devices' => array_map(static fn (string $d) => ['address' => $sender['address'], 'device_id' => $d], $added),
+        ], $host);
+
+        return ['message' => $envelope, 'epoch' => $newEpoch];
     }
 
     /**
@@ -760,7 +790,33 @@ final class FederatedConversations
         return false;
     }
 
-    // ---------------------------------------------------------------------------------
+    // Applying the origin's events to a mirror.
+
+    /**
+     * A message the origin accepted, mirrored here. Idempotent on the origin's message id.
+     *
+     * @param array<string, mixed> $conversation
+     * @param array<string, mixed> $body
+     */
+    private function applyMessage(int $id, array $conversation, array $body): void
+    {
+        $originMessageId = (int) ($body['id'] ?? 0);
+        if ($originMessageId < 1) {
+            throw new HttpError(422, 'Malformed message.');
+        }
+        if ($this->messages->findByOrigin($id, $originMessageId) !== null) {
+            return;
+        }
+        $epoch = (int) ($body['epoch'] ?? -1);
+        if ($epoch > (int) $conversation['current_epoch']) {
+            // A commit this mirror has not seen yet: the outbox will try again.
+            throw new HttpError(409, 'This mirror has not reached that epoch yet.');
+        }
+        $sender = $this->senderOf($body['sender'] ?? null);
+        $tag = is_string($body['tag'] ?? null) ? base64_decode($body['tag'], true) : null;
+        $row = $this->messages->createFederated($id, $epoch, 'message', self::blob($body['blob'] ?? null, 'message'), $sender['id'], null, $sender['address'], $originMessageId, $tag === false ? null : $tag);
+        $this->events->publish($this->conversations->memberIds($id), 'message.created', ['message' => MessageRepository::envelope($row)]);
+    }
 
     /**
      * @param array<string, mixed> $conversation
@@ -783,39 +839,10 @@ final class FederatedConversations
         if ($epoch !== (int) $conversation['current_epoch']) {
             throw new HttpError(409, 'This mirror is at a different epoch.');
         }
-        $added = $this->parseMembers(is_array($body['added'] ?? null) ? $body['added'] : []);
-        $removeIds = [];
-        $removeRemote = [];
-        foreach (is_array($body['removed'] ?? null) ? $body['removed'] : [] as $address) {
-            if (!is_string($address)) {
-                continue;
-            }
-            $local = $this->localIdOf($address);
-            if ($local !== null) {
-                $removeIds[] = $local;
-            } else {
-                $removeRemote[] = strtolower($address);
-            }
-        }
-        $dropLocal = [];
-        $dropRemote = [];
-        foreach (is_array($body['removed_devices'] ?? null) ? $body['removed_devices'] : [] as $d) {
-            if (!is_array($d) || !is_string($d['address'] ?? null) || !is_string($d['device_id'] ?? null)) {
-                continue;
-            }
-            $owner = $this->localIdOf($d['address']);
-            if ($owner === null) {
-                $dropRemote[] = ['address' => strtolower($d['address']), 'device_id' => $d['device_id']];
-            } elseif (($row = $this->devices->rowIdOf($owner, $d['device_id'])) !== null) {
-                $dropLocal[] = $row;
-            }
-        }
-        $addedDevices = [];
-        foreach (is_array($body['added_devices'] ?? null) ? $body['added_devices'] : [] as $d) {
-            if (is_array($d) && is_string($d['address'] ?? null) && is_string($d['device_id'] ?? null) && $this->localIdOf($d['address']) === null) {
-                $addedDevices[strtolower($d['address'])][] = $d['device_id'];
-            }
-        }
+        $added = $this->parseMembers(self::arrayField($body, 'added'));
+        [$removeIds, $removeRemote] = $this->splitRemovedMembers(self::arrayField($body, 'removed'));
+        [$dropLocal, $dropRemote] = $this->splitRemovedDevices(self::arrayField($body, 'removed_devices'));
+        $addedDevices = $this->remoteAddedDevices(self::arrayField($body, 'added_devices'));
         $sender = $this->senderOf($body['sender'] ?? null);
         $blob = self::blob($body['blob'] ?? null, 'commit');
         $addIds = array_keys($added['local']);
@@ -841,6 +868,88 @@ final class FederatedConversations
         } catch (\DomainException $e) {
             throw new HttpError(409, $e->getMessage());
         }
+        $this->publishMirroredCommit($id, $newEpoch, $row, $before, $addIds, $removeIds);
+    }
+
+    /**
+     * Removed addresses from a commit the origin sent, split into local user ids and
+     * lowercased remote addresses.
+     *
+     * @param array<mixed> $removed
+     * @return array{0: list<int>, 1: list<string>}
+     */
+    private function splitRemovedMembers(array $removed): array
+    {
+        $localIds = [];
+        $remote = [];
+        foreach ($removed as $address) {
+            if (!is_string($address)) {
+                continue;
+            }
+            $local = $this->localIdOf($address);
+            if ($local !== null) {
+                $localIds[] = $local;
+            } else {
+                $remote[] = strtolower($address);
+            }
+        }
+
+        return [$localIds, $remote];
+    }
+
+    /**
+     * Devices a commit from the origin drops: row ids of local devices this server knows,
+     * and remote devices as {address, device_id}.
+     *
+     * @param array<mixed> $removedDevices
+     * @return array{0: list<int>, 1: list<array{address: string, device_id: string}>}
+     */
+    private function splitRemovedDevices(array $removedDevices): array
+    {
+        $local = [];
+        $remote = [];
+        foreach ($removedDevices as $d) {
+            if (!is_array($d) || !is_string($d['address'] ?? null) || !is_string($d['device_id'] ?? null)) {
+                continue;
+            }
+            $owner = $this->localIdOf($d['address']);
+            if ($owner === null) {
+                $remote[] = ['address' => strtolower($d['address']), 'device_id' => $d['device_id']];
+            } elseif (($row = $this->devices->rowIdOf($owner, $d['device_id'])) !== null) {
+                $local[] = $row;
+            }
+        }
+
+        return [$local, $remote];
+    }
+
+    /**
+     * Remote devices a commit from the origin adds, by address. Local devices join the
+     * tree through their welcomes instead.
+     *
+     * @param array<mixed> $addedDevices
+     * @return array<string, list<string>>
+     */
+    private function remoteAddedDevices(array $addedDevices): array
+    {
+        $out = [];
+        foreach ($addedDevices as $d) {
+            if (is_array($d) && is_string($d['address'] ?? null) && is_string($d['device_id'] ?? null) && $this->localIdOf($d['address']) === null) {
+                $out[strtolower($d['address'])][] = $d['device_id'];
+            }
+        }
+
+        return $out;
+    }
+
+    /**
+     * @param array<string, mixed> $row
+     * @param list<int> $before members before the commit
+     * @param list<int> $addIds
+     * @param list<int> $removeIds
+     */
+    private function publishMirroredCommit(int $id, int $newEpoch, array $row, array $before, array $addIds, array $removeIds): void
+    {
         $everyone = array_values(array_unique([...$before, ...$addIds]));
         $this->events->publish($everyone, 'message.created', ['message' => MessageRepository::envelope($row)]);
         $this->events->publish($everyone, 'conversation.updated', ['conversation_id' => $id, 'epoch' => $newEpoch]);
@@ -1034,7 +1143,7 @@ final class FederatedConversations
             if ($box === false || strlen($box) !== 32 || $sign === false || strlen($sign) !== 32) {
                 throw new HttpError(422, 'Malformed member keys.');
             }
-            $devices = array_values(array_filter(is_array($m['devices'] ?? null) ? $m['devices'] : [], static fn ($d) => is_string($d) && preg_match('/^[0-9a-f]{32}$/', $d) === 1));
+            $devices = array_values(array_filter(self::arrayField($m, 'devices'), static fn ($d) => is_string($d) && preg_match('/^[0-9a-f]{32}$/', $d) === 1));
             $remote[] = [
                 'address' => "{$username}@{$host}",
                 'host' => $host,
@@ -1169,5 +1278,14 @@ final class FederatedConversations
         }
 
         return $raw;
+    }
+
+    /**
+     * @param array<mixed> $body
+     * @return array<mixed> the field when it is an array, otherwise empty
+     */
+    private static function arrayField(array $body, string $key): array
+    {
+        return is_array($body[$key] ?? null) ? $body[$key] : [];
     }
 }

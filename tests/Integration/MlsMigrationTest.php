@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace Deost\Ams\Tests\Integration;
 
 use Deost\Ams\Crypto\Protocol;
-use Deost\Ams\Mls\DeliveryService;
 
 /**
  * A v3 conversation moves onto MLS without losing its history: the v3 epochs stay
@@ -14,23 +13,6 @@ use Deost\Ams\Mls\DeliveryService;
  */
 final class MlsMigrationTest extends IntegrationTestCase
 {
-    /** @return array{id: int, device_id: string, row: int} */
-    private function addDevice(array $user): array
-    {
-        $deviceId = bin2hex(random_bytes(16));
-        $mlsKey = sodium_crypto_sign_keypair();
-        $mlsPublic = sodium_crypto_sign_publickey($mlsKey);
-        $sig = sodium_crypto_sign_detached(DeliveryService::bindingMessage($user['id'], $deviceId, base64_encode($mlsPublic)), $user['sign_secret']);
-        $device = $this->appWithDatabase()->mls()->registerDevice($user['id'], $deviceId, 'laptop', base64_encode($mlsPublic), base64_encode($sig));
-
-        return ['id' => $user['id'], 'device_id' => $deviceId, 'row' => $device['id']];
-    }
-
-    private static function blob(int $len = 80): string
-    {
-        return base64_encode(random_bytes($len));
-    }
-
     public function testV3ConversationMovesOntoMlsAndKeepsItsHistory(): void
     {
         $app = $this->appWithDatabase();
@@ -48,14 +30,14 @@ final class MlsMigrationTest extends IntegrationTestCase
         $chat->rotate($alice['id'], $cid, 1, $app->entropy()->draw($alice['id'])['draw_id'], self::seal($k2, [$alice, $bob, $carol]));
         self::assertSame(2, $chat->conversation($alice['id'], $cid)['current_epoch']);
 
-        $aDev = $this->addDevice($alice);
-        $bDev = $this->addDevice($bob);
+        $aDev = $this->registerMlsDevice($alice);
+        $bDev = $this->registerMlsDevice($bob);
         $groupId = bin2hex(random_bytes(16));
 
         // Carol has no device: moving now would lock her out, so the server refuses.
         $this->assertHttpError(409, fn () => $app->mls()->migrate($alice['id'], $aDev['device_id'], $cid, 2, $groupId, self::blob(), [(string) $bDev['row'] => self::blob(200)]), 'carol');
 
-        $cDev = $this->addDevice($carol);
+        $cDev = $this->registerMlsDevice($carol);
         // The epoch must be current.
         $this->assertHttpError(409, fn () => $app->mls()->migrate($alice['id'], $aDev['device_id'], $cid, 1, $groupId, self::blob(), [(string) $bDev['row'] => self::blob(), (string) $cDev['row'] => self::blob()]));
 
@@ -100,8 +82,8 @@ final class MlsMigrationTest extends IntegrationTestCase
         $mallory = $this->makeUser('mallory');
         $key = Protocol::mixKey(null);
         $cid = $app->chat()->create($alice['id'], 'direct', [$bob['username']], null, $app->entropy()->draw($alice['id'])['draw_id'], self::seal($key, [$alice, $bob]))['conversation']['id'];
-        $mDev = $this->addDevice($mallory);
-        $bDev = $this->addDevice($bob);
+        $mDev = $this->registerMlsDevice($mallory);
+        $bDev = $this->registerMlsDevice($bob);
 
         $this->assertHttpError(404, fn () => $app->mls()->migrate($mallory['id'], $mDev['device_id'], $cid, 1, bin2hex(random_bytes(16)), self::blob(), [(string) $bDev['row'] => self::blob()]));
         self::assertSame('v3', $app->chat()->conversation($alice['id'], $cid)['protocol']);
@@ -111,9 +93,9 @@ final class MlsMigrationTest extends IntegrationTestCase
         $app = $this->appWithDatabase();
         $alice = $this->makeUser('alice');
         $bob = $this->makeUser('bob');
-        $aDev = $this->addDevice($alice);
-        $bDev = $this->addDevice($bob);
-        $bDev2 = $this->addDevice($bob);
+        $aDev = $this->registerMlsDevice($alice);
+        $bDev = $this->registerMlsDevice($bob);
+        $bDev2 = $this->registerMlsDevice($bob);
         $old = bin2hex(random_bytes(16));
         $cid = $app->mls()->create($alice['id'], $aDev['device_id'], 'direct', [$bob['username']], null, $old, self::blob(), [(string) $bDev['row'] => self::blob(), (string) $bDev2['row'] => self::blob()])['conversation']['id'];
         $app->mls()->send($alice['id'], $aDev['device_id'], $cid, 1, self::blob());
@@ -147,8 +129,8 @@ final class MlsMigrationTest extends IntegrationTestCase
         $app = $this->appWithDatabase();
         $alice = $this->makeUser('alice');
         $bob = $this->makeUser('bob');
-        $aDev = $this->addDevice($alice);
-        $bDev = $this->addDevice($bob);
+        $aDev = $this->registerMlsDevice($alice);
+        $bDev = $this->registerMlsDevice($bob);
         $uid = bin2hex(random_bytes(16));
 
         // Malformed uids are refused before anything is stored.
@@ -166,7 +148,7 @@ final class MlsMigrationTest extends IntegrationTestCase
 
         // A uid names one conversation.
         $carol = $this->makeUser('carol');
-        $cDev = $this->addDevice($carol);
+        $cDev = $this->registerMlsDevice($carol);
         $this->assertHttpError(409, fn () => $app->mls()->create($alice['id'], $aDev['device_id'], 'direct', [$carol['username']], null, bin2hex(random_bytes(16)), self::blob(), [(string) $cDev['row'] => self::blob()], null, false, $uid));
 
         // A re-key keeps the uid: another one is refused, the same one (or none) is fine.
@@ -182,8 +164,8 @@ final class MlsMigrationTest extends IntegrationTestCase
         $app = $this->appWithDatabase();
         $alice = $this->makeUser('alice');
         $bob = $this->makeUser('bob');
-        $aDev = $this->addDevice($alice);
-        $bDev = $this->addDevice($bob);
+        $aDev = $this->registerMlsDevice($alice);
+        $bDev = $this->registerMlsDevice($bob);
 
         // An older client sends no uid: the conversation has none.
         $c = $app->mls()->create($alice['id'], $aDev['device_id'], 'direct', [$bob['username']], null, bin2hex(random_bytes(16)), self::blob(), [(string) $bDev['row'] => self::blob()])['conversation'];
@@ -192,7 +174,7 @@ final class MlsMigrationTest extends IntegrationTestCase
         // Its uid cannot be one another conversation has.
         $taken = bin2hex(random_bytes(16));
         $carol = $this->makeUser('carol');
-        $cDev = $this->addDevice($carol);
+        $cDev = $this->registerMlsDevice($carol);
         $app->mls()->create($alice['id'], $aDev['device_id'], 'direct', [$carol['username']], null, bin2hex(random_bytes(16)), self::blob(), [(string) $cDev['row'] => self::blob()], null, false, $taken);
         $this->assertHttpError(409, fn () => $app->mls()->migrate($alice['id'], $aDev['device_id'], $c['id'], 1, bin2hex(random_bytes(16)), self::blob(), [(string) $bDev['row'] => self::blob()], $taken));
 

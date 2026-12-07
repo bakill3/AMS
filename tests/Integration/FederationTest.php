@@ -10,7 +10,6 @@ use Deost\Ams\Federation\Peers;
 use Deost\Ams\Federation\Transport;
 use Deost\Ams\Http\HttpError;
 use Deost\Ams\Http\Request;
-use Deost\Ams\Mls\DeliveryService;
 use Deost\Ams\Transparency\TransparencyLog;
 
 /**
@@ -96,18 +95,6 @@ final class FederationTest extends IntegrationTestCase
         return ['status' => 200, 'body' => json_encode($out, JSON_THROW_ON_ERROR)];
     }
 
-    /** @return array{id: int, device_id: string} */
-    private function addDevice(array $user): array
-    {
-        $deviceId = bin2hex(random_bytes(16));
-        $mlsKey = sodium_crypto_sign_keypair();
-        $mlsPublic = sodium_crypto_sign_publickey($mlsKey);
-        $sig = sodium_crypto_sign_detached(DeliveryService::bindingMessage($user['id'], $deviceId, base64_encode($mlsPublic)), $user['sign_secret']);
-        $this->appWithDatabase()->mls()->registerDevice($user['id'], $deviceId, 'phone', base64_encode($mlsPublic), base64_encode($sig));
-
-        return ['id' => $user['id'], 'device_id' => $deviceId];
-    }
-
     public function testTheServerDocumentIsSignedByTheLogKey(): void
     {
         $doc = $this->server('a.test')->document();
@@ -126,7 +113,7 @@ final class FederationTest extends IntegrationTestCase
     public function testARemoteUserIsLookedUpAndProvenAgainstTheirLog(): void
     {
         $bob = $this->makeUser('bob');
-        $device = $this->addDevice($bob);
+        $device = $this->registerMlsDevice($bob, 'phone');
         $a = $this->server('a.test');
 
         $found = $a->lookup("{$bob['username']}@b.test");
@@ -229,7 +216,7 @@ final class FederationTest extends IntegrationTestCase
     private function resurrectRevokedDevice(callable $entries): string
     {
         $bob = $this->makeUser('bob');
-        $device = $this->addDevice($bob);
+        $device = $this->registerMlsDevice($bob, 'phone');
         $this->appWithDatabase()->mls()->revokeDevice($bob['id'], $device['device_id']);
         $deviceId = $device['device_id'];
         $this->tamper = static function (string $path, array $out) use ($entries, $deviceId): array {
@@ -433,7 +420,7 @@ final class FederationTest extends IntegrationTestCase
     public function testAPeerCannotListUsersAndTheirDeviceLabelsWithoutLimit(): void
     {
         $alice = $this->makeUser('alice');
-        $this->addDevice($alice);
+        $this->registerMlsDevice($alice, 'phone');
         $b = $this->server('b.test');
         $this->appWithDatabase()->redis()->del('ams:rl:fed-user:c.test', 'ams:rl:fed-user:d.test');
 

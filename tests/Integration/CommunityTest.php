@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace Deost\Ams\Tests\Integration;
 
-use Deost\Ams\Mls\DeliveryService;
 
 /**
  * Communities: the server keeps membership and roles and checks who may create
@@ -13,22 +12,6 @@ use Deost\Ams\Mls\DeliveryService;
  */
 final class CommunityTest extends IntegrationTestCase
 {
-    /** @return array{id: int, device_id: string, row: int} */
-    private function addDevice(array $user): array
-    {
-        $deviceId = bin2hex(random_bytes(16));
-        $mlsPublic = base64_encode(sodium_crypto_sign_publickey(sodium_crypto_sign_keypair()));
-        $sig = sodium_crypto_sign_detached(DeliveryService::bindingMessage($user['id'], $deviceId, $mlsPublic), $user['sign_secret']);
-        $device = $this->appWithDatabase()->mls()->registerDevice($user['id'], $deviceId, 'laptop', $mlsPublic, base64_encode($sig));
-
-        return ['id' => $user['id'], 'device_id' => $deviceId, 'row' => $device['id']];
-    }
-
-    private static function blob(int $len = 80): string
-    {
-        return base64_encode(random_bytes($len));
-    }
-
     public function testRolesDecideWhoManagesTheCommunity(): void
     {
         $app = $this->appWithDatabase();
@@ -82,10 +65,10 @@ final class CommunityTest extends IntegrationTestCase
         $bob = $this->makeUser('bob');
         $carol = $this->makeUser('carol');
         $outsider = $this->makeUser('outsider');
-        $oDev = $this->addDevice($owner);
-        $bDev = $this->addDevice($bob);
-        $cDev = $this->addDevice($carol);
-        $xDev = $this->addDevice($outsider);
+        $oDev = $this->registerMlsDevice($owner);
+        $bDev = $this->registerMlsDevice($bob);
+        $cDev = $this->registerMlsDevice($carol);
+        $xDev = $this->registerMlsDevice($outsider);
         $id = $app->communities()->create($owner['id'], 'Neighbours')['id'];
         $app->communities()->addMembers($owner['id'], $id, [$bob['username'], $carol['username']]);
         $create = fn (array $by, array $dev, array $with, bool $broadcast, string $kind = 'group') => $app->mls()->create(
@@ -130,8 +113,8 @@ final class CommunityTest extends IntegrationTestCase
         $app = $this->appWithDatabase();
         $owner = $this->makeUser('owner');
         $bob = $this->makeUser('bob');
-        $oDev = $this->addDevice($owner);
-        $bDev = $this->addDevice($bob);
+        $oDev = $this->registerMlsDevice($owner);
+        $bDev = $this->registerMlsDevice($bob);
         $id = $app->communities()->create($owner['id'], 'Climbers')['id'];
         $app->communities()->addMembers($owner['id'], $id, [$bob['username']]);
         $cid = $app->mls()->create($owner['id'], $oDev['device_id'], 'group', [$bob['username']], 'Crag talk', bin2hex(random_bytes(16)), self::blob(), [(string) $bDev['row'] => self::blob(200)], $id)['conversation']['id'];

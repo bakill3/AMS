@@ -108,9 +108,7 @@ final class Federation
         return json_encode($body, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES);
     }
 
-    /* ----------------------------------------------------------------------- */
-    /* Outgoing                                                                 */
-    /* ----------------------------------------------------------------------- */
+    // Outgoing.
 
     private function origin(string $host): string
     {
@@ -412,9 +410,7 @@ final class Federation
         }
     }
 
-    /* ----------------------------------------------------------------------- */
-    /* Incoming                                                                 */
-    /* ----------------------------------------------------------------------- */
+    // Incoming.
 
     /**
      * Leaves [start, end) of this server's log for a peer that reads it to see every entry
@@ -513,9 +509,7 @@ final class Federation
         ];
     }
 
-    /* ----------------------------------------------------------------------- */
-    /* Addresses                                                                */
-    /* ----------------------------------------------------------------------- */
+    // Addresses.
 
     /** @return array{0: string, 1: string} username, host */
     public static function splitAddress(string $address): array

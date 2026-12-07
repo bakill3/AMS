@@ -241,10 +241,6 @@ final class ConversationRepository
     }
 
     /**
-     * @param array{source: string, serial: int|null, index: int|null} $entropy
-     * @param array<int, string> $sealedKeys
-     */
-    /**
      * An MLS conversation has members and an epoch counter but no server-side
      * key epochs; the group state lives in each member's ams-core.
      *
@@ -345,14 +341,10 @@ final class ConversationRepository
      */
     public function advanceMlsEpoch(int $conversationId, int $expectedEpoch, array $addIds, array $removeIds): int
     {
-        $own = $this->begin();
-        try {
+        return $this->transaction(function () use ($conversationId, $expectedEpoch, $addIds, $removeIds): int {
             $stmt = $this->pdo->prepare('SELECT current_epoch FROM conversations WHERE id = ? FOR UPDATE');
             $stmt->execute([$conversationId]);
             if ((int) $stmt->fetchColumn() !== $expectedEpoch) {
-                if ($own) {
-                    $this->pdo->rollBack();
-                }
                 throw new \DomainException('The group moved to a new epoch meanwhile. Process it and try again.');
             }
             $epoch = $expectedEpoch + 1;
@@ -369,17 +361,9 @@ final class ConversationRepository
                 $marks = implode(',', array_fill(0, count($removeIds), '?'));
                 $this->pdo->prepare("DELETE FROM conversation_members WHERE conversation_id = ? AND user_id IN ($marks)")->execute([$conversationId, ...$removeIds]);
             }
-            if ($own) {
-                $this->pdo->commit();
-            }
 
             return $epoch;
-        } catch (PDOException $e) {
-            if ($own) {
-                $this->pdo->rollBack();
-            }
-            throw $e;
-        }
+        });
     }
 
     /** Start a transaction unless the caller already holds one. Returns whether we own it. */
@@ -394,14 +378,6 @@ final class ConversationRepository
     }
 
     /**
-     * Run $fn inside one transaction, joining the caller's if there is one. The MLS
-     * service uses it so an epoch advance, its welcomes and its commit row land together.
-     *
-     * @template T
-     * @param callable(): T $fn
-     * @return T
-     */
-    /**
      * Turn a v3 conversation into an MLS one. The v3 epochs stay as they are (members keep
      * their sealed keys for the history); the next epoch is the group's first.
      * Returns the new epoch.
@@ -410,8 +386,7 @@ final class ConversationRepository
      */
     public function convertToMls(int $conversationId, int $expectedEpoch, string $groupId, int $actorId): int
     {
-        $own = $this->begin();
-        try {
+        return $this->transaction(function () use ($conversationId, $expectedEpoch, $groupId, $actorId): int {
             $stmt = $this->pdo->prepare('SELECT protocol, current_epoch FROM conversations WHERE id = ? FOR UPDATE');
             $stmt->execute([$conversationId]);
             $row = $stmt->fetch();
@@ -426,17 +401,9 @@ final class ConversationRepository
                 ->execute(['mls', $expectedEpoch, $epoch, $conversationId]);
             $this->pdo->prepare('INSERT INTO conversation_epochs (conversation_id, epoch, key_source, created_by) VALUES (?, ?, ?, ?)')
                 ->execute([$conversationId, $epoch, 'mls:' . $groupId, $actorId]);
-            if ($own) {
-                $this->pdo->commit();
-            }
 
             return $epoch;
-        } catch (\Throwable $e) {
-            if ($own) {
-                $this->pdo->rollBack();
-            }
-            throw $e;
-        }
+        });
     }
 
     /**
@@ -447,8 +414,7 @@ final class ConversationRepository
      */
     public function rekeyMls(int $conversationId, int $expectedEpoch, string $groupId, int $actorId): int
     {
-        $own = $this->begin();
-        try {
+        return $this->transaction(function () use ($conversationId, $expectedEpoch, $groupId, $actorId): int {
             $stmt = $this->pdo->prepare('SELECT protocol, current_epoch FROM conversations WHERE id = ? FOR UPDATE');
             $stmt->execute([$conversationId]);
             $row = $stmt->fetch();
@@ -463,19 +429,19 @@ final class ConversationRepository
             $this->dropPastDeliveryKeys($conversationId, $epoch);
             $this->pdo->prepare('INSERT INTO conversation_epochs (conversation_id, epoch, key_source, created_by) VALUES (?, ?, ?, ?)')
                 ->execute([$conversationId, $epoch, 'mls:' . $groupId, $actorId]);
-            if ($own) {
-                $this->pdo->commit();
-            }
 
             return $epoch;
-        } catch (\Throwable $e) {
-            if ($own) {
-                $this->pdo->rollBack();
-            }
-            throw $e;
-        }
+        });
     }
 
+    /**
+     * Run $fn inside one transaction, joining the caller's if there is one. The MLS
+     * service uses it so an epoch advance, its welcomes and its commit row land together.
+     *
+     * @template T
+     * @param callable(): T $fn
+     * @return T
+     */
     public function transaction(callable $fn): mixed
     {
         $own = $this->begin();
@@ -494,7 +460,7 @@ final class ConversationRepository
         }
     }
 
-    /* ---- Device ledger for MLS groups ----------------------------------------- */
+    // Device ledger for MLS groups.
 
     /** @param list<int> $deviceRowIds */
     public function addDevices(int $conversationId, array $deviceRowIds, int $epoch): void

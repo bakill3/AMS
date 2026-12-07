@@ -7,6 +7,7 @@ namespace Deost\Ams\Tests\Integration;
 use Deost\Ams\App;
 use Deost\Ams\Crypto\Protocol;
 use Deost\Ams\Http\HttpError;
+use Deost\Ams\Mls\DeliveryService;
 use Deost\Ams\Support\Database;
 use Deost\Ams\Support\Env;
 use PHPUnit\Framework\TestCase;
@@ -110,6 +111,29 @@ abstract class IntegrationTestCase extends TestCase
         ]);
 
         return ['id' => $user['id'], 'username' => $username, 'password' => $password] + $identity;
+    }
+
+    /**
+     * Register an MLS device for $user with a fresh signature key, bound to the user's
+     * identity key as a browser would.
+     *
+     * @param array{id: int, sign_secret: string} $user
+     * @return array{id: int, device_id: string, row: int, mls_public: string, signature: string}
+     */
+    protected function registerMlsDevice(array $user, string $label = 'laptop'): array
+    {
+        $deviceId = bin2hex(random_bytes(16));
+        $mlsPublic = base64_encode(sodium_crypto_sign_publickey(sodium_crypto_sign_keypair()));
+        $sig = base64_encode(sodium_crypto_sign_detached(DeliveryService::bindingMessage($user['id'], $deviceId, $mlsPublic), $user['sign_secret']));
+        $device = $this->appWithDatabase()->mls()->registerDevice($user['id'], $deviceId, $label, $mlsPublic, $sig);
+
+        return ['id' => $user['id'], 'device_id' => $deviceId, 'row' => $device['id'], 'mls_public' => $mlsPublic, 'signature' => $sig];
+    }
+
+    /** Random bytes standing in for an MLS message, commit or welcome the server only stores. */
+    protected static function blob(int $bytes = 80): string
+    {
+        return base64_encode(random_bytes($bytes));
     }
 
     /**

@@ -100,13 +100,6 @@ final class IpAddress
         return inet_ntop(substr($packed, 0, 8) . str_repeat("\0", 8)) . '/64';
     }
 
-    public static function isIpv6(string $ip): bool
-    {
-        $packed = self::pack($ip);
-
-        return $packed !== null && strlen($packed) === 16;
-    }
-
     /**
      * A parsed CIDR block (an address alone is a /32 or /128), or null when malformed.
      *

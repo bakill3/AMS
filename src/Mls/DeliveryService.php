@@ -225,14 +225,7 @@ final class DeliveryService
         }
 
         $memberIds = [$userId, ...$otherIds];
-        if ($communityId !== null) {
-            if ($addresses !== [] || $this->communities === null) {
-                throw new HttpError(422, 'Community conversations are for people on this server.');
-            }
-            $this->communities->checkNewConversation($userId, $communityId, $kind, $memberIds);
-        } elseif ($broadcast) {
-            throw new HttpError(422, 'Channels belong to a community.');
-        }
+        $this->checkCommunityPlacement($userId, $kind, $memberIds, $addresses, $communityId, $broadcast);
         // People on other servers are looked up there and proven against their own logs.
         $remote = $addresses !== [] && $this->federated !== null ? $this->federated->resolve($addresses) : [];
         [$localWelcomes, $remoteWelcomes] = $this->splitWelcomes($welcomes, $remote);
@@ -290,31 +283,14 @@ final class DeliveryService
         if ($conversation['protocol'] === 'mls' && $groupId === $this->chat->conversation($userId, $conversationId)['group_id']) {
             throw new HttpError(409, 'That is the group this conversation already runs on.');
         }
-        $conversationUid = ConversationUid::parse($conversationUid);
         $currentUid = $conversation['conversation_uid'] ?? null;
-        if ($currentUid !== null && $conversationUid !== null && $conversationUid !== $currentUid) {
-            throw new HttpError(422, 'The new group must be bound to the conversation uid it already has.');
-        }
-        if ($currentUid === null && $conversationUid !== null && $this->conversations->findByUid($conversationUid) !== null) {
-            throw new HttpError(409, 'Another conversation already has that uid.');
-        }
+        $conversationUid = $this->migrationUid($currentUid, $conversationUid);
         $memberIds = $this->conversations->memberIds($conversationId);
         $commitRaw = self::blob($commit, 'commit');
         // Re-keying an MLS conversation builds a fresh tree, so devices already in the old
         // one are not "already in the tree" for this purpose.
         $welcomeRows = $this->validateWelcomes($welcomes, $memberIds, $device['id']);
-
-        $covered = [$userId => true];
-        foreach ($this->devices->forUsers($memberIds) as $row) {
-            if (isset($welcomeRows[$row['id']])) {
-                $covered[(int) $row['user_id']] = true;
-            }
-        }
-        $missing = array_values(array_filter($memberIds, static fn (int $id) => !isset($covered[$id])));
-        if ($missing !== []) {
-            $names = array_column(array_filter($this->conversations->members($conversationId), static fn (array $m) => in_array((int) $m['id'], $missing, true)), 'username');
-            throw new HttpError(409, 'Everyone needs an MLS device before the conversation can move: ' . implode(', ', $names) . '.');
-        }
+        $this->requireEveryMemberWelcomed($conversationId, $userId, $memberIds, $welcomeRows);
 
         try {
             $wasMls = $conversation['protocol'] === 'mls';
@@ -351,8 +327,7 @@ final class DeliveryService
         $envelope = MessageRepository::envelope($row);
         $this->events->publish($memberIds, 'conversation.updated', ['conversation_id' => $conversationId, 'epoch' => $newEpoch]);
         $this->events->publish($memberIds, 'message.created', ['message' => $envelope]);
-        $owners = array_map('intval', array_column(array_filter($this->devices->forUsers($memberIds), static fn (array $d) => isset($welcomeRows[$d['id']])), 'user_id'));
-        $this->events->publish(array_values(array_unique($owners)), 'mls.welcome', ['conversation_id' => $conversationId]);
+        $this->notifyWelcomed($conversationId, $memberIds, $welcomeRows);
 
         return ['message' => $envelope, 'conversation' => $this->chat->conversation($userId, $conversationId)];
     }
@@ -378,23 +353,8 @@ final class DeliveryService
 
         [$addLocal, $addRemote] = $this->splitNames($addUsernames);
         [$removeLocal, $removeRemote] = $this->splitNames($removeUsernames);
-        $addIds = [];
-        $added = [];
-        if ($addUsernames !== []) {
-            if ($conversation['kind'] !== 'group') {
-                throw new HttpError(422, 'People can only be added to groups.');
-            }
-            $added = $addLocal === [] ? [] : $this->users->findManyByUsername($addLocal);
-            $addIds = array_values(array_diff(array_column($added, 'id'), $memberIds));
-            if (count($added) !== count($addLocal)) {
-                throw new HttpError(422, 'Pick people who exist.');
-            }
-        }
-        $removeIds = [];
-        if ($removeLocal !== []) {
-            $removed = $this->users->findManyByUsername($removeLocal);
-            $removeIds = array_values(array_intersect(array_column($removed, 'id'), $memberIds));
-        }
+        [$added, $addIds] = $addUsernames === [] ? [[], []] : $this->localAdditions($conversation, $addLocal, $memberIds);
+        $removeIds = $removeLocal === [] ? [] : array_values(array_intersect(array_column($this->users->findManyByUsername($removeLocal), 'id'), $memberIds));
         // In a community, adding or removing people is for its owner and admins, and only
         // people who belong to the community can be added. Dropping stale devices is not.
         $communityId = isset($conversation['community_id']) ? (int) $conversation['community_id'] : 0;
@@ -412,38 +372,10 @@ final class DeliveryService
         $welcomeRows = $this->validateWelcomes($localWelcomes, [...$memberIds, ...$addIds], $device['id'], $conversationId);
         $localDrops = array_values(array_filter($removeDevices, 'is_int'));
         $remoteDrops = array_values(array_filter($removeDevices, 'is_string'));
-        $removeDevices = $localDrops;
         $droppedRemote = $remoteDrops === [] ? [] : ($this->federated?->droppableRemote($conversationId, $remoteDrops, $membership['removed']) ?? throw new HttpError(422, 'That device cannot be removed by this commit.'));
+        $removeDevices = $this->localDeviceDrops($conversationId, $userId, $removeIds, $localDrops);
+        $droppedRemote = $this->withDevicesOfRemovedRemotes($conversationId, $membership['removed'], $droppedRemote);
 
-        // A commit may drop devices that are stale (revoked, or their owner left), devices
-        // of the people it removes, and the committer's own other devices. Nothing else.
-        $inTree = $this->conversations->devicesIn($conversationId);
-        $droppable = [];
-        foreach ($inTree as $d) {
-            if (in_array($d['user_id'], $removeIds, true) || $d['user_id'] === $userId) {
-                $droppable[$d['id']] = true;
-            }
-        }
-        foreach ($this->conversations->staleDevices($conversationId) as $d) {
-            $droppable[$d['id']] = true;
-        }
-        foreach ($removeDevices as $id) {
-            if (!isset($droppable[$id])) {
-                throw new HttpError(422, 'That device cannot be removed by this commit.');
-            }
-        }
-        foreach ($inTree as $d) {
-            if (in_array($d['user_id'], $removeIds, true)) {
-                $removeDevices[] = $d['id'];
-            }
-        }
-
-        // Devices of people leaving the remote side go with them.
-        foreach ($membership['removed'] === [] ? [] : $this->conversations->remoteDevices($conversationId) as $d) {
-            if (in_array($d['address'], $membership['removed'], true) && !in_array($d, $droppedRemote, true)) {
-                $droppedRemote[] = ['address' => $d['address'], 'device_id' => $d['device_id']];
-            }
-        }
         $wireDropped = [...$this->wireDevices($conversationId, $removeDevices), ...$droppedRemote];
         $wireAdded = $this->wireDevices($conversationId, array_keys($welcomeRows), [...$memberIds, ...$addIds]);
         foreach (FederatedConversations::devicesByAddress($remoteWelcomes) as $address => $deviceIds) {
@@ -491,10 +423,7 @@ final class DeliveryService
         $envelope = MessageRepository::envelope($row);
         $this->events->publish([...$memberIds, ...$addIds], 'message.created', ['message' => $envelope]);
         if ($welcomeRows !== []) {
-            // Whoever owns a welcomed device needs to know, including a member whose new
-            // device was just added; "new member" is not the same set.
-            $owners = array_column(array_filter($this->devices->forUsers([...$memberIds, ...$addIds]), static fn (array $d) => isset($welcomeRows[$d['id']])), 'user_id');
-            $this->events->publish(array_values(array_unique($owners)), 'mls.welcome', ['conversation_id' => $conversationId]);
+            $this->notifyWelcomed($conversationId, [...$memberIds, ...$addIds], $welcomeRows);
         }
         $this->events->publish([...$memberIds, ...$addIds], 'conversation.updated', ['conversation_id' => $conversationId, 'epoch' => $newEpoch]);
         foreach ($removeIds as $removedId) {
@@ -502,6 +431,159 @@ final class DeliveryService
         }
 
         return ['message' => $envelope, 'conversation' => $this->chat->conversation($userId, $conversationId)];
+    }
+
+    /**
+     * A conversation in a community holds only people on this server and passes the
+     * community's rules; a broadcast channel exists only inside a community.
+     *
+     * @param list<int>    $memberIds
+     * @param list<string> $addresses remote members
+     */
+    private function checkCommunityPlacement(int $userId, string $kind, array $memberIds, array $addresses, ?int $communityId, bool $broadcast): void
+    {
+        if ($communityId === null) {
+            if ($broadcast) {
+                throw new HttpError(422, 'Channels belong to a community.');
+            }
+
+            return;
+        }
+        if ($addresses !== [] || $this->communities === null) {
+            throw new HttpError(422, 'Community conversations are for people on this server.');
+        }
+        $this->communities->checkNewConversation($userId, $communityId, $kind, $memberIds);
+    }
+
+    /**
+     * The uid a migrated group is bound to. A conversation keeps the uid it has; one
+     * from before the binding takes the caller's, if no other conversation holds it.
+     */
+    private function migrationUid(?string $currentUid, ?string $requested): ?string
+    {
+        $requested = ConversationUid::parse($requested);
+        if ($currentUid !== null && $requested !== null && $requested !== $currentUid) {
+            throw new HttpError(422, 'The new group must be bound to the conversation uid it already has.');
+        }
+        if ($currentUid === null && $requested !== null && $this->conversations->findByUid($requested) !== null) {
+            throw new HttpError(409, 'Another conversation already has that uid.');
+        }
+
+        return $requested;
+    }
+
+    /**
+     * Refuse a migration that would leave a member without a device in the new tree:
+     * they would lose the conversation.
+     *
+     * @param list<int>             $memberIds
+     * @param array<int, string>    $welcomeRows device row id => Welcome
+     */
+    private function requireEveryMemberWelcomed(int $conversationId, int $userId, array $memberIds, array $welcomeRows): void
+    {
+        $covered = [$userId => true];
+        foreach ($this->devices->forUsers($memberIds) as $row) {
+            if (isset($welcomeRows[$row['id']])) {
+                $covered[(int) $row['user_id']] = true;
+            }
+        }
+        $missing = array_values(array_filter($memberIds, static fn (int $id) => !isset($covered[$id])));
+        if ($missing !== []) {
+            $names = array_column(array_filter($this->conversations->members($conversationId), static fn (array $m) => in_array((int) $m['id'], $missing, true)), 'username');
+            throw new HttpError(409, 'Everyone needs an MLS device before the conversation can move: ' . implode(', ', $names) . '.');
+        }
+    }
+
+    /**
+     * Local people a commit adds: the user rows found, and the ids of those not
+     * already members.
+     *
+     * @param array<string, mixed> $conversation
+     * @param list<string>         $usernames
+     * @param list<int>            $memberIds
+     * @return array{0: list<array<string, mixed>>, 1: list<int>}
+     */
+    private function localAdditions(array $conversation, array $usernames, array $memberIds): array
+    {
+        if ($conversation['kind'] !== 'group') {
+            throw new HttpError(422, 'People can only be added to groups.');
+        }
+        $added = $usernames === [] ? [] : $this->users->findManyByUsername($usernames);
+        $addIds = array_values(array_diff(array_column($added, 'id'), $memberIds));
+        if (count($added) !== count($usernames)) {
+            throw new HttpError(422, 'Pick people who exist.');
+        }
+
+        return [$added, $addIds];
+    }
+
+    /**
+     * Local device rows a commit drops: the ones it names, which must be droppable,
+     * plus every device of the people it removes.
+     *
+     * A commit may drop devices that are stale (revoked, or their owner left), devices
+     * of the people it removes, and the committer's own other devices. Nothing else.
+     *
+     * @param list<int> $removeIds
+     * @param list<int> $requested
+     * @return list<int>
+     */
+    private function localDeviceDrops(int $conversationId, int $userId, array $removeIds, array $requested): array
+    {
+        $inTree = $this->conversations->devicesIn($conversationId);
+        $droppable = [];
+        foreach ($inTree as $d) {
+            if (in_array($d['user_id'], $removeIds, true) || $d['user_id'] === $userId) {
+                $droppable[$d['id']] = true;
+            }
+        }
+        foreach ($this->conversations->staleDevices($conversationId) as $d) {
+            $droppable[$d['id']] = true;
+        }
+        foreach ($requested as $id) {
+            if (!isset($droppable[$id])) {
+                throw new HttpError(422, 'That device cannot be removed by this commit.');
+            }
+        }
+        $drops = $requested;
+        foreach ($inTree as $d) {
+            if (in_array($d['user_id'], $removeIds, true)) {
+                $drops[] = $d['id'];
+            }
+        }
+
+        return $drops;
+    }
+
+    /**
+     * Devices of people leaving the remote side go with them.
+     *
+     * @param list<string>                                     $removedAddresses
+     * @param list<array{address: string, device_id: string}> $dropped
+     * @return list<array{address: string, device_id: string}>
+     */
+    private function withDevicesOfRemovedRemotes(int $conversationId, array $removedAddresses, array $dropped): array
+    {
+        foreach ($removedAddresses === [] ? [] : $this->conversations->remoteDevices($conversationId) as $d) {
+            if (in_array($d['address'], $removedAddresses, true) && !in_array($d, $dropped, true)) {
+                $dropped[] = ['address' => $d['address'], 'device_id' => $d['device_id']];
+            }
+        }
+
+        return $dropped;
+    }
+
+    /**
+     * Tell whoever owns a welcomed device, including a member whose new device was
+     * just added; "new member" is not the same set.
+     *
+     * @param list<int>             $userIds
+     * @param array<int, mixed>     $welcomeRows keyed by device row id
+     */
+    private function notifyWelcomed(int $conversationId, array $userIds, array $welcomeRows): void
+    {
+        $owners = array_map('intval', array_column(array_filter($this->devices->forUsers($userIds), static fn (array $d) => isset($welcomeRows[$d['id']])), 'user_id'));
+        $this->events->publish(array_values(array_unique($owners)), 'mls.welcome', ['conversation_id' => $conversationId]);
     }
 
     /** @return array<string, mixed> the stored envelope */

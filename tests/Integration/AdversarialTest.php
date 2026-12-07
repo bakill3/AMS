@@ -20,25 +20,6 @@ use Deost\Ams\Transparency\Witness;
 final class AdversarialTest extends IntegrationTestCase
 {
     /**
-     * @param array{id: int, sign_secret: string} $user
-     * @return array{id: int, device_id: string, row: int, mls_public: string, signature: string}
-     */
-    private function addDevice(array $user, string $label = 'laptop'): array
-    {
-        $deviceId = bin2hex(random_bytes(16));
-        $mlsPublic = sodium_crypto_sign_publickey(sodium_crypto_sign_keypair());
-        $sig = sodium_crypto_sign_detached(DeliveryService::bindingMessage($user['id'], $deviceId, base64_encode($mlsPublic)), $user['sign_secret']);
-        $device = $this->appWithDatabase()->mls()->registerDevice($user['id'], $deviceId, $label, base64_encode($mlsPublic), base64_encode($sig));
-
-        return ['id' => $user['id'], 'device_id' => $deviceId, 'row' => $device['id'], 'mls_public' => base64_encode($mlsPublic), 'signature' => base64_encode($sig)];
-    }
-
-    private static function blob(int $len = 80): string
-    {
-        return base64_encode(random_bytes($len));
-    }
-
-    /**
      * Row ids of the active devices the server lists for a user.
      *
      * @return list<int>
@@ -71,8 +52,8 @@ final class AdversarialTest extends IntegrationTestCase
         $app = $this->appWithDatabase();
         $alice = $this->makeUser('alice');
         $bob = $this->makeUser('bob');
-        $aDev = $this->addDevice($alice);
-        $bDev = $this->addDevice($bob);
+        $aDev = $this->registerMlsDevice($alice);
+        $bDev = $this->registerMlsDevice($bob);
         $created = $app->mls()->create($alice['id'], $aDev['device_id'], $kind, [$bob['username']], $kind === 'group' ? 'Night shift' : null, bin2hex(random_bytes(16)), self::blob(), [(string) $bDev['row'] => self::blob(200)]);
         $cid = $created['conversation']['id'];
         $app->mls()->ackWelcome($bob['id'], $bDev['device_id'], $cid);
@@ -201,7 +182,7 @@ final class AdversarialTest extends IntegrationTestCase
         $g = $this->mlsGroup();
         [$cid, $alice, $bob, $aDev, $bDev] = [$g['cid'], $g['alice'], $g['bob'], $g['aDev'], $g['bDev']];
         $dave = $this->makeUser('dave');
-        $dDev = $this->addDevice($dave);
+        $dDev = $this->registerMlsDevice($dave);
 
         // Both built a commit against epoch 1. Alice's lands; Bob's is now stale.
         $r = $app->mls()->commit($alice['id'], $aDev['device_id'], $cid, 1, self::blob(), [], [], []);
@@ -273,7 +254,7 @@ final class AdversarialTest extends IntegrationTestCase
         $app = $this->appWithDatabase();
         $g = $this->mlsGroup();
         [$cid, $alice, $bob, $aDev] = [$g['cid'], $g['alice'], $g['bob'], $g['aDev']];
-        $old = $this->addDevice($alice, 'old phone');
+        $old = $this->registerMlsDevice($alice, 'old phone');
         $app->mls()->publishKeyPackages($alice['id'], $old['device_id'], [self::blob(), self::blob()]);
         self::assertSame(2, $app->mls()->publishKeyPackages($alice['id'], $aDev['device_id'], [self::blob(), self::blob()]));
 
@@ -312,7 +293,7 @@ final class AdversarialTest extends IntegrationTestCase
     {
         $app = $this->appWithDatabase();
         $alice = $this->makeUser('alice');
-        $stolen = $this->addDevice($alice, 'stolen phone');
+        $stolen = $this->registerMlsDevice($alice, 'stolen phone');
         $app->mls()->revokeDevice($alice['id'], $stolen['device_id']);
         self::assertNotContains($stolen['row'], $this->activeDeviceRows($alice['id']));
 
@@ -333,8 +314,8 @@ final class AdversarialTest extends IntegrationTestCase
         // would refuse to create it (ChatService::refuseDowngrade).
         $key = Protocol::mixKey(null);
         $cid = $app->chat()->create($alice['id'], 'direct', [$bob['username']], null, $app->entropy()->draw($alice['id'])['draw_id'], self::seal($key, [$alice, $bob]))['conversation']['id'];
-        $aDev = $this->addDevice($alice);
-        $bDev = $this->addDevice($bob);
+        $aDev = $this->registerMlsDevice($alice);
+        $bDev = $this->registerMlsDevice($bob);
         $this->assertHttpError(409, fn () => $app->chat()->create($alice['id'], 'group', [$bob['username']], 'legacy', $app->entropy()->draw($alice['id'])['draw_id'], self::seal($key, [$alice, $bob])), 'v3 create when everyone has a device');
 
         $this->assertHttpError(422, fn () => $app->mls()->send($alice['id'], $aDev['device_id'], $cid, 1, self::blob()));
@@ -402,7 +383,7 @@ final class AdversarialTest extends IntegrationTestCase
     {
         $app = $this->appWithDatabase();
         $bob = $this->makeUser('bob');
-        $bDev = $this->addDevice($bob);
+        $bDev = $this->registerMlsDevice($bob);
         $claimers = [$this->makeUser('alice'), $this->makeUser('carol'), $this->makeUser('dave')];
         self::assertSame(3, $app->mls()->publishKeyPackages($bob['id'], $bDev['device_id'], [self::blob(), self::blob(), self::blob()]));
 
@@ -434,7 +415,7 @@ final class AdversarialTest extends IntegrationTestCase
         $bob = $this->makeUser('bob');
         $alice = $this->makeUser('alice');
         $carol = $this->makeUser('carol');
-        $bDev = $this->addDevice($bob);
+        $bDev = $this->registerMlsDevice($bob);
         $app->mls()->publishKeyPackages($bob['id'], $bDev['device_id'], [self::blob(), self::blob()]);
 
         // Carol's claim is in flight: her transaction holds the first package's row lock.
