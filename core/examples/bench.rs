@@ -73,7 +73,7 @@ fn main() {
         row(format!("MLS decrypt 1 KiB in a group of {n}"), median((0..51).map(|_| {
             let m = alice.encrypt(&tag, &payload).unwrap();
             let t = Instant::now();
-            bob.process(&tag, &m).unwrap();
+            bob.process(&tag, &m, &[]).unwrap();
             t.elapsed().as_secs_f64() * 1e3
         }).collect()), "ms");
         // A member rotating its own leaf, and a receiver applying that commit. bob stays in
@@ -85,7 +85,7 @@ fn main() {
             alice.merge_pending_commit(&tag).unwrap();
             send.push(t.elapsed().as_secs_f64() * 1e3);
             let t = Instant::now();
-            bob.process(&tag, &out.commit).unwrap();
+            bob.process(&tag, &out.commit, &[alice.leaf()]).unwrap();
             recv.push(t.elapsed().as_secs_f64() * 1e3);
         }
         row(format!("MLS update commit, sender, group of {n}"), median(send), "ms");

@@ -210,6 +210,7 @@ final class ConversationRepository
         $sql = 'SELECT c.id, c.kind, c.protocol, c.v3_epochs, c.title, c.created_by, c.origin_host, c.origin_id, c.community_id, c.broadcast, c.current_epoch, c.rotation_required, c.created_at,
                        me.last_read_message_id AS my_last_read, me.joined_epoch AS my_joined_epoch,
                        (SELECT key_source FROM conversation_epochs WHERE conversation_id = c.id AND key_source LIKE ' . "'mls:%'" . ' ORDER BY epoch DESC LIMIT 1) AS mls_source,
+                       (SELECT epoch FROM conversation_epochs WHERE conversation_id = c.id AND key_source LIKE ' . "'mls:%'" . ' ORDER BY epoch DESC LIMIT 1) AS mls_since,
                        EXISTS (SELECT 1 FROM conversation_delivery_keys WHERE conversation_id = c.id AND epoch = c.current_epoch) AS sealed,
                        m.id AS last_id, m.epoch AS last_epoch, m.sender_id AS last_sender_id, m.device_id AS last_device_id, m.sender_address AS last_sender_address, m.version AS last_version, m.counter AS last_counter, m.kind AS last_kind, m.nonce AS last_nonce,
                        m.ciphertext AS last_ciphertext, m.signature AS last_signature, m.sealed_tag AS last_sealed_tag, m.created_at AS last_created_at,
@@ -547,6 +548,33 @@ final class ConversationRepository
         $stmt->execute([$conversationId]);
 
         return array_values(array_map(static fn (array $r) => ['id' => (int) $r['id'], 'user_id' => (int) $r['user_id'], 'device_id' => (string) $r['device_id']], $stmt->fetchAll()));
+    }
+
+    /**
+     * Every local device that has been in the tree, with the epochs it was there for
+     * (from joined_epoch up to, not including, removed_epoch) and what its owner signed
+     * when registering it. Clients check each leaf a commit adds against this and the
+     * transparency log before merging; see public/assets/admission.js.
+     *
+     * @return list<array{user_id: int, device_id: string, mls_signature_public: string, registration_signature: string, joined_epoch: int, removed_epoch: ?int}>
+     */
+    public function deviceLedger(int $conversationId): array
+    {
+        $stmt = $this->pdo->prepare(
+            'SELECT d.user_id, d.device_id, d.mls_signature_public, d.registration_signature, cd.joined_epoch, cd.removed_epoch
+             FROM conversation_devices cd JOIN devices d ON d.id = cd.device_id
+             WHERE cd.conversation_id = ? ORDER BY d.id'
+        );
+        $stmt->execute([$conversationId]);
+
+        return array_values(array_map(static fn (array $r) => [
+            'user_id' => (int) $r['user_id'],
+            'device_id' => (string) $r['device_id'],
+            'mls_signature_public' => base64_encode((string) $r['mls_signature_public']),
+            'registration_signature' => base64_encode((string) $r['registration_signature']),
+            'joined_epoch' => (int) $r['joined_epoch'],
+            'removed_epoch' => $r['removed_epoch'] === null ? null : (int) $r['removed_epoch'],
+        ], $stmt->fetchAll()));
     }
 
     /** @return list<int> MLS conversation ids this device currently sits in */

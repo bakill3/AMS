@@ -11,3 +11,4 @@ cc 21fc78c87ee7f30e39f18ff104305e2a053f5a47bceff7307dbe921252aad680 # shrinks to
 cc 6997512347fc8e414f14597c1a3107573a1d456d1dc060fe5f4f47e2790a1aaa # shrinks to message = [], d = Flip { at: Index(0), mask: 1 }
 cc 5d7f3fb549776b4433a5b4f040debb9f9234268998ed2feff460d4abcf1c564f # shrinks to message = [], d = Truncate { keep: Index(0) }
 cc 9eae86e9857341417827e5c47759be7054330048b8841e010192754096655d1b # shrinks to plaintext = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], d = Flip { at: Index(5083748366770348871), mask: 32 }
+cc 9741623356c51eff0cec6ef0a7920bf87693d8597d7d32cc14775eb3930c5792 # a damaged application message whose flip lands on the epoch

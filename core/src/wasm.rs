@@ -319,9 +319,13 @@ impl MlsClient {
         Ok(self.0.encrypt(group_id, plaintext)?)
     }
 
-    /// Returns an object with kind (message, commit, proposal, own, own-commit), and plaintext and sender when it is a message.
-    pub fn process(&self, group_id: &str, message: &str) -> JsResult<JsValue> {
-        js(&self.0.process(group_id, message)?)
+    /// Returns an object with kind (message, commit, proposal, own, own-commit, refused), plaintext
+    /// and sender when it is a message, and for refused the leaves that were not admitted.
+    /// `admitted` is an array of {identity, signatureKey}: the only leaves a commit may add
+    /// or replace. A commit that would put any other leaf in the tree is not merged.
+    pub fn process(&self, group_id: &str, message: &str, admitted: JsValue) -> JsResult<JsValue> {
+        let admitted: Vec<mls::Leaf> = serde_wasm_bindgen::from_value(admitted).map_err(|e| JsValue::from_str(&format!("admitted leaves: {e}")))?;
+        js(&self.0.process(group_id, message, &admitted)?)
     }
 
     pub fn epoch(&self, group_id: &str) -> JsResult<u64> {

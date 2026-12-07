@@ -56,6 +56,37 @@ fn unb64(s: &str) -> Result<Vec<u8>> {
     base64::prelude::BASE64_STANDARD.decode(s).map_err(|e| Error::Input(format!("base64: {e}")))
 }
 
+/// The message is from an epoch this device holds no keys for: it joined later, or has
+/// deleted them. Failures to decrypt or verify with keys it does hold are not included.
+fn no_keys_for_epoch<E>(e: &ProcessMessageError<E>) -> bool {
+    use openmls::framing::errors::{MessageDecryptionError, SecretTreeError};
+    matches!(
+        e,
+        ProcessMessageError::ValidationError(
+            ValidationError::WrongEpoch
+                | ValidationError::NoPastEpochData
+                | ValidationError::UnableToDecrypt(MessageDecryptionError::SecretTreeError(SecretTreeError::TooDistantInThePast))
+        )
+    )
+}
+
+fn leaf_of(node: &LeafNode) -> Leaf {
+    Leaf {
+        identity: BasicCredential::try_from(node.credential().clone())
+            .map(|c| String::from_utf8_lossy(c.identity()).into_owned())
+            .unwrap_or_default(),
+        signature_key: b64(node.signature_key().as_slice()),
+    }
+}
+
+/// Every leaf a staged commit would add to the tree or put in place of an existing one.
+fn new_leaves(staged: &StagedCommit) -> Vec<Leaf> {
+    let mut out: Vec<Leaf> = staged.add_proposals().map(|p| leaf_of(p.add_proposal().key_package().leaf_node())).collect();
+    out.extend(staged.update_proposals().map(|p| leaf_of(p.update_proposal().leaf_node())));
+    out.extend(staged.update_path_leaf_node().map(leaf_of));
+    out
+}
+
 fn join_config() -> MlsGroupJoinConfig {
     MlsGroupJoinConfig::builder()
         .use_ratchet_tree_extension(true)
@@ -142,12 +173,28 @@ pub struct CommitOut {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Processed {
-    /// "message", "commit", "proposal" or "own" (our own commit echoed back).
+    /// "message", "commit", "proposal", "own" (our own message echoed back),
+    /// "own-commit", or "refused" (a commit that would put a leaf in the tree that the
+    /// caller did not admit; the group is left exactly as it was), "ahead" (from an epoch
+    /// of this group that this device has not reached yet) or "past" (an application
+    /// message from an earlier epoch whose keys this device never had or has deleted). The
+    /// last two change nothing.
     pub kind: String,
     pub sender: Option<String>,
     #[serde(with = "serde_bytes")]
     pub plaintext: Option<Vec<u8>>,
     pub epoch: u64,
+    /// For "refused": the leaves that were not admitted.
+    pub refused: Vec<Leaf>,
+}
+
+/// A leaf that a commit adds to the tree or replaces, as `identity` (the basic
+/// credential) and its Ed25519 signature key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Leaf {
+    pub identity: String,
+    pub signature_key: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -186,6 +233,11 @@ impl MlsClient {
 
     pub fn signature_public_key(&self) -> String {
         b64(self.signer.public())
+    }
+
+    /// This device's own leaf, as other members would see it in the tree.
+    pub fn leaf(&self) -> Leaf {
+        Leaf { identity: String::from_utf8_lossy(&self.identity).into_owned(), signature_key: self.signature_public_key() }
     }
 
     /// A fresh KeyPackage for the server to hand to whoever wants to add us.
@@ -330,11 +382,50 @@ impl MlsClient {
 
     /// Process anything from the group: application messages are decrypted,
     /// commits are merged so the group moves to the next epoch.
-    pub fn process(&self, group_id: &str, message: &str) -> Result<Processed> {
+    ///
+    /// OpenMLS checks that a commit is well formed and that each new leaf is signed by
+    /// its own key, but not that the credential belongs to whoever it names. A member
+    /// could otherwise add a leaf called `alice/<device>` with a key of their own, or a
+    /// leaf for someone who is not in the conversation at all. So every leaf a commit
+    /// adds or replaces (Add and Update proposals, and the committer's path leaf) must
+    /// be in `admitted`, which the caller builds from the transparency log and the
+    /// conversation's members. Otherwise nothing is merged, the group is restored to
+    /// its state before this call (so the same commit can be retried once the caller
+    /// knows more), and the result is "refused".
+    ///
+    /// Proposals sent on their own are not stored: AMS never sends them, and a stored
+    /// Add proposal would be committed by this device's next self-update.
+    pub fn process(&self, group_id: &str, message: &str, admitted: &[Leaf]) -> Result<Processed> {
+        let backup = self.provider.storage().values.read().map_err(|_| Error::Mls("store poisoned".into()))?.clone();
+        let out = self.process_unchecked(group_id, message, admitted);
+        if matches!(&out, Ok(p) if p.kind == "refused") {
+            *self.provider.storage().values.write().map_err(|_| Error::Mls("store poisoned".into()))? = backup;
+        }
+        out
+    }
+
+    fn process_unchecked(&self, group_id: &str, message: &str, admitted: &[Leaf]) -> Result<Processed> {
         let mut group = self.group(group_id)?;
         let msg = MlsMessageIn::tls_deserialize_exact(unb64(message)?).map_err(mls)?;
         let protocol = msg.try_into_protocol_message().map_err(mls)?;
-        let processed = group.process_message(&self.provider, protocol).map_err(mls)?;
+        // The group id and epoch are in the clear in every handshake and application message,
+        // so the caller does not have to map its own epoch numbers onto the group's.
+        let current = group.epoch().as_u64();
+        let at = protocol.epoch().as_u64();
+        let ours = protocol.group_id() == group.group_id();
+        let application = protocol.content_type() == ContentType::Application;
+        let unchanged = |kind: &str| Processed { kind: kind.into(), sender: None, plaintext: None, epoch: current, refused: Vec::new() };
+        if ours && at > current {
+            group.keep(); // not touched
+            return Ok(unchanged("ahead"));
+        }
+        let processed = match group.process_message(&self.provider, protocol) {
+            Ok(p) => p,
+            // Only for application messages: a commit from an old epoch cannot be checked
+            // either, but the caller decides whether it was one it applied.
+            Err(e) if ours && application && at < current && no_keys_for_epoch(&e) => return Ok(unchanged("past")),
+            Err(e) => return Err(mls(e)),
+        };
         let sender = match processed.credential().credential_type() {
             CredentialType::Basic => BasicCredential::try_from(processed.credential().clone())
                 .ok()
@@ -345,13 +436,14 @@ impl MlsClient {
         let (kind, plaintext) = match processed.into_content() {
             ProcessedMessageContent::ApplicationMessage(m) => ("message", Some(m.into_bytes())),
             ProcessedMessageContent::StagedCommitMessage(staged) => {
+                let refused: Vec<Leaf> = new_leaves(&staged).into_iter().filter(|l| !admitted.contains(l)).collect();
+                if !refused.is_empty() {
+                    return Ok(Processed { kind: "refused".into(), sender, plaintext: None, epoch, refused });
+                }
                 group.merge_staged_commit(&self.provider, *staged).map_err(mls)?;
                 ("commit", None)
             }
-            ProcessedMessageContent::ProposalMessage(p) => {
-                group.store_pending_proposal(self.provider.storage(), *p).map_err(mls)?;
-                ("proposal", None)
-            }
+            ProcessedMessageContent::ProposalMessage(_) => ("proposal", None),
             ProcessedMessageContent::ExternalJoinProposalMessage(_) => ("proposal", None),
             ProcessedMessageContent::OwnPrivateMessage => ("own", None),
             // Our own commit, echoed back by the server: merge what we staged earlier.
@@ -361,7 +453,7 @@ impl MlsClient {
             }
         };
         group.keep();
-        Ok(Processed { kind: kind.into(), sender, plaintext, epoch: group.epoch().as_u64().max(epoch) })
+        Ok(Processed { kind: kind.into(), sender, plaintext, epoch: group.epoch().as_u64().max(epoch), refused: Vec::new() })
     }
 
     // The readers below change nothing, so they keep the group cached whatever happens.
@@ -423,5 +515,37 @@ impl MlsClient {
         }
         let signer: SignatureKeyPair = serde_json::from_slice(&snap.signer).map_err(mls)?;
         Ok(MlsClient { provider, identity: snap.identity, signer, groups: Mutex::default() })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Proposals sent on their own are not kept. If they were, Alice's next self-update
+    /// would commit Bob's Add proposal and put a leaf nobody vouched for in the tree.
+    #[test]
+    fn standalone_proposals_are_not_kept() {
+        let alice = MlsClient::new("alice/a").unwrap();
+        let bob = MlsClient::new("bob/b").unwrap();
+        let gid = "g";
+        alice.create_group(gid).unwrap();
+        let add = alice.add_members(gid, &[bob.key_package().unwrap()]).unwrap();
+        alice.merge_pending_commit(gid).unwrap();
+        bob.join_from_welcome(add.welcome.as_deref().unwrap()).unwrap();
+
+        let stranger = MlsClient::new("carol/x").unwrap();
+        let msg = MlsMessageIn::tls_deserialize_exact(unb64(&stranger.key_package().unwrap()).unwrap()).unwrap();
+        let MlsMessageBodyIn::KeyPackage(kp) = msg.extract() else { panic!("not a key package") };
+        let kp = kp.validate(bob.provider.crypto(), ProtocolVersion::Mls10).unwrap();
+        let mut group = bob.group(gid).unwrap();
+        let (proposal, _) = group.propose_add_member(&bob.provider, &bob.signer, &kp).unwrap();
+        let proposal = b64(&proposal.tls_serialize_detached().unwrap());
+
+        assert_eq!(alice.process(gid, &proposal, &[]).unwrap().kind, "proposal");
+        let update = alice.self_update(gid).unwrap();
+        alice.merge_pending_commit(gid).unwrap();
+        assert_eq!(alice.members(gid).unwrap().len(), 2, "the proposal was not committed");
+        assert!(update.welcome.is_none());
     }
 }

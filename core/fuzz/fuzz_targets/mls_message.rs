@@ -21,6 +21,6 @@ thread_local! {
 fuzz_target!(|data: &[u8]| {
     let input = STANDARD.encode(data);
     BOB.with(|bob| {
-        let _ = bob.process("g", &input);
+        let _ = bob.process("g", &input, &[]);
     });
 });

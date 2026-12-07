@@ -416,20 +416,28 @@ export async function commitMembership(c, { add = [], remove = [], removeDevices
 }
 
 /** Bring another device of my own into a group I am in. `row` is its server id. */
-export async function addOwnDevice(c, row) {
-  const reply = await api('/api/mls/key-packages/claim', { method: 'POST', body: { usernames: [device.me] } });
+export const addOwnDevice = (c, row) => addDevices(c, [device.me], [row]);
+
+/**
+ * Add devices of people who are already members: my own new device, or a member's device
+ * that registered when none of their other devices was online to add it (a returning user
+ * on a fresh browser). Only the listed device rows are claimed, and each must pass the same
+ * checks as any claimed package: logged under the named account and bound by its only
+ * identity key. Rows already in the tree are skipped by the caller.
+ */
+export async function addDevices(c, usernames, rows) {
+  const reply = await api('/api/mls/key-packages/claim', { method: 'POST', body: { usernames } });
   const groupId = c.group_id;
-  const candidate = reply.devices.filter((d) => d.id === row && usable(d, client.groupCiphersuite(groupId)));
+  // A device is named by its row id or its device id (a hex string), so the two never collide.
+  const candidate = reply.devices.filter((d) => (rows.includes(d.id) || rows.includes(d.device_id)) && usable(d, client.groupCiphersuite(groupId)));
   if (!candidate.length) throw new Error('That device has no key package for this group\'s ciphersuite yet.');
-  // Only a device logged under my own account and signed by my identity key can pass.
-  const { accepted, rejected } = await verified(reply, candidate, wantedFrom([device.me]));
+  const { accepted, rejected } = await verified(reply, candidate, wantedFrom(usernames));
   if (!accepted.length) throw new Error(`That device was not added: ${rejected[0]?.reason ?? 'its key package could not be verified'}.`);
-  const mine = accepted[0];
-  const { commit, welcome } = client.addMembers(groupId, [mine.key_package]);
+  const { commit, welcome } = client.addMembers(groupId, accepted.map((d) => d.key_package));
   try {
     const result = await api(`/api/mls/conversations/${c.id}/commits`, {
       method: 'POST',
-      body: { device_id: device.device_id, epoch: c.current_epoch, commit, welcome, welcome_to: [row], add_usernames: [], remove_usernames: [] },
+      body: { device_id: device.device_id, epoch: c.current_epoch, commit, welcome, welcome_to: accepted.map((d) => d.id), add_usernames: [], remove_usernames: [] },
     });
     client.mergePendingCommit(groupId);
     persist();
@@ -504,12 +512,15 @@ export function postSealed(c, message, tag) {
  * Feed an incoming MLS envelope through the group. Returns
  *   {kind: 'message', payload} for application data,
  *   {kind: 'commit'|'proposal'|'own'|'own-commit'} for handshake traffic,
+ *   {kind: 'refused', refused} for a commit that would add or replace a leaf not in
+ *     `admitted` (see admission.js); nothing is merged and the group is unchanged,
  *   {kind: 'error', error} when the group rejects it.
  */
-export function process(c, env) {
+export function process(c, env, admitted = []) {
   if (!client || !c.group_id) return { kind: 'error', error: 'no group state' };
   try {
-    const out = client.process(c.group_id, env.ciphertext);
+    const out = client.process(c.group_id, env.ciphertext, admitted);
+    if (out.kind === 'refused') return { kind: 'refused', refused: out.refused ?? [] };
     persist();
     if (out.kind === 'message' && out.plaintext) {
       // Messages from before padding end in the JSON's closing brace, not in 0x80 0x00….

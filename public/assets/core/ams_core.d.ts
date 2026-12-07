@@ -50,9 +50,12 @@ export class MlsClient {
     mergePendingCommit(group_id: string): void;
     constructor(identity: string);
     /**
-     * Returns an object with kind (message, commit, proposal, own, own-commit), and plaintext and sender when it is a message.
+     * Returns an object with kind (message, commit, proposal, own, own-commit, refused), plaintext
+     * and sender when it is a message, and for refused the leaves that were not admitted.
+     * `admitted` is an array of {identity, signatureKey}: the only leaves a commit may add
+     * or replace. A commit that would put any other leaf in the tree is not merged.
      */
-    process(group_id: string, message: string): any;
+    process(group_id: string, message: string, admitted: any): any;
     removeMembers(group_id: string, leaf_indexes: Uint32Array | number[]): any;
     selfUpdate(group_id: string): any;
     signaturePublicKey(): string;
@@ -152,7 +155,7 @@ export interface InitOutput {
     readonly mlsclient_members: (a: number, b: number, c: number) => [number, number, number];
     readonly mlsclient_mergePendingCommit: (a: number, b: number, c: number) => [number, number];
     readonly mlsclient_new: (a: number, b: number) => [number, number, number];
-    readonly mlsclient_process: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
+    readonly mlsclient_process: (a: number, b: number, c: number, d: number, e: number, f: any) => [number, number, number];
     readonly mlsclient_removeMembers: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
     readonly mlsclient_selfUpdate: (a: number, b: number, c: number) => [number, number, number];
     readonly mlsclient_signaturePublicKey: (a: number) => [number, number];
