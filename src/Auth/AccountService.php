@@ -37,8 +37,9 @@ final class AccountService
      */
     public function kdfParams(string $username): array
     {
-        $username = self::normalise($username);
-        $params = $this->users->kdfParams($username);
+        $valid = self::validUsername($username);
+        $username = $valid ?? self::normalise($username);
+        $params = $valid === null ? null : $this->users->kdfParams($valid);
         if ($params !== null) {
             return ['salt' => base64_encode($params['salt']), 'ops' => $params['ops'], 'mem' => $params['mem']];
         }
@@ -57,9 +58,10 @@ final class AccountService
     public function register(array $input): array
     {
         $username = self::normalise((string) ($input['username'] ?? ''));
+        $valid = self::validUsername($username);
         $displayName = trim(preg_replace('/\s+/u', ' ', (string) ($input['display_name'] ?? '')) ?? '');
 
-        if (preg_match('/^[a-z0-9_]{3,24}$/', $username) !== 1) {
+        if ($valid === null) {
             throw new HttpError(422, 'Usernames are 3-24 characters: letters, numbers and underscores.');
         }
         if (mb_strlen($displayName) > 48) {
@@ -98,12 +100,13 @@ final class AccountService
     /** @return array<string, mixed>|null */
     public function login(string $username, string $authKeyB64): ?array
     {
+        $username = self::validUsername($username);
         $authKey = base64_decode($authKeyB64, true);
-        if ($authKey === false || strlen($authKey) !== 32) {
+        if ($username === null || $authKey === false || strlen($authKey) !== 32) {
             return null;
         }
 
-        return $this->users->verify(self::normalise($username), $authKey);
+        return $this->users->verify($username, $authKey);
     }
 
     /**
@@ -186,7 +189,8 @@ final class AccountService
     private function verifiedRecovery(string $username, string $recoveryAuthB64): ?array
     {
         $auth = base64_decode($recoveryAuthB64, true);
-        $row = $this->users->recoveryByUsername(self::normalise($username));
+        $valid = self::validUsername($username);
+        $row = $valid === null ? null : $this->users->recoveryByUsername($valid);
         $expected = $row === null ? hash('sha256', random_bytes(32), true) : $row['auth_hash'];
         $ok = $auth !== false && strlen($auth) === 32 && hash_equals($expected, hash('sha256', $auth, true));
 
@@ -207,6 +211,19 @@ final class AccountService
     public static function normalise(string $username): string
     {
         return strtolower(trim($username));
+    }
+
+    /**
+     * The username as registration would store it, or null when registration could not
+     * have created it. The users table compares names case- and accent-insensitively, so
+     * "ａlice" or "álice" would otherwise find alice; anything that is looked up or
+     * counted under a name goes through here first (internal review 2, finding 6).
+     */
+    public static function validUsername(string $username): ?string
+    {
+        $username = self::normalise($username);
+
+        return preg_match('/^[a-z0-9_]{3,24}$/D', $username) === 1 ? $username : null;
     }
 
     /** @param array<string, mixed> $input */

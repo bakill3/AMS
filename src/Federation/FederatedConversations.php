@@ -605,12 +605,19 @@ final class FederatedConversations
                 $raw = self::deliveryKeyBytes($body['key'] ?? null);
                 $held = in_array($raw, $this->conversations->deliveryKeys($conversationId, $epoch), true);
                 $charge = "dk:h{$host}:{$conversationId}:{$epoch}";
-                if (!$held && $this->limiter !== null && $this->limiter->count($charge) >= 2) {
+                // Reserved before the key is stored, so overlapping forwards cannot exceed two.
+                if (!$held && $this->limiter !== null && !$this->limiter->reserve($charge, 2, DeliveryService::DELIVERY_KEY_WINDOW)) {
                     throw new HttpError(409, 'Your server already registered two delivery keys for this epoch.');
                 }
-                $this->applyDeliveryKey($conversationId, $epoch, $raw);
+                try {
+                    $this->applyDeliveryKey($conversationId, $epoch, $raw);
+                } catch (\Throwable $e) {
+                    if (!$held) {
+                        $this->limiter?->release($charge);
+                    }
+                    throw $e;
+                }
                 if (!$held) {
-                    $this->limiter?->hit($charge, DeliveryService::DELIVERY_KEY_WINDOW);
                     $this->fanOutDeliveryKey($conversationId, $epoch, $raw, $host);
                 }
 

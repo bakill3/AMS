@@ -30,16 +30,16 @@ final class KernelClient
      * @param array<string, mixed> $body
      * @return array{status: int, body: array<string, mixed>}
      */
-    public function call(string $method, string $path, array $body = []): array
+    public function call(string $method, string $path, array $body = [], bool $csrf = true): array
     {
         // A session without a CSRF token is one whose page has not loaded yet; the sign-in
         // page, which a browser shows first, would hand one out.
         $this->session['_csrf'] ??= bin2hex(random_bytes(32));
         $_SESSION = $this->session;
         $server = ['REMOTE_ADDR' => $this->ip, 'HTTP_HOST' => 'localhost', 'CONTENT_TYPE' => 'application/json'];
-        $csrf = $_SESSION['_csrf'] ?? null;
-        if (is_string($csrf)) {
-            $server['HTTP_X_CSRF_TOKEN'] = $csrf;
+        $token = $_SESSION['_csrf'] ?? null;
+        if ($csrf && is_string($token)) {
+            $server['HTTP_X_CSRF_TOKEN'] = $token;
         }
         try {
             $response = $this->app->kernel()->handle(new Request($method, $path, [], [], $server, json_encode($body === [] ? new \stdClass() : $body, JSON_THROW_ON_ERROR)));

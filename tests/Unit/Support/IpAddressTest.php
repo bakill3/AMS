@@ -65,6 +65,17 @@ final class IpAddressTest extends TestCase
         IpAddress::classify('example.org');
     }
 
+    public function testRateKeysGroupIpv6ByNetwork(): void
+    {
+        self::assertSame('2001:db8:1:2::/64', IpAddress::rateKey('2001:db8:1:2::1'));
+        self::assertSame('2001:db8:1:2::/64', IpAddress::rateKey('2001:0db8:0001:0002:ffff:ffff:ffff:ffff'));
+        self::assertNotSame(IpAddress::rateKey('2001:db8:1:2::1'), IpAddress::rateKey('2001:db8:1:3::1'));
+        self::assertSame('203.0.113.7', IpAddress::rateKey('203.0.113.7'), 'IPv4 addresses stay as they are');
+        self::assertSame('203.0.113.7', IpAddress::rateKey('::ffff:203.0.113.7'), 'mapped IPv4 is IPv4');
+        self::assertSame('not-an-ip', IpAddress::rateKey('not-an-ip'), 'anything else is left alone');
+        self::assertSame('2001:db8:1:2::/64', IpAddress::rateKey(IpAddress::rateKey('2001:db8:1:2::9')), 'a key maps to itself');
+    }
+
     public function testCidrMatching(): void
     {
         self::assertTrue(IpAddress::inCidr('10.1.2.3', '10.0.0.0/8'));

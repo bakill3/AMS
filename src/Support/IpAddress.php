@@ -81,6 +81,25 @@ final class IpAddress
         return $packed;
     }
 
+    /**
+     * The key per-address rate limits are charged to. An IPv4 address is its own key; an
+     * IPv6 address is keyed by its /64, the smallest network a host is usually given, so
+     * walking through the addresses of one network does not reset any limit. Anything
+     * that is not an address (including a key this returned) comes back unchanged.
+     */
+    public static function rateKey(string $ip): string
+    {
+        $packed = self::pack($ip);
+        if ($packed === null) {
+            return $ip;
+        }
+        if (strlen($packed) === 4) {
+            return (string) inet_ntop($packed);
+        }
+
+        return inet_ntop(substr($packed, 0, 8) . str_repeat("\0", 8)) . '/64';
+    }
+
     public static function isIpv6(string $ip): bool
     {
         $packed = self::pack($ip);

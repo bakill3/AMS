@@ -299,6 +299,17 @@ final class ConversationRepository
     }
 
     /**
+     * Sealed posts are accepted for the current epoch only, so once the group moves on
+     * the earlier epochs' delivery keys are deleted: a member the commit removed can no
+     * longer make a tag that verifies, nor spend the group's sealed-post limit. A key a
+     * mirror learns late for a past epoch is never consulted and goes at the next advance.
+     */
+    private function dropPastDeliveryKeys(int $conversationId, int $epoch): void
+    {
+        $this->pdo->prepare('DELETE FROM conversation_delivery_keys WHERE conversation_id = ? AND epoch < ?')->execute([$conversationId, $epoch]);
+    }
+
+    /**
      * Add a candidate delivery key for an epoch. True if the epoch now holds the key
      * (it may have already), false if it holds `$max` other keys or does not exist.
      */
@@ -346,6 +357,7 @@ final class ConversationRepository
             }
             $epoch = $expectedEpoch + 1;
             $this->pdo->prepare('UPDATE conversations SET current_epoch = ? WHERE id = ?')->execute([$epoch, $conversationId]);
+            $this->dropPastDeliveryKeys($conversationId, $epoch);
             $this->pdo->prepare('INSERT INTO conversation_epochs (conversation_id, epoch, key_source, created_by) VALUES (?, ?, ?, ?)')
                 ->execute([$conversationId, $epoch, 'mls', 0]);
 
@@ -448,6 +460,7 @@ final class ConversationRepository
             }
             $epoch = $expectedEpoch + 1;
             $this->pdo->prepare('UPDATE conversations SET current_epoch = ? WHERE id = ?')->execute([$epoch, $conversationId]);
+            $this->dropPastDeliveryKeys($conversationId, $epoch);
             $this->pdo->prepare('INSERT INTO conversation_epochs (conversation_id, epoch, key_source, created_by) VALUES (?, ?, ?, ?)')
                 ->execute([$conversationId, $epoch, 'mls:' . $groupId, $actorId]);
             if ($own) {

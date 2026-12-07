@@ -20,6 +20,9 @@ final class SessionBindingTest extends IntegrationTestCase
     /** @var array<string, string> username => auth key (base64), so each password is stretched once */
     private static array $authKeys = [];
 
+    /** @var array<string, array<string, string>> device id => the body that registered it, as the browser keeps it */
+    private static array $bodies = [];
+
     /** @param array{username: string, password: string} $user */
     private function authKey(array $user): string
     {
@@ -64,6 +67,7 @@ final class SessionBindingTest extends IntegrationTestCase
     private function registerDevice(KernelClient $client, array $user, string $label = 'laptop'): string
     {
         $body = self::deviceBody($user, $label);
+        self::$bodies[$body['device_id']] = $body;
         $res = $client->post('/api/devices', $body);
         self::assertSame(201, $res['status'], json_encode($res['body'], JSON_THROW_ON_ERROR));
 
@@ -104,14 +108,129 @@ final class SessionBindingTest extends IntegrationTestCase
         $device = $this->registerDevice($laptop, $alice);
         self::assertSame(303, $laptop->post('/logout')['status']);
 
-        // Signing in again in the same browser restores the device from storage: no new
-        // registration, but the first device call binds the new session to it.
+        // Signing in again in the same browser restores the device from storage and
+        // registers it again (mls.js), which binds the new session to it. Reading its
+        // Welcomes is a GET and binds nothing.
         $this->signIn($alice, $laptop);
+        self::assertSame(201, $laptop->post('/api/devices', self::$bodies[$device])['status']);
         self::assertSame(200, $laptop->get("/api/devices/{$device}/welcomes")['status']);
 
         $phone = $this->signIn($alice);
         self::assertSame(200, $phone->post("/api/devices/{$device}/revoke")['status']);
         self::assertFalse($laptop->signedIn());
+    }
+
+    /**
+     * A conversation with Bob, so Alice's devices can hand each other history.
+     *
+     * @param array{id: int, username: string, sign_secret: string} $alice
+     */
+    private function conversationFor(array $alice, string $aliceDevice): int
+    {
+        $app = $this->appWithDatabase();
+        $bob = $this->makeUser('bob');
+        $bobDevice = bin2hex(random_bytes(16));
+        $mlsPublic = base64_encode(sodium_crypto_sign_publickey(sodium_crypto_sign_keypair()));
+        $signature = base64_encode(sodium_crypto_sign_detached(DeliveryService::bindingMessage($bob['id'], $bobDevice, $mlsPublic), $bob['sign_secret']));
+        $row = $app->mls()->registerDevice($bob['id'], $bobDevice, 'bob', $mlsPublic, $signature)['id'];
+
+        return $app->mls()->create($alice['id'], $aliceDevice, 'group', [$bob['username']], 'Notes', bin2hex(random_bytes(16)), base64_encode(random_bytes(64)), [(string) $row => base64_encode(random_bytes(64))])['conversation']['id'];
+    }
+
+    /** A history blob as a current browser seals it. */
+    private static function syncBlob(): string
+    {
+        return base64_encode(\Deost\Ams\Mls\SealPolicy::HYBRID_HISTORY_HEADER . random_bytes(1400));
+    }
+
+    /**
+     * Taking history blobs deletes them, so it is a POST behind the CSRF check; the GET
+     * that did it could be fired by any page the user visited (review 2, finding 11).
+     */
+    public function testTakingHistoryIsAPostThatAnotherSiteCannotTrigger(): void
+    {
+        $alice = $this->makeUser('alice');
+        $laptop = $this->signIn($alice);
+        $laptopDevice = $this->registerDevice($laptop, $alice, 'laptop');
+        $phone = $this->signIn($alice);
+        $phoneDevice = $this->registerDevice($phone, $alice, 'phone');
+        $phoneRow = (int) $this->appWithDatabase()->devices()->find($alice['id'], $phoneDevice)['id'];
+        $cid = $this->conversationFor($alice, $laptopDevice);
+        $blob = self::syncBlob();
+        self::assertSame(201, $laptop->post("/api/devices/{$laptopDevice}/sync", ['to_device' => $phoneRow, 'conversation_id' => $cid, 'blob' => $blob])['status']);
+
+        self::assertSame(405, $phone->get("/api/devices/{$phoneDevice}/sync")['status'], 'a GET takes nothing');
+        $res = $phone->call('POST', "/api/devices/{$phoneDevice}/sync/take", [], csrf: false);
+        self::assertSame(403, $res['status'], 'no CSRF token, nothing taken');
+
+        $res = $phone->post("/api/devices/{$phoneDevice}/sync/take");
+        self::assertSame(200, $res['status'], json_encode($res['body'], JSON_THROW_ON_ERROR));
+        self::assertSame([$blob], array_column($res['body']['sync'], 'blob'));
+        self::assertSame([], $phone->post("/api/devices/{$phoneDevice}/sync/take")['body']['sync'], 'each blob once');
+    }
+
+    /**
+     * A session acts for the devices it registered or used with a fresh password proof,
+     * not for every device of the account: a stolen cookie must not drain another
+     * device's Welcomes or history, nor rename it by registering it again (review 2,
+     * finding 12).
+     */
+    public function testASessionCannotActForAnotherOfTheAccountsDevices(): void
+    {
+        $alice = $this->makeUser('alice');
+        $laptop = $this->signIn($alice);
+        $laptopDevice = $this->registerDevice($laptop, $alice, 'laptop');
+        $phone = $this->signIn($alice);
+        $phoneDevice = $this->registerDevice($phone, $alice, 'phone');
+        $phoneRow = (int) $this->appWithDatabase()->devices()->find($alice['id'], $phoneDevice)['id'];
+        $cid = $this->conversationFor($alice, $laptopDevice);
+        $blob = self::syncBlob();
+        self::assertSame(201, $laptop->post("/api/devices/{$laptopDevice}/sync", ['to_device' => $phoneRow, 'conversation_id' => $cid, 'blob' => $blob])['status']);
+        $thief = $laptop->copy();
+        $this->ageAuthentication($thief);
+
+        $res = $thief->post("/api/devices/{$phoneDevice}/welcomes/{$cid}/ack");
+        self::assertSame(403, $res['status'], 'acking the phone\'s Welcome');
+        self::assertTrue($res['body']['reauth'] ?? false, 'the owner can unlock it with the password');
+        self::assertSame(403, $thief->post("/api/devices/{$phoneDevice}/sync/take")['status'], 'taking the phone\'s history');
+
+        // Registering the phone again (its binding signature is public) neither renames it
+        // nor ties the session to it.
+        self::assertSame(201, $thief->post('/api/devices', ['label' => 'Your bank'] + self::$bodies[$phoneDevice])['status']);
+        self::assertSame('phone', $this->appWithDatabase()->devices()->find($alice['id'], $phoneDevice)['label']);
+        self::assertSame(403, $thief->post("/api/devices/{$phoneDevice}/sync/take")['status'], 'still not the phone\'s session');
+
+        // Using it in a request does not tie the session to it either.
+        $thief->post("/api/mls/conversations/{$cid}/messages", ['device_id' => $phoneDevice, 'epoch' => 1, 'message' => base64_encode(random_bytes(64))]);
+        self::assertSame(403, $thief->post("/api/devices/{$phoneDevice}/welcomes/{$cid}/ack")['status']);
+
+        // Its own device is fine, however old the password proof.
+        self::assertSame(200, $thief->post("/api/devices/{$laptopDevice}/welcomes/{$cid}/ack")['status']);
+        self::assertSame(200, $thief->post("/api/devices/{$laptopDevice}/sync/take")['status']);
+
+        // The phone's own session takes its history.
+        $res = $phone->post("/api/devices/{$phoneDevice}/sync/take");
+        self::assertSame([$blob], array_column($res['body']['sync'], 'blob'));
+        self::assertSame(200, $phone->post("/api/devices/{$phoneDevice}/welcomes/{$cid}/ack")['status']);
+
+        // With the password just proved, re-registering may rename the device.
+        self::assertSame(201, $phone->post('/api/devices', ['label' => 'work phone'] + self::$bodies[$phoneDevice])['status']);
+        self::assertSame('work phone', $this->appWithDatabase()->devices()->find($alice['id'], $phoneDevice)['label']);
+    }
+
+    /** Signing in again on a browser that keeps its device: the browser registers it again and goes on as before. */
+    public function testAReturningBrowserActsForItsRestoredDevice(): void
+    {
+        $alice = $this->makeUser('alice');
+        $laptop = $this->signIn($alice);
+        $device = $this->registerDevice($laptop, $alice);
+        self::assertSame(303, $laptop->post('/logout')['status']);
+
+        $this->signIn($alice, $laptop);
+        self::assertSame(201, $laptop->post('/api/devices', self::$bodies[$device])['status']);
+        $this->ageAuthentication($laptop);
+        self::assertSame(200, $laptop->post("/api/devices/{$device}/sync/take")['status']);
+        self::assertSame(200, $laptop->post("/api/devices/{$device}/welcomes/1/ack")['status']);
     }
 
     public function testASessionCannotBindToAnotherAccountsDevice(): void

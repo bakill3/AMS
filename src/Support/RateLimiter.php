@@ -36,6 +36,31 @@ final class RateLimiter
         return $hits;
     }
 
+    /**
+     * Take one of `$max` slots under a key. The increment comes first, so concurrent
+     * callers cannot all see the same free slot; one that finds them taken gives its
+     * increment back and gets false.
+     */
+    public function reserve(string $key, int $max, int $windowSeconds): bool
+    {
+        if ($this->hit($key, $windowSeconds) <= $max) {
+            return true;
+        }
+        $this->release($key);
+
+        return false;
+    }
+
+    /** Give back one slot taken with reserve() or hit(), if the window has not ended. */
+    public function release(string $key): void
+    {
+        $this->redis->eval(
+            "if redis.call('exists', KEYS[1]) == 1 then return redis.call('decr', KEYS[1]) end return 0",
+            ['ams:rl:' . $key],
+            1,
+        );
+    }
+
     public function clear(string $key): void
     {
         $this->redis->del('ams:rl:' . $key);

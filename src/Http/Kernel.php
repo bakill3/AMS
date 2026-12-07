@@ -115,7 +115,7 @@ final class Kernel
             ->get('/api/devices/{device}/welcomes', [MlsController::class, 'welcomes'], $auth)
             ->post('/api/devices/{device}/welcomes/{id}/ack', [MlsController::class, 'ackWelcome'], $auth)
             ->post('/api/devices/{device}/sync', [MlsController::class, 'pushSync'], $auth)
-            ->get('/api/devices/{device}/sync', [MlsController::class, 'pullSync'], $auth)
+            ->post('/api/devices/{device}/sync/take', [MlsController::class, 'pullSync'], $auth)
             ->post('/api/mls/key-packages/claim', [MlsController::class, 'claimKeyPackages'], $auth)
             ->post('/api/mls/conversations', [MlsController::class, 'create'], $auth)
             ->post('/api/mls/conversations/{id}/commits', [MlsController::class, 'commit'], $auth)

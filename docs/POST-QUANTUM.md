@@ -181,7 +181,7 @@ older client. The rules:
 - `CLASSICAL_SEALS` (server, default `allow`, the V3_CONVERSATIONS pattern,
   `src/Mls/SealPolicy.php`): `refuse` makes `POST .../sync` reject (422) any history
   blob without the hybrid history header, drops queued classical blobs at fetch
-  instead of handing them out, and tells the browser in the `GET .../sync` reply.
+  instead of handing them out, and tells the browser in the `POST .../sync/take` reply.
   Once a browser has seen `refuse` it keeps refusing classical blobs even if the
   server later says `allow` (the way it never accepts an older ciphersuite policy).
 

@@ -584,18 +584,29 @@ final class DeliveryService
         }
         $held = in_array($raw, $this->conversations->deliveryKeys($conversationId, $epoch), true);
         $charge = "dk:u{$userId}:{$conversationId}:{$epoch}";
-        if (!$held && $this->limiter !== null && $this->limiter->count($charge) >= 1) {
+        // The slot is taken before the key is stored, so overlapping requests from one
+        // account cannot each pass the check and fill the epoch.
+        if (!$held && $this->limiter !== null && !$this->limiter->reserve($charge, 1, self::DELIVERY_KEY_WINDOW)) {
+            if (in_array($raw, $this->conversations->deliveryKeys($conversationId, $epoch), true)) {
+                return ['epoch' => $epoch, 'sealed' => true];
+            }
             throw new HttpError(409, 'You already registered a different delivery key for this epoch.');
         }
-        if (!$held && $conversation['origin_host'] !== null && $this->federated !== null) {
-            // The origin checks sealed posts too, so it has to hold the key first.
-            $this->federated->forward($conversation, ['kind' => 'delivery-key', 'epoch' => $epoch, 'key' => $key]);
-        }
-        if (!$this->conversations->addDeliveryKey($conversationId, $epoch, $raw, self::MAX_DELIVERY_KEYS)) {
-            throw new HttpError(409, 'This epoch already holds as many delivery keys as it can.');
+        try {
+            if (!$held && $conversation['origin_host'] !== null && $this->federated !== null) {
+                // The origin checks sealed posts too, so it has to hold the key first.
+                $this->federated->forward($conversation, ['kind' => 'delivery-key', 'epoch' => $epoch, 'key' => $key]);
+            }
+            if (!$this->conversations->addDeliveryKey($conversationId, $epoch, $raw, self::MAX_DELIVERY_KEYS)) {
+                throw new HttpError(409, 'This epoch already holds as many delivery keys as it can.');
+            }
+        } catch (\Throwable $e) {
+            if (!$held) {
+                $this->limiter?->release($charge);
+            }
+            throw $e;
         }
         if (!$held) {
-            $this->limiter?->hit($charge, self::DELIVERY_KEY_WINDOW);
             if ($conversation['origin_host'] === null && $this->federated !== null) {
                 $this->federated->fanOutDeliveryKey($conversationId, $epoch, $raw);
                 $this->federated->flush();
@@ -611,8 +622,10 @@ final class DeliveryService
      * only a member of this epoch can produce it, and the same blob cannot be posted
      * twice. Recipients learn the sender from the MLS credential inside the blob.
      *
-     * `$admit` runs once the tag has verified and before anything is stored, so a
-     * per-group limit there is spent only by members, never by forged posts.
+     * Only the current epoch's keys are consulted. `$admit` runs last, once the post
+     * would be stored (tag valid, current epoch, no rotation pending, not a replay), so
+     * a per-group limit there is spent only by members of the current epoch, never by
+     * forged posts or by a removed member replaying under an old key.
      *
      * @param (\Closure(): void)|null $admit
      * @return array<string, mixed> the stored envelope
@@ -620,26 +633,39 @@ final class DeliveryService
     public function sendSealed(int $conversationId, int $epoch, string $message, string $tag, ?\Closure $admit = null): array
     {
         $conversation = $this->conversations->find($conversationId);
-        $keys = $this->conversations->deliveryKeys($conversationId, $epoch);
-        // One answer for "no such group", "not MLS" and "no key yet": a stranger learns nothing.
-        if ($conversation === null || ($conversation['protocol'] ?? 'v3') !== 'mls' || $keys === []) {
+        if ($conversation === null || ($conversation['protocol'] ?? 'v3') !== 'mls') {
+            throw new HttpError(404, 'Conversation not found.');
+        }
+
+        $current = (int) $conversation['current_epoch'];
+        // A sender behind the group is told to catch up whatever its tag, so an honest
+        // client retries once it has processed the commit. Past epochs' keys are deleted
+        // when the group moves on and are never checked here. That this id is an MLS
+        // group was already visible to anyone from the 403/404 split below.
+        if ($epoch < $current) {
+            throw new HttpError(409, 'The group moved to a new epoch. Process pending commits and try again.');
+        }
+        $keys = $epoch === $current ? $this->conversations->deliveryKeys($conversationId, $current) : [];
+        // One answer for "no such group", "not MLS", "no key yet" and "an epoch the group
+        // has not reached".
+        if ($keys === []) {
             throw new HttpError(404, 'Conversation not found.');
         }
         $rawTag = base64_decode($tag, true);
         if ($rawTag === false || !self::tagVerifies($rawTag, self::sealedMessage($conversationId, $epoch, $message), $keys)) {
             throw new HttpError(403, 'The delivery tag does not match this group and epoch.');
         }
-        if ($admit !== null) {
-            $admit();
-        }
-        if ($epoch !== (int) $conversation['current_epoch']) {
-            throw new HttpError(409, 'The group moved to a new epoch. Process pending commits and try again.');
-        }
         if ((int) $conversation['rotation_required'] === 1) {
             throw new HttpError(409, 'A revoked or departed device is still in the group: remove it with a commit before sending.');
         }
-
         $blob = self::blob($message, 'message');
+        if ($this->messages->hasSealedTag($conversationId, $rawTag)) {
+            throw new HttpError(409, 'That message was already delivered.');
+        }
+        if ($admit !== null) {
+            $admit();
+        }
+
         try {
             if ($conversation['origin_host'] !== null && $this->federated !== null) {
                 // The tag was checked here with the key the whole group agreed on. The

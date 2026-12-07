@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Deost\Ams\Tests\Integration;
 
 use Deost\Ams\App;
+use Deost\Ams\Http\HttpError;
 use Deost\Ams\Mls\DeliveryService;
 use Deost\Ams\Mls\SealPolicy;
 
@@ -212,6 +213,108 @@ final class MlsDeliveryTest extends IntegrationTestCase
         $this->assertHttpError(404, fn () => $app->mls()->sendSealed($cid, 2, $other, $tag($cid, 2, $other)), 'no key for the new epoch yet');
     }
 
+    /**
+     * The per-group limit is charged only for a post the group would store. A removed
+     * member keeps the old epoch's delivery key and could replay or post under it; none
+     * of that may use up the allowance of the members who are still there.
+     */
+    public function testSealedPostsTheServerWouldRefuseAreNotCharged(): void
+    {
+        $app = $this->appWithDatabase();
+        $alice = $this->makeUser('alice');
+        $bob = $this->makeUser('bob');
+        $carol = $this->makeUser('carol');
+        $aDev = $this->addDevice($alice);
+        $bDev = $this->addDevice($bob);
+        $cDev = $this->addDevice($carol);
+        $cid = $app->mls()->create($alice['id'], $aDev['device_id'], 'group', [$bob['username']], 'Limits', bin2hex(random_bytes(16)), self::blob(), [(string) $bDev['row'] => self::blob(200)])['conversation']['id'];
+        $old = random_bytes(32);
+        $app->mls()->registerDeliveryKey($bob['id'], $cid, 1, base64_encode($old));
+        $tag = static fn (string $key, int $e, string $m) => base64_encode(sodium_crypto_auth(DeliveryService::sealedMessage($cid, $e, $m), $key));
+        $charged = 0;
+        $admit = static function () use (&$charged): void { $charged++; };
+
+        $blob = self::blob();
+        $app->mls()->sendSealed($cid, 1, $blob, $tag($old, 1, $blob), $admit);
+        self::assertSame(1, $charged);
+        $this->assertHttpError(409, fn () => $app->mls()->sendSealed($cid, 1, $blob, $tag($old, 1, $blob), $admit), 'a replay');
+        self::assertSame(1, $charged, 'a replay is refused before the limit');
+
+        $app->pdo()->prepare('UPDATE conversations SET rotation_required = 1 WHERE id = ?')->execute([$cid]);
+        $fresh = self::blob();
+        $this->assertHttpError(409, fn () => $app->mls()->sendSealed($cid, 1, $fresh, $tag($old, 1, $fresh), $admit), 'rotation needed');
+        self::assertSame(1, $charged, 'a group that must rotate first is refused before the limit');
+        $app->pdo()->prepare('UPDATE conversations SET rotation_required = 0 WHERE id = ?')->execute([$cid]);
+
+        // Bob is removed in the next epoch. The key he still holds is gone from the server.
+        $app->mls()->commit($alice['id'], $aDev['device_id'], $cid, 1, self::blob(), [(string) $cDev['row'] => self::blob()], [$carol['username']], [$bob['username']]);
+        self::assertSame([], $app->conversations()->deliveryKeys($cid, 1), 'past epochs keep no delivery keys');
+        $new = random_bytes(32);
+        $app->mls()->registerDeliveryKey($alice['id'], $cid, 2, base64_encode($new));
+
+        $stale = self::blob();
+        $this->assertHttpError(409, fn () => $app->mls()->sendSealed($cid, 1, $stale, $tag($old, 1, $stale), $admit), 'the old epoch');
+        $this->assertHttpError(403, fn () => $app->mls()->sendSealed($cid, 2, $stale, $tag($old, 2, $stale), $admit), 'the old key for the new epoch');
+        // Even a past epoch's key that is still stored (copied back by a migration) is never consulted.
+        $app->conversations()->addDeliveryKey($cid, 1, $old, DeliveryService::MAX_DELIVERY_KEYS);
+        $this->assertHttpError(409, fn () => $app->mls()->sendSealed($cid, 1, $stale, $tag($old, 1, $stale), $admit), 'the old epoch, key present');
+        self::assertSame(1, $charged, 'nothing from the removed member reached the limit');
+
+        $app->mls()->sendSealed($cid, 2, $stale, $tag($new, 2, $stale), $admit);
+        self::assertSame(2, $charged, 'the remaining members still post');
+    }
+
+    /**
+     * One account may add one delivery key per epoch, also when its requests overlap.
+     * The overlap is made deterministic: while the first registration is inside its
+     * INSERT, three more from the same account run to completion, as concurrent
+     * requests from several sessions would.
+     */
+    public function testOverlappingRegistrationsFromOneAccountTakeOneSlot(): void
+    {
+        $app = $this->appWithDatabase();
+        $alice = $this->makeUser('alice');
+        $mallory = $this->makeUser('mallory');
+        $aDev = $this->addDevice($alice);
+        $bob = $this->makeUser('bob');
+        $mDev = $this->addDevice($mallory);
+        $bDev = $this->addDevice($bob);
+        $cid = $app->mls()->create($alice['id'], $aDev['device_id'], 'group', [$mallory['username'], $bob['username']], 'Race', bin2hex(random_bytes(16)), self::blob(), [(string) $mDev['row'] => self::blob(200), (string) $bDev['row'] => self::blob(200)])['conversation']['id'];
+        $svc = new DeliveryService($app->devices(), $app->users(), $app->conversations(), $app->messages(), $app->transparency(), $app->events(), $app->chat(), limiter: $app->rateLimiter());
+
+        $pending = [random_bytes(32), random_bytes(32), random_bytes(32)];
+        $outcomes = [];
+        InsertHookStatement::$onInsert = static function () use (&$pending, &$outcomes, $svc, $mallory, $cid): void {
+            while (($next = array_shift($pending)) !== null) {
+                try {
+                    $svc->registerDeliveryKey($mallory['id'], $cid, 1, base64_encode($next));
+                    $outcomes[] = 'accepted';
+                } catch (HttpError $e) {
+                    $outcomes[] = $e->status;
+                }
+            }
+        };
+        $app->pdo()->setAttribute(\PDO::ATTR_STATEMENT_CLASS, [InsertHookStatement::class]);
+        try {
+            $svc->registerDeliveryKey($mallory['id'], $cid, 1, base64_encode(random_bytes(32)));
+        } finally {
+            $app->pdo()->setAttribute(\PDO::ATTR_STATEMENT_CLASS, [\PDOStatement::class]);
+            InsertHookStatement::$onInsert = null;
+        }
+
+        self::assertSame([409, 409, 409], $outcomes, 'the overlapping registrations are refused');
+        self::assertCount(1, $app->conversations()->deliveryKeys($cid, 1));
+        $key = random_bytes(32);
+        self::assertTrue($svc->registerDeliveryKey($alice['id'], $cid, 1, base64_encode($key))['sealed'], 'room is left for the real key');
+        // A registration that fails gives its slot back.
+        for ($i = count($app->conversations()->deliveryKeys($cid, 1)); $i < DeliveryService::MAX_DELIVERY_KEYS; $i++) {
+            $app->conversations()->addDeliveryKey($cid, 1, random_bytes(32), DeliveryService::MAX_DELIVERY_KEYS);
+        }
+        $this->assertHttpError(409, fn () => $svc->registerDeliveryKey($bob['id'], $cid, 1, base64_encode(random_bytes(32))), 'the epoch is full');
+        self::assertTrue($svc->registerDeliveryKey($bob['id'], $cid, 1, base64_encode($key))['sealed'], 'the key already held still registers');
+        self::assertSame(0, $app->rateLimiter()->count("dk:u{$bob['id']}:{$cid}:1"), 'neither cost bob his one new key');
+    }
+
     public function testOneMembersBogusDeliveryKeyDoesNotBlockTheOthers(): void
     {
         $app = $this->appWithDatabase();
@@ -303,5 +406,26 @@ final class MlsDeliveryTest extends IntegrationTestCase
         self::assertSame([$hybrid], array_column($refuse->pullSync($alice['id'], $phone['device_id']), 'blob'));
         self::assertSame([], $allow->pullSync($alice['id'], $phone['device_id']), 'each blob is handed out or dropped once');
         self::assertSame(SealPolicy::Refuse, $refuse->sealPolicy());
+    }
+}
+
+/** Runs a hook after each INSERT of a delivery key, to interleave requests deterministically. */
+final class InsertHookStatement extends \PDOStatement
+{
+    /** @var (\Closure(): void)|null */
+    public static ?\Closure $onInsert = null;
+
+    protected function __construct()
+    {
+    }
+
+    public function execute(?array $params = null): bool
+    {
+        $ok = parent::execute($params);
+        if (self::$onInsert !== null && str_starts_with($this->queryString, 'INSERT INTO conversation_delivery_keys')) {
+            (self::$onInsert)();
+        }
+
+        return $ok;
     }
 }

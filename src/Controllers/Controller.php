@@ -27,10 +27,16 @@ abstract class Controller
     protected function requireRecentAuth(): void
     {
         $this->userId();
-        $token = Auth::token();
-        if ($token === null || !$this->app->sessions()->recentlyAuthenticated($token)) {
+        if (!$this->recentlyAuthenticated()) {
             throw HttpError::reauthRequired();
         }
+    }
+
+    protected function recentlyAuthenticated(): bool
+    {
+        $token = Auth::token();
+
+        return $token !== null && $this->app->sessions()->recentlyAuthenticated($token);
     }
 
     /** @param array<string, string> $params */

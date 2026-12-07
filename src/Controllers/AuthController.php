@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Deost\Ams\Controllers;
 
+use Deost\Ams\Auth\AccountService;
 use Deost\Ams\Http\Auth;
 use Deost\Ams\Http\Csrf;
 use Deost\Ams\Http\HttpError;
@@ -36,7 +37,7 @@ final class AuthController extends Controller
     /** Prove the recovery code; get the identity wrapped under the recovery key. */
     public function recoverStart(Request $request): Response
     {
-        $this->throttle('recover:' . $request->ip(), 10, 300, 'Too many attempts. Take a breath and try again in a few minutes.');
+        $this->throttle('recover:' . $request->rateKey(), 10, 300, 'Too many attempts. Take a breath and try again in a few minutes.');
         $wrapped = $this->app->accounts()->startRecovery($request->string('username'), $request->string('recovery_auth'));
         if ($wrapped === null) {
             throw new HttpError(422, "That username and recovery code don't match.");
@@ -48,7 +49,7 @@ final class AuthController extends Controller
     /** Replace the password-derived credentials and sign in. */
     public function recoverFinish(Request $request): Response
     {
-        $this->throttle('recover:' . $request->ip(), 10, 300, 'Too many attempts. Take a breath and try again in a few minutes.');
+        $this->throttle('recover:' . $request->rateKey(), 10, 300, 'Too many attempts. Take a breath and try again in a few minutes.');
         $user = $this->app->accounts()->finishRecovery($request->string('username'), $request->string('recovery_auth'), $request->all());
         if ($user === null) {
             throw new HttpError(422, "That username and recovery code don't match.");
@@ -63,23 +64,26 @@ final class AuthController extends Controller
 
     public function params(Request $request): Response
     {
-        $this->throttle('params:' . $request->ip(), 60, 300);
+        $this->throttle('params:' . $request->rateKey(), 60, 300);
 
         return Response::json($this->app->accounts()->kdfParams((string) $request->query('username', '')));
     }
 
     public function login(Request $request): Response
     {
-        $username = $request->string('username');
+        // A name registration could not have created gets the wrong-password answer
+        // before it is looked up or counted.
+        $username = AccountService::validUsername($request->string('username'))
+            ?? throw new HttpError(422, "That username and password don't match.");
         $throttle = $this->app->loginThrottle();
-        $throttle->check($username, $request->ip());
+        $throttle->check($username, $request->rateKey());
 
         $user = $this->app->accounts()->login($username, $request->string('auth_key'));
         if ($user === null) {
-            $throttle->failed($username, $request->ip());
+            $throttle->failed($username, $request->rateKey());
             throw new HttpError(422, "That username and password don't match.");
         }
-        $throttle->succeeded($username, $request->ip());
+        $throttle->succeeded($username, $request->rateKey());
 
         Auth::login($this->app->sessions(), $user['id']);
 
@@ -88,7 +92,7 @@ final class AuthController extends Controller
 
     public function register(Request $request): Response
     {
-        $this->throttle('register:' . $request->ip(), 20, 3600, 'Too many new accounts from your network. Try again later.');
+        $this->throttle('register:' . $request->rateKey(), 20, 3600, 'Too many new accounts from your network. Try again later.');
 
         $user = $this->app->accounts()->register($request->all());
         Auth::login($this->app->sessions(), $user['id']);
@@ -105,14 +109,14 @@ final class AuthController extends Controller
 
     public function passkeyLoginOptions(Request $request): Response
     {
-        $this->throttle('passkey:' . $request->ip(), 30, 300);
+        $this->throttle('passkey:' . $request->rateKey(), 30, 300);
 
         return Response::json(['options' => $this->app->passkeys($request->host())->loginOptions()]);
     }
 
     public function passkeyLogin(Request $request): Response
     {
-        $this->throttle('passkey-login:' . $request->ip(), 20, 300);
+        $this->throttle('passkey-login:' . $request->rateKey(), 20, 300);
 
         $result = $this->app->passkeys($request->host())->login($request->all());
         Auth::login($this->app->sessions(), $result['user']['id']);
@@ -137,19 +141,19 @@ final class AuthController extends Controller
         $token = Auth::token() ?? throw new HttpError(401, 'You are not signed in.');
 
         if ($request->input('credential_id') !== null) {
-            $this->throttle('passkey-login:' . $request->ip(), 20, 300);
+            $this->throttle('passkey-login:' . $request->rateKey(), 20, 300);
             $result = $this->app->passkeys($request->host())->login($request->all());
             if ($result['user']['id'] !== $userId) {
                 throw new HttpError(422, 'That passkey belongs to another account.');
             }
         } else {
             $throttle = $this->app->loginThrottle();
-            $throttle->check($user['username'], $request->ip());
+            $throttle->check($user['username'], $request->rateKey());
             if ($this->app->accounts()->login($user['username'], $request->string('auth_key')) === null) {
-                $throttle->failed($user['username'], $request->ip());
+                $throttle->failed($user['username'], $request->rateKey());
                 throw new HttpError(422, "That password doesn't match.");
             }
-            $throttle->succeeded($user['username'], $request->ip());
+            $throttle->succeeded($user['username'], $request->rateKey());
         }
 
         $this->app->sessions()->authenticated($token);

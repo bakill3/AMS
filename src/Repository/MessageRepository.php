@@ -59,6 +59,15 @@ final class MessageRepository
         return $this->find((int) $this->pdo->lastInsertId()) ?? throw new \RuntimeException('Message vanished after insert.');
     }
 
+    /** Whether a sealed post with this tag is already stored, so a replay can be refused before it is charged. */
+    public function hasSealedTag(int $conversationId, string $tag): bool
+    {
+        $stmt = $this->pdo->prepare('SELECT 1 FROM messages WHERE conversation_id = ? AND sealed_tag = ?');
+        $stmt->execute([$conversationId, $tag]);
+
+        return $stmt->fetchColumn() !== false;
+    }
+
     /**
      * Store an MLS row that arrived from another server, or that a local member sent
      * into a conversation hosted elsewhere. `originMessageId` is the id the hosting server

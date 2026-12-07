@@ -97,6 +97,13 @@ final class ClientAddressTest extends TestCase
         self::assertSame('2001:db8::5', self::request(['REMOTE_ADDR' => '::1', 'HTTP_X_FORWARDED_FOR' => '2001:db8::5'])->ip());
     }
 
+    public function testRateLimitsAreChargedToTheClientsIpv6Network(): void
+    {
+        self::trust('fd00::/8');
+        self::assertSame('2001:db8:0:5::/64', self::request(['REMOTE_ADDR' => 'fd12::1', 'HTTP_X_FORWARDED_FOR' => '2001:db8:0:5:a:b:c:d'])->rateKey());
+        self::assertSame('203.0.113.7', self::request(['REMOTE_ADDR' => '203.0.113.7'])->rateKey());
+    }
+
     public function testMalformedProxyEntriesAreIgnored(): void
     {
         self::trust('nonsense, 10.0.0.0/99, 10.0.0.0/8');

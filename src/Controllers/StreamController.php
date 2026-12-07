@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Deost\Ams\Controllers;
 
+use Deost\Ams\Http\Auth;
 use Deost\Ams\Http\Request;
 use Deost\Ams\Http\Response;
 use Deost\Ams\Http\Session;
@@ -23,11 +24,12 @@ final class StreamController extends Controller
     public function stream(Request $request): Response
     {
         $userId = $this->userId();
+        $token = (string) Auth::token();
         Session::close();
 
         $lastEventId = $request->header('Last-Event-ID') ?? $request->query('last_event_id');
 
-        return new StreamedResponse(function () use ($userId, $lastEventId): void {
+        return new StreamedResponse(function () use ($userId, $token, $lastEventId): void {
             @ini_set('zlib.output_compression', '0');
             while (ob_get_level() > 0) {
                 ob_end_flush();
@@ -36,6 +38,7 @@ final class StreamController extends Controller
             set_time_limit(0);
 
             $events = $this->app->events();
+            $sessions = $this->app->sessions();
             $presence = $this->app->presence();
             $cursor = $lastEventId !== null && EventBus::isValidId($lastEventId) ? $lastEventId : $events->latestId($userId);
 
@@ -50,7 +53,10 @@ final class StreamController extends Controller
             }
 
             $deadline = microtime(true) + Env::int('STREAM_SECONDS', 25);
-            while (($remaining = $deadline - microtime(true)) > 0 && connection_aborted() === 0) {
+            // Each heartbeat (at most 5 s apart) checks the session is still live, as the
+            // async server does: one ended elsewhere stops getting events then, not at the
+            // end of the connection.
+            while (($remaining = $deadline - microtime(true)) > 0 && connection_aborted() === 0 && $sessions->isLive($token, $userId)) {
                 foreach ($events->read($userId, $cursor, max(1, min(5000, (int) ($remaining * 1000)))) as $event) {
                     $cursor = $event['id'];
                     echo "id: {$event['id']}\nevent: {$event['type']}\ndata: "

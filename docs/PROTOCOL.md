@@ -579,7 +579,9 @@ purpose byte (1 history, 2 backup) and the version are in `info`, so a blob cann
 reused as the other kind or relabelled.
 
 A seal alone does not say who made it, so the JSON is signed the way backups are. The
-server routes the blob and deletes it once the recipient fetches it; it cannot open it.
+server routes the blob and deletes it once the recipient takes it (`POST
+/api/devices/{device}/sync/take`, from a session acting for that device); it cannot
+open it.
 The receiving device opens it and applies it only if the signature verifies under the
 account's own signing key (the key the transparency audit compares with the log), `to`
 names this device, and `conversation_id` and `from.row` match what the server says it
@@ -687,11 +689,14 @@ The first member to send in an epoch registers the key through
 Every member derives the same bytes, but the server cannot tell them from a wrong value,
 so an epoch holds up to four candidate keys: each account may add one new candidate
 per epoch and each peer server two, and registering a key already held is free. A
-sealed post carries `epoch`, `message` and `tag`; the server recomputes the tag under
-each candidate and refuses a post that matches none (403), an epoch other than the
-current one (409) or an epoch with no key yet (404). The tag is unique per
-conversation, so the same blob cannot be delivered twice. Rate limits for the sealed
-endpoint are per group and per address, since there is no account to charge.
+sealed post carries `epoch`, `message` and `tag`. A post for an earlier epoch is refused
+with 409 whatever its tag; otherwise the server recomputes the tag under each candidate
+of the current epoch and refuses a post that matches none (403), or a later epoch or one
+with no key yet (404). When the group moves to a new epoch the earlier epochs' keys are
+deleted. The tag is unique per conversation, so the same blob cannot be delivered twice
+(409). Rate limits for the sealed endpoint are per address before anything
+is checked, and per group only once the post would be stored, so a removed member
+replaying old posts cannot spend the group's limit.
 
 A sealed post refused with 403 is first retried once after registering the client's
 own key, in case another member registered a wrong one first.

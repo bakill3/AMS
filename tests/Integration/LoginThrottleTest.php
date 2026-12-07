@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Deost\Ams\Tests\Integration;
 
 use Deost\Ams\Auth\LoginThrottle;
+use Deost\Ams\Crypto\Protocol;
 
 /**
  * Sign-in throttling counts wrong passwords, not sign-ins. Each test uses its own
@@ -88,6 +89,50 @@ final class LoginThrottleTest extends IntegrationTestCase
             $this->throttle()->failed($name, self::ip());
         }
         $this->assertHttpError(429, fn () => $this->throttle()->check($name, self::ip()));
+    }
+
+    /**
+     * One IPv6 network is one address: a host given a /64 must not get a fresh bucket for
+     * every address in it (review 2, finding 6).
+     */
+    public function testAddressesInOneIpv6NetworkShareTheirLimits(): void
+    {
+        $net = sprintf('2001:db8:%x:%x:', random_int(1, 0xffff), random_int(1, 0xffff));
+        for ($i = 0; $i < LoginThrottle::FAILURES_PER_IP; $i++) {
+            $this->throttle()->failed(self::account(), $net . sprintf('%x::%x', $i + 1, random_int(1, 0xffff)));
+        }
+        $this->assertHttpError(429, fn () => $this->throttle()->check(self::account(), $net . 'ffff::1'), 'another address in the same /64');
+        $this->throttle()->check(self::account(), sprintf('2001:db8:%x:%x::1', random_int(1, 0xffff), random_int(1, 0xffff)));
+
+        $name = self::account();
+        $net = sprintf('2001:db8:%x:%x:', random_int(1, 0xffff), random_int(1, 0xffff));
+        for ($i = 0; $i < LoginThrottle::FAILURES_PER_ACCOUNT_AND_IP; $i++) {
+            $this->throttle()->failed($name, $net . sprintf('%x::1', $i + 1));
+        }
+        $this->assertHttpError(429, fn () => $this->throttle()->check($name, $net . 'abcd::1'));
+    }
+
+    /**
+     * Sign-in matches usernames under a case- and accent-insensitive collation, so
+     * "ａlice" or "álice" found alice while the throttle counted them as other accounts.
+     * Only names registration could have created are looked up (review 2, finding 6).
+     */
+    public function testUsernamesRegistrationCouldNotCreateAreNeverLookedUp(): void
+    {
+        $app = $this->appWithDatabase();
+        $user = $this->makeUser('alice');
+        $salt = $app->accounts()->kdfParams($user['username'])['salt'];
+        $authKey = base64_encode(Protocol::deriveKeys($user['password'], (string) base64_decode($salt, true))['auth']);
+        $rest = substr($user['username'], 1);
+
+        foreach (["\u{FF41}{$rest}", "\u{E1}{$rest}", "\u{C1}{$rest}", "a\u{301}{$rest}", "{$user['username']}\u{3000}", $user['username'] . str_repeat('x', 30)] as $variant) {
+            $res = (new KernelClient($app))->post('/login', ['username' => $variant, 'auth_key' => $authKey]);
+            self::assertSame(422, $res['status'], bin2hex($variant));
+            self::assertNotSame($salt, $app->accounts()->kdfParams($variant)['salt'], 'a decoy salt, not the account\'s: ' . bin2hex($variant));
+            self::assertNull($app->accounts()->login($variant, $authKey), bin2hex($variant));
+        }
+        $wrongCase = (new KernelClient($app))->post('/login', ['username' => ' ' . strtoupper($user['username']) . ' ', 'auth_key' => $authKey]);
+        self::assertSame(200, $wrongCase['status'], 'ASCII case and spaces are folded exactly as at registration');
     }
 
     public function testRequestFloodsAreCappedEvenWithoutFailures(): void

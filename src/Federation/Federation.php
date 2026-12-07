@@ -467,7 +467,7 @@ final class Federation
             }
             // Before a host is pinned, the request is from nobody this server knows.
             if ($this->peers->find($host) === null
-                && !$this->limiter->attempt('fed-first:' . $request->ip(), self::FIRST_CONTACTS_PER_ADDRESS, self::FETCH_WINDOW)) {
+                && !$this->limiter->attempt('fed-first:' . $request->rateKey(), self::FIRST_CONTACTS_PER_ADDRESS, self::FETCH_WINDOW)) {
                 throw new HttpError(429, 'Too many first contacts from this address; try again in a few minutes.');
             }
             $peer = $this->peer($host);

@@ -25,6 +25,7 @@ final class SessionRegistry
     public const KEY = 'ams:auth:';
     private const USER_KEY = 'ams:auth-user:';
     private const DEVICE_FIELD = 'd:';
+    private const ACTS_FIELD = 'a:';
 
     public function __construct(private readonly \Redis $redis)
     {
@@ -82,7 +83,7 @@ final class SessionRegistry
     public function endForDevice(int $userId, string $deviceId, ?string $keep = null): int
     {
         if ($keep !== null && self::wellFormed($keep)) {
-            $this->redis->hDel(self::KEY . $keep, self::DEVICE_FIELD . $deviceId);
+            $this->redis->hDel(self::KEY . $keep, self::DEVICE_FIELD . $deviceId, self::ACTS_FIELD . $deviceId);
         }
 
         return $this->endWhere($userId, $keep, static function (array $record) use ($deviceId): bool {
@@ -92,10 +93,24 @@ final class SessionRegistry
         });
     }
 
-    /** Remember that this session registered or used the device. */
-    public function bind(string $token, string $deviceId): void
+    /**
+     * Remember that this session registered or used the device, so revoking the device
+     * ends it. With `$actsFor` the session may also act for the device: ack its Welcomes
+     * and take its history. That is for the session that registered the device, or one
+     * that has just proved the password or a passkey.
+     */
+    public function bind(string $token, string $deviceId, bool $actsFor = false): void
     {
         $this->setIfLive($token, self::DEVICE_FIELD . $deviceId);
+        if ($actsFor) {
+            $this->setIfLive($token, self::ACTS_FIELD . $deviceId);
+        }
+    }
+
+    /** Whether bind() let this session act for the device. */
+    public function actsFor(string $token, string $deviceId): bool
+    {
+        return self::wellFormed($token) && $this->redis->hExists(self::KEY . $token, self::ACTS_FIELD . $deviceId);
     }
 
     /** The password or a passkey was just proved on this session. */

@@ -183,6 +183,10 @@ export async function init(me, identity) {
     // The server may have revoked us while we were away.
     const mine = await api('/api/devices').catch(() => null);
     if (mine && mine.devices.some((d) => d.device_id === device.device_id)) {
+      // Registering it again ties this session to the device, so it may ack the device's
+      // Welcomes and take its history. The server keeps the label as it was.
+      const binding = C.utf8(`ams:device:v1:${me.id}:${device.device_id}:${device.mlsSign}`);
+      await api('/api/devices', { method: 'POST', reauth: false, body: { device_id: device.device_id, label: device.label, mls_signature_public: device.mlsSign, registration_signature: C.b64(C.signDetached(binding, identity.signSecret)) } }).catch(() => {});
       if (device.suite !== suite() || device.packages !== KEY_PACKAGE_FORMAT) {
         // Packages published under the old suite, or without the binding extension, would
         // make adds fail; replace them.
@@ -488,7 +492,7 @@ export async function pushHistory(c, toRow, sealedB64) {
  */
 export async function pullSync() {
   if (!client) return { items: [], classical: false };
-  const { sync, classical_seals: seals } = await api(`/api/devices/${device.device_id}/sync`);
+  const { sync, classical_seals: seals } = await api(`/api/devices/${device.device_id}/sync/take`, { method: 'POST', body: {} });
   let refused = false;
   try {
     if (seals !== 'allow') localStorage.setItem(SEALS_KEY, 'refuse');

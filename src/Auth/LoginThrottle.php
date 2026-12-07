@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Deost\Ams\Auth;
 
 use Deost\Ams\Http\HttpError;
+use Deost\Ams\Support\IpAddress;
 use Deost\Ams\Support\RateLimiter;
 
 /**
@@ -20,7 +21,8 @@ use Deost\Ams\Support\RateLimiter;
  *    and it locks the real owner out for its window too.
  *
  * Every request also counts toward a generous per-IP cap, because each verification
- * costs the server a password_verify().
+ * costs the server a password_verify(). "IP" is the address's rate key: an IPv6 client
+ * is counted by its /64, so stepping through its own network resets nothing.
  */
 final class LoginThrottle
 {
@@ -40,6 +42,7 @@ final class LoginThrottle
     /** Call before verifying. Refuses with 429 when any limit is reached. */
     public function check(string $username, string $ip): void
     {
+        $ip = IpAddress::rateKey($ip);
         $account = self::account($username);
         if (!$this->limiter->attempt("login-req:{$ip}", self::REQUESTS_PER_IP, self::REQUEST_WINDOW)
             || $this->limiter->count("login-fail:{$account}:{$ip}") >= self::FAILURES_PER_ACCOUNT_AND_IP
@@ -51,6 +54,7 @@ final class LoginThrottle
 
     public function failed(string $username, string $ip): void
     {
+        $ip = IpAddress::rateKey($ip);
         $account = self::account($username);
         $this->limiter->hit("login-fail:{$account}:{$ip}", self::FAILURE_WINDOW);
         $this->limiter->hit("login-fail-ip:{$ip}", self::FAILURE_WINDOW);
@@ -60,7 +64,7 @@ final class LoginThrottle
     /** A correct password from this IP clears its failures for the account. */
     public function succeeded(string $username, string $ip): void
     {
-        $this->limiter->clear('login-fail:' . self::account($username) . ':' . $ip);
+        $this->limiter->clear('login-fail:' . self::account($username) . ':' . IpAddress::rateKey($ip));
     }
 
     /** Usernames are case-insensitive; hashing keeps raw input out of Redis key names. */

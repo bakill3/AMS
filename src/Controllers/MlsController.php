@@ -24,19 +24,24 @@ final class MlsController extends Controller
      * Register this browser's device. A new device needs a recent password or passkey
      * proof (signing in is one), so a stolen session and identity key cannot add one;
      * registering the device this browser already has again does not. Either way the
-     * session is bound to the device and ends when the device is revoked.
+     * session is bound to the device and ends when the device is revoked; it acts for the
+     * device (see requireActsFor) only with that recent proof.
      */
     public function registerDevice(Request $request): Response
     {
         $userId = $this->userId();
         $deviceId = $request->string('device_id');
-        if ($this->app->devices()->find($userId, $deviceId) === null) {
+        $existing = $this->app->devices()->find($userId, $deviceId);
+        if ($existing === null) {
             $this->requireRecentAuth();
         }
+        // The binding signature is public once sent, so anyone with the session could
+        // replay it: without a fresh password proof the label stays as it was.
+        $label = $existing !== null && !$this->recentlyAuthenticated() ? (string) $existing['label'] : $request->string('label');
         $device = $this->app->mls()->registerDevice(
             $userId,
             $deviceId,
-            $request->string('label'),
+            $label,
             $request->string('mls_signature_public'),
             $request->string('registration_signature'),
         );
@@ -82,7 +87,6 @@ final class MlsController extends Controller
     public function welcomes(Request $request, array $params): Response
     {
         $welcomes = $this->app->mls()->welcomes($this->userId(), (string) ($params['device'] ?? ''));
-        $this->bindTo((string) ($params['device'] ?? ''));
 
         return Response::json(['welcomes' => $welcomes]);
     }
@@ -90,8 +94,8 @@ final class MlsController extends Controller
     /** @param array<string, string> $params */
     public function ackWelcome(Request $request, array $params): Response
     {
+        $this->requireActsFor((string) ($params['device'] ?? ''));
         $this->app->mls()->ackWelcome($this->userId(), (string) ($params['device'] ?? ''), $this->intParam($params, 'id'));
-        $this->bindTo((string) ($params['device'] ?? ''));
 
         return Response::json(['ok' => true]);
     }
@@ -173,11 +177,16 @@ final class MlsController extends Controller
         return Response::json(['ok' => true], 201);
     }
 
-    /** @param array<string, string> $params */
+    /**
+     * Hand out the history blobs waiting for this device. Each goes once, so this is a
+     * POST behind the CSRF check, not a GET another site could trigger.
+     *
+     * @param array<string, string> $params
+     */
     public function pullSync(Request $request, array $params): Response
     {
+        $this->requireActsFor((string) ($params['device'] ?? ''));
         $sync = $this->app->mls()->pullSync($this->userId(), (string) ($params['device'] ?? ''));
-        $this->bindTo((string) ($params['device'] ?? ''));
 
         return Response::json(['sync' => $sync, 'classical_seals' => $this->app->mls()->sealPolicy()->value]);
     }
@@ -220,7 +229,7 @@ final class MlsController extends Controller
     public function sendSealed(Request $request, array $params): Response
     {
         $id = $this->intParam($params, 'id');
-        if (!$this->app->rateLimiter()->attempt('sealed-ip:' . $request->ip(), 120, 10)) {
+        if (!$this->app->rateLimiter()->attempt('sealed-ip:' . $request->rateKey(), 120, 10)) {
             throw new HttpError(429, 'Slow down a little - this group is receiving messages very quickly.');
         }
 
@@ -241,7 +250,7 @@ final class MlsController extends Controller
      */
     public function relayInbox(Request $request): Response
     {
-        if (!$this->app->rateLimiter()->attempt('relay-ip:' . $request->ip(), 1200, 10)) {
+        if (!$this->app->rateLimiter()->attempt('relay-ip:' . $request->rateKey(), 1200, 10)) {
             throw new HttpError(429, 'This relay is forwarding faster than the server accepts.');
         }
         $sealed = $this->app->relayGate()->handle($request->string('sealed'), function (string $path, array $body): array {
@@ -278,8 +287,24 @@ final class MlsController extends Controller
     private function bindTo(string $deviceId): void
     {
         if (($token = Auth::token()) !== null && preg_match('/^[0-9a-f]{32}$/', $deviceId) === 1) {
-            $this->app->sessions()->bind($token, $deviceId);
+            $this->app->sessions()->bind($token, $deviceId, $this->app->sessions()->recentlyAuthenticated($token));
         }
+    }
+
+    /**
+     * Acking a device's Welcomes and taking its history decide what that device ends up
+     * with, so only a session acting for it may: the one that registered it, or one that
+     * used it right after proving the password or a passkey (signing in counts). Another
+     * session of the account, such as a stolen cookie, gets the re-authentication prompt
+     * (internal review 2, finding 12).
+     */
+    private function requireActsFor(string $deviceId): void
+    {
+        $token = Auth::token();
+        if ($token === null || !$this->app->sessions()->actsFor($token, $deviceId)) {
+            $this->requireRecentAuth();
+        }
+        $this->bindTo($deviceId);
     }
 
     /** @return list<string> */

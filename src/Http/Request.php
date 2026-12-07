@@ -147,6 +147,12 @@ final class Request
      * address it received the request from, and the first entry that is not a trusted
      * proxy is the client. With TRUSTED_PROXIES unset, REMOTE_ADDR is used as is.
      */
+    /** What per-address rate limits are charged to: ip(), with IPv6 grouped by /64. */
+    public function rateKey(): string
+    {
+        return IpAddress::rateKey($this->ip());
+    }
+
     public function ip(): string
     {
         $remote = (string) ($this->server['REMOTE_ADDR'] ?? '0.0.0.0');
