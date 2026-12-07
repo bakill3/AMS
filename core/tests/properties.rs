@@ -13,9 +13,9 @@
 //! longer run, for example `PROPTEST_CASES=5000 cargo test --release --test properties`.
 
 use ams_core::mls::MlsClient;
-use ams_core::olm::{InboundGroup, OlmAccount, OlmCiphertext, OlmSession, OutboundGroupSession, verify_ed25519};
-use base64::Engine;
+use ams_core::olm::{verify_ed25519, InboundGroup, OlmAccount, OlmCiphertext, OlmSession, OutboundGroupSession};
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
+use base64::Engine;
 use proptest::prelude::*;
 
 const PICKLE_KEY: &[u8; 32] = b"0123456789abcdef0123456789abcdef";
@@ -62,7 +62,7 @@ fn apply(bytes: &[u8], d: &Damage) -> Vec<u8> {
 /// parser instead of failing at the base64 layer. vodozemac writes unpadded base64 and
 /// OpenMLS output here is padded; the damaged copy keeps the input's style.
 fn damaged_b64(encoded: &str, d: &Damage) -> String {
-    let engine = if encoded.ends_with('=') || encoded.len() % 4 == 0 { &STANDARD } else { &STANDARD_NO_PAD };
+    let engine = if encoded.ends_with('=') || encoded.len().is_multiple_of(4) { &STANDARD } else { &STANDARD_NO_PAD };
     engine.encode(apply(&engine.decode(encoded).expect("valid base64"), d))
 }
 
@@ -111,7 +111,7 @@ proptest! {
             let _ = client.key_package_ciphersuite(input);
             let _ = client.join_from_welcome(input, |_| Ok(Vec::new()));
             let _ = client.process("g", input, &[]);
-            let _ = client.add_members("g", &[input.clone()]);
+            let _ = client.add_members("g", std::slice::from_ref(input));
         }
     }
 

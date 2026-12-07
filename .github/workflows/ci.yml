@@ -140,6 +140,7 @@ jobs:
         with:
           toolchain: 1.100.0
           targets: wasm32-unknown-unknown
+          components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: core
@@ -157,6 +158,8 @@ jobs:
         if: failure()
         shell: bash
         run: echo "::error title=cargo test::$({ grep -E 'panicked|minimal failing|Test failed|FAILED|failures:|---- ' test.log | tail -n 30; git diff --no-color -U0 -- '*.proptest-regressions' | grep '^+cc ' | sed 's/^+//'; } | cut -c1-1500 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"
+      - name: rustfmt and clippy
+        run: cargo fmt --check && cargo clippy --all-targets -- -D warnings
       - run: cargo build --release --target wasm32-unknown-unknown
   fuzz:
     name: Fuzzing (cargo-fuzz, 60 s per target)

@@ -383,7 +383,8 @@ impl MlsClient {
     /// or replace, and the only leaves an application message is read from. Anything else
     /// is refused and leaves the group as it was.
     pub fn process(&self, group_id: &str, message: &str, admitted: JsValue) -> JsResult<JsValue> {
-        let admitted: Vec<mls::Leaf> = serde_wasm_bindgen::from_value(admitted).map_err(|e| JsValue::from_str(&format!("admitted leaves: {e}")))?;
+        let admitted: Vec<mls::Leaf> =
+            serde_wasm_bindgen::from_value(admitted).map_err(|e| JsValue::from_str(&format!("admitted leaves: {e}")))?;
         js(&self.0.process(group_id, message, &admitted)?)
     }
 

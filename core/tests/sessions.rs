@@ -1,5 +1,5 @@
 use ams_core::mls::MlsClient;
-use ams_core::olm::{InboundGroup, OlmAccount, OlmSession, OutboundGroupSession, verify_ed25519};
+use ams_core::olm::{verify_ed25519, InboundGroup, OlmAccount, OlmSession, OutboundGroupSession};
 
 const PICKLE_KEY: &[u8; 32] = b"0123456789abcdef0123456789abcdef";
 
@@ -15,9 +15,7 @@ fn pair() -> (OlmAccount, OlmAccount, OlmSession, OlmSession) {
     let first = a_session.encrypt(b"hello bob").unwrap();
     assert_eq!(first.kind, 0, "first message is a pre-key message");
 
-    let (b_session, plaintext) = bob
-        .create_inbound_session(&alice.identity_keys().curve25519, &first.body)
-        .unwrap();
+    let (b_session, plaintext) = bob.create_inbound_session(&alice.identity_keys().curve25519, &first.body).unwrap();
     assert_eq!(plaintext, b"hello bob");
     (alice, bob, a_session, b_session)
 }

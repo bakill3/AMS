@@ -10,13 +10,10 @@ use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use vodozemac::megolm::{
-    GroupSession, GroupSessionPickle, InboundGroupSession, InboundGroupSessionPickle,
-    MegolmMessage, SessionConfig as MegolmConfig, SessionKey,
+    GroupSession, GroupSessionPickle, InboundGroupSession, InboundGroupSessionPickle, MegolmMessage, SessionConfig as MegolmConfig,
+    SessionKey,
 };
-use vodozemac::olm::{
-    Account, AccountPickle, Message, OlmMessage, PreKeyMessage, Session,
-    SessionConfig as OlmConfig, SessionPickle,
-};
+use vodozemac::olm::{Account, AccountPickle, Message, OlmMessage, PreKeyMessage, Session, SessionConfig as OlmConfig, SessionPickle};
 use vodozemac::{Curve25519PublicKey, Ed25519PublicKey, Ed25519Signature};
 
 fn pickle_key(key: &[u8]) -> Result<[u8; 32]> {
@@ -70,7 +67,11 @@ pub struct OlmCiphertext {
 impl OlmCiphertext {
     fn parse(&self) -> Result<OlmMessage> {
         Ok(match self.kind {
-            0 => OlmMessage::PreKey(canonical(&self.body, PreKeyMessage::from_base64(&self.body).map_err(olm_err)?, PreKeyMessage::to_base64)?),
+            0 => OlmMessage::PreKey(canonical(
+                &self.body,
+                PreKeyMessage::from_base64(&self.body).map_err(olm_err)?,
+                PreKeyMessage::to_base64,
+            )?),
             1 => OlmMessage::Normal(canonical(&self.body, Message::from_base64(&self.body).map_err(olm_err)?, Message::to_base64)?),
             _ => return Err(Error::Input("message kind must be 0 or 1".into())),
         })
@@ -97,10 +98,7 @@ impl OlmAccount {
 
     /// Public keys as unpadded base64: curve25519 for key agreement, ed25519 for signing.
     pub fn identity_keys(&self) -> IdentityKeys {
-        IdentityKeys {
-            curve25519: self.inner.curve25519_key().to_base64(),
-            ed25519: self.inner.ed25519_key().to_base64(),
-        }
+        IdentityKeys { curve25519: self.inner.curve25519_key().to_base64(), ed25519: self.inner.ed25519_key().to_base64() }
     }
 
     /// Ed25519 signature (base64) for signing the keys we upload.
@@ -118,11 +116,7 @@ impl OlmAccount {
 
     /// Unpublished one-time keys, key id to curve25519 public key.
     pub fn one_time_keys(&self) -> BTreeMap<String, String> {
-        self.inner
-            .one_time_keys()
-            .into_iter()
-            .map(|(id, key)| (id.to_base64(), key.to_base64()))
-            .collect()
+        self.inner.one_time_keys().into_iter().map(|(id, key)| (id.to_base64(), key.to_base64())).collect()
     }
 
     pub fn mark_keys_as_published(&mut self) {
@@ -144,10 +138,7 @@ impl OlmAccount {
     pub fn create_inbound_session(&mut self, their_identity_key: &str, prekey_message: &str) -> Result<(OlmSession, Vec<u8>)> {
         let prekey = PreKeyMessage::from_base64(prekey_message).map_err(|e| Error::Input(format!("prekey message: {e}")))?;
         let prekey = canonical(prekey_message, prekey, PreKeyMessage::to_base64)?;
-        let result = self
-            .inner
-            .create_inbound_session(OlmConfig::version_1(), curve(their_identity_key)?, &prekey)
-            .map_err(olm_err)?;
+        let result = self.inner.create_inbound_session(OlmConfig::version_1(), curve(their_identity_key)?, &prekey).map_err(olm_err)?;
         Ok((OlmSession { inner: result.session }, result.plaintext))
     }
 

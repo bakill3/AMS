@@ -100,9 +100,7 @@ pub fn version_of(sealed: &[u8]) -> Option<u8> {
 /// The X-Wing public key derived from `ikm` (32 bytes).
 pub fn public_key(ikm: &[u8]) -> Result<Vec<u8>> {
     check_ikm(ikm)?;
-    let pair = RustCrypto::default()
-        .derive_hpke_keypair(CONFIG, ikm)
-        .map_err(|e| Error::Seal(format!("key derivation failed: {e:?}")))?;
+    let pair = RustCrypto::default().derive_hpke_keypair(CONFIG, ikm).map_err(|e| Error::Seal(format!("key derivation failed: {e:?}")))?;
     Ok(pair.public)
 }
 
@@ -146,13 +144,9 @@ pub fn open(ikm: &[u8], purpose: Purpose, sealed: &[u8]) -> Result<Vec<u8>> {
     let (head, rest) = sealed.split_at(HEADER_BYTES);
     let (enc, ct) = rest.split_at(ENC_BYTES);
     let crypto = RustCrypto::default();
-    let pair = crypto
-        .derive_hpke_keypair(CONFIG, ikm)
-        .map_err(|e| Error::Seal(format!("key derivation failed: {e:?}")))?;
+    let pair = crypto.derive_hpke_keypair(CONFIG, ikm).map_err(|e| Error::Seal(format!("key derivation failed: {e:?}")))?;
     let input = HpkeCiphertext { kem_output: enc.to_vec().into(), ciphertext: ct.to_vec().into() };
-    crypto
-        .hpke_open(CONFIG, &input, &pair.private, &info(head), &[])
-        .map_err(|_| Error::Seal("does not open with this key".into()))
+    crypto.hpke_open(CONFIG, &input, &pair.private, &info(head), &[]).map_err(|_| Error::Seal("does not open with this key".into()))
 }
 
 #[cfg(test)]
