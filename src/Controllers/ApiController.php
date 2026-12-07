@@ -11,6 +11,9 @@ use Deost\Ams\Http\Response;
 
 final class ApiController extends Controller
 {
+    /** Most leaves one request returns. */
+    public const LEAF_PAGE = 500;
+
     public function me(Request $request): Response
     {
         $id = $this->userId();
@@ -92,22 +95,63 @@ final class ApiController extends Controller
      */
     public function transparencyAudit(Request $request): Response
     {
+        $me = $this->userId();
         $log = $this->app->transparency();
-        $head = $log->head();
         $from = $request->queryInt('from');
-
         $ids = array_slice(array_unique(array_map('intval', array_filter(explode(',', (string) $request->query('users', '')), 'ctype_digit'))), 0, 60);
-        $entries = [];
-        foreach ($ids as $id) {
-            $entries[$id] = array_values(array_filter($log->entriesFor($id), static fn ($e) => $e['index'] < $head['tree_size']));
+
+        // Every read below sees the same instant: the proofs match the head, and a device
+        // revoked mid-request is either revoked in both the log and the device list or in neither.
+        $pdo = $this->app->pdo();
+        $pdo->exec('START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY');
+        try {
+            $head = $log->head();
+            $entries = [];
+            foreach ($ids as $id) {
+                $entries[$id] = array_values(array_filter($log->entriesFor($id), static fn ($e) => $e['index'] < $head['tree_size']));
+            }
+            $body = [
+                'head' => $head,
+                'witnesses' => $log->witnessed(),
+                'witness_keys' => $log->witnessKeys(),
+                'consistency' => $from !== null && $from > 0 && $from <= $head['tree_size'] ? $log->consistency($from) : null,
+                'entries' => (object) $entries,
+                // What the server says is active, so the full-log scan can compare it with the log.
+                'own_devices' => array_values(array_map(static fn (array $d) => (string) $d['device_id'], $this->app->mls()->devicesOf($me))),
+            ];
+        } finally {
+            $pdo->exec('COMMIT');
+        }
+
+        return Response::json($body);
+    }
+
+    /**
+     * Leaves [start, end) of the transparency log, so a browser can rebuild the tree and
+     * see every entry naming its account (internal review #3). With tree_size, also a
+     * consistency proof from `end` to that size, for a scan that stops short of the head.
+     * Read-only; the full log is already public at /api/transparency/entries.
+     */
+    public function transparencyLeaves(Request $request): Response
+    {
+        $me = $this->userId();
+        $this->throttle("tlog-leaves:{$me}", 120, 60, 'Too many log requests. Try again in a minute.');
+
+        $start = $request->queryInt('start');
+        $end = $request->queryInt('end');
+        $treeSize = $request->query('tree_size') === null ? null : $request->queryInt('tree_size');
+        $log = $this->app->transparency();
+        $size = $log->size();
+        if ($start === null || $end === null || $end <= $start || $end - $start > self::LEAF_PAGE || $end > $size) {
+            throw new HttpError(422, sprintf('Give start < end <= %d, at most %d leaves apart.', $size, self::LEAF_PAGE));
+        }
+        if ($request->query('tree_size') !== null && ($treeSize === null || $treeSize < $end || $treeSize > $size)) {
+            throw new HttpError(422, 'tree_size must be between end and the current log size.');
         }
 
         return Response::json([
-            'head' => $head,
-            'witnesses' => $log->witnessed(),
-            'witness_keys' => $log->witnessKeys(),
-            'consistency' => $from !== null && $from > 0 && $from <= $head['tree_size'] ? $log->consistency($from) : null,
-            'entries' => (object) $entries,
+            'entries' => $log->leafRange($start, $end),
+            'consistency' => $treeSize === null ? null : $log->consistencyBetween($end, $treeSize),
         ]);
     }
 

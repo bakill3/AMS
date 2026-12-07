@@ -75,6 +75,7 @@ final class Kernel
             ->get('/api/entropy', [ApiController::class, 'entropy'], $auth)
             ->post('/api/entropy/draw', [ApiController::class, 'draw'], $auth)
             ->get('/api/transparency/audit', [ApiController::class, 'transparencyAudit'], $auth)
+            ->get('/api/transparency/leaves', [ApiController::class, 'transparencyLeaves'], $auth)
             ->get('/api/conversations', [ApiController::class, 'conversations'], $auth)
             ->post('/api/conversations', [ApiController::class, 'createConversation'], $auth)
             ->get('/api/conversations/{id}', [ApiController::class, 'conversation'], $auth)

@@ -28,7 +28,7 @@ this document, with a test where one is noted.
 |---|---------|----------|----------|--------|
 | 1 | The key-package check did not tie claimed devices to the people asked for | Critical | Server | Fixed |
 | 2 | A group member can add leaves with any credential | High | Member | Open |
-| 3 | The server chooses which log entries each user sees | High | Server | Partly fixed |
+| 3 | The server chooses which log entries each user sees | High | Server | Fixed (detected) |
 | 4 | A session plus the identity key survives device revocation and recovery | High | Thief | Fixed |
 | 5 | Device-sync blobs are not signed | High | Server | Fixed |
 | 6 | The sender's own read marker revealed the author of a sealed post | Medium | Server | Fixed |
@@ -66,14 +66,40 @@ commits. The right fix is to check every added leaf against the transparency log
 before merging, as `packageProblem` does for packages; it needs a core API that lists
 a staged commit's added leaves.
 
-### 3. The server chooses which log entries a user sees (partly fixed)
+### 3. The server chooses which log entries a user sees (fixed, detected after the fact)
 
 Witnesses prove the log is append-only, not that a user was shown all entries about
-them. The server can leave a second identity key or a revocation out of the owner's
-self-audit while showing it to others. Partly fixed: identity keys are logged once per
-account, so the key-package check now refuses any account with more than one logged
-identity key. Open: a user does not scan the full log for entries about themselves,
-so an omitted `device-revoked` entry is not detected.
+them. The server could leave a second identity key or a revocation out of the owner's
+self-audit while showing it to others, or bind an extra device and hide it from the
+owner. Identity keys are logged once per account, so the key-package check refuses
+any account with more than one logged identity key.
+
+Fix (`public/assets/transparency.js` `selfAudit`, `GET /api/transparency/leaves`): the
+browser reads every leaf from where it last stopped up to the signed head it audited,
+rebuilds the Merkle root from them (compact range, RFC 9162 tree hash) and requires it
+to equal the head's root, or a consistency proof from its rebuilt root to the head when
+a run stops early. It then checks every entry naming its account: unknown identity
+keys, a different key for a device, entries the per-user audit left out, devices the
+log shows active that the server's device list omits (and the reverse), and, after the
+first complete scan, devices added or revoked elsewhere, which stay in the trust bar
+until the user acknowledges them. State is kept per account so scans are incremental;
+a run reads at most 20,000 leaves (40 pages of 500) and resumes 30 seconds later. The
+endpoint is read-only, signed in, rate limited to 120 requests a minute per account,
+and returns only what the public log at `/api/transparency/entries` already shows.
+
+Tests: `tests/js/self-audit.test.mjs` (an omitted revocation, a hidden extra device, a
+missing, extra, reordered or edited leaf, a page from another log, a wrong root, a
+revocation this browser did not make, incremental and resumed scans);
+`tests/Integration/TransparencyLeavesTest.php` (the leaves rebuild the signed root and
+include every entry about the user, consistency proof for a short scan, bounds, rate
+limit).
+
+What is left: detection is after the fact, so a hidden device can act until the
+owner's next audit. The first scan in a browser trusts what came before it, as the
+log key pin does. Each browser scans its own account fully but checks other people's
+entries only in the leaves it reads after they enter its audit, so their omissions are
+caught by their own browsers. Without witnesses the server can still show a different
+log to everyone, consistent with itself.
 
 ### 4. Sessions outlive device revocation and recovery (fixed)
 

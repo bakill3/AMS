@@ -257,6 +257,50 @@ final class TransparencyLog
         ], $stmt->fetchAll()));
     }
 
+    /** Number of leaves, without hashing the tree. */
+    public function size(): int
+    {
+        return (int) Database::run($this->pdo, 'SELECT COUNT(*) FROM transparency_log')->fetchColumn();
+    }
+
+    /**
+     * Leaves [$start, $end) as stored, in index order: what a client needs to rebuild the
+     * tree and check that nothing about it was left out (internal review #3). The caller
+     * bounds the range; a range past the end returns what exists.
+     *
+     * @return list<array{index: int, payload: string}>
+     */
+    public function leafRange(int $start, int $end): array
+    {
+        $stmt = $this->pdo->prepare('SELECT idx, payload FROM transparency_log WHERE idx >= ? AND idx < ? ORDER BY idx');
+        $stmt->bindValue(1, $start, PDO::PARAM_INT);
+        $stmt->bindValue(2, $end, PDO::PARAM_INT);
+        $stmt->execute();
+
+        return array_values(array_map(static fn (array $r) => [
+            'index' => (int) $r['idx'],
+            'payload' => (string) $r['payload'],
+        ], $stmt->fetchAll()));
+    }
+
+    /**
+     * Proof that the tree of $first leaves is a prefix of the tree of $second leaves.
+     *
+     * @return list<string> hex
+     */
+    public function consistencyBetween(int $first, int $second): array
+    {
+        $leaves = $this->leaves();
+        if ($second < $first || $second > count($leaves)) {
+            throw new \OutOfRangeException('Invalid tree size for a consistency proof.');
+        }
+        if ($first === $second) {
+            return [];
+        }
+
+        return array_map('bin2hex', MerkleTree::consistencyProof($first, array_slice($leaves, 0, $second)));
+    }
+
     /** @return list<string> */
     private function leaves(): array
     {

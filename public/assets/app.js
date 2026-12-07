@@ -3,7 +3,7 @@ import { mountAllNoise } from './noise.js';
 import * as C from './crypto.js';
 import * as Vault from './vault.js';
 import * as Passkeys from './passkeys.js';
-import { audit } from './transparency.js';
+import { audit, selfAudit, acknowledgeNotices, noteRevokedHere, noteAddedHere } from './transparency.js';
 import * as Mls from './mls.js';
 import * as Cover from './cover.js';
 import * as Relay from './relay.js';
@@ -2156,6 +2156,8 @@ async function welcomeOwnDevice(device) {
   if (!mlsGroups.length) return;
   if (!ownDeviceAnswers.has(device.id)) {
     ownDeviceAnswers.set(device.id, Mls.isLocalDevice(device.device_id) || confirm(`A new device signed in to your account: "${device.label}" (${device.device_id.slice(0, 8)}).\n\nAdd it to your conversations and give it what this browser has read? Only say yes if you just signed in or opened AMS somewhere else. If not, revoke it in Settings and set a new password with your recovery code.`));
+    // Yes here also answers the full-log scan's notice about the same device.
+    if (ownDeviceAnswers.get(device.id)) { noteAddedHere(me.id, device.device_id); runAudit(); }
   }
   if (!ownDeviceAnswers.get(device.id)) return;
   for (const c of mlsGroups) {
@@ -2281,9 +2283,10 @@ async function applySync() {
 async function runAudit() {
   const ids = new Set([me.id]);
   for (const c of state.conversations.values()) for (const m of c.members) if (!m.remote) ids.add(m.id);
+  let problems = [];
   try {
     const result = await audit(window.sodium, api, [...ids]);
-    const problems = [...result.problems];
+    problems = [...result.problems];
     for (const [id, list] of result.keys) state.trust.keys.set(id, list);
 
     const mine = state.trust.keys.get(me.id) ?? [];
@@ -2311,9 +2314,18 @@ async function runAudit() {
         problems.push(`${user.display_name}'s keys do not match the transparency log.`);
       }
     }
-    state.trust = { ok: problems.length === 0, size: result.size, problems, witnesses: result.witnesses, witnessTotal: result.witnessTotal, keys: state.trust.keys, bound: result.devices };
+    state.trust = { ok: problems.length === 0 && !state.trust.notices?.length, size: result.size, problems, witnesses: result.witnesses, witnessTotal: result.witnessTotal, keys: state.trust.keys, bound: result.devices, notices: state.trust.notices ?? [], scan: state.trust.scan };
+    renderTrust();
+
+    // The answer above holds only the entries the server chose to return. Read the whole
+    // log, from where this browser last stopped, and check every entry naming this account.
+    const scan = await selfAudit(api, result, me, { box: C.b64(state.identity.boxPublic), sign: C.b64(state.identity.signPublic) }, Mls.deviceInfo());
+    problems.push(...scan.problems);
+    state.trust = { ...state.trust, ok: problems.length === 0 && scan.notices.length === 0, problems, notices: scan.notices, scan };
+    // A long log is read in bounded runs; pick up the rest shortly.
+    if (scan.ok && !scan.complete) setTimeout(() => runAudit(), 30_000);
   } catch (e) {
-    state.trust = { ...state.trust, ok: false, problems: [`Audit failed: ${e.message}`] };
+    state.trust = { ...state.trust, ok: false, problems: [...problems, `Audit failed: ${e.message}`] };
   }
   renderTrust();
 }
@@ -2323,7 +2335,7 @@ function renderTrust() {
   els.trustBar.className = `trust-bar ${t.ok === null ? '' : t.ok ? 'ok' : 'bad'}`;
   els.trustBar.querySelector('.trust-text').textContent = t.ok === null
     ? 'Checking key transparency…'
-    : t.ok ? `Keys verified · log #${t.size}${t.witnessTotal ? ` · ${t.witnesses}/${t.witnessTotal} witness${t.witnessTotal === 1 ? '' : 'es'}` : ''}` : `Transparency warning (${t.problems.length})`;
+    : t.ok ? `Keys verified · log #${t.size}${t.witnessTotal ? ` · ${t.witnesses}/${t.witnessTotal} witness${t.witnessTotal === 1 ? '' : 'es'}` : ''}${t.scan && !t.scan.complete ? ` · full scan ${t.scan.scanned}/${t.scan.size}` : ''}` : `Transparency warning (${t.problems.length + (t.notices?.length ?? 0)})`;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -3389,10 +3401,13 @@ async function openSettings() {
     h('div', { class: `source-card${state.trust.ok ? '' : ' local'}` },
       h('span', { class: 'pillar-icon' }, icon(state.trust.ok ? 'tree' : 'alert')),
       h('div', {},
-        h('strong', {}, state.trust.ok ? `All keys verified · log size ${state.trust.size}` : 'Problems found'),
+        h('strong', {}, state.trust.ok ? `All keys verified · log size ${state.trust.size}` : state.trust.problems.length ? 'Problems found' : 'Changes to your account'),
         h('span', {}, state.trust.ok
-          ? 'The signed tree head is consistent with what this browser saw before, and every key you encrypt to is in the log.'
-          : state.trust.problems.join(' ')))),
+          ? `The signed tree head is consistent with what this browser saw before, every key you encrypt to is in the log, and ${state.trust.scan?.complete ? 'every log entry naming you is one you expect' : `${state.trust.scan?.scanned ?? 0} of ${state.trust.size} entries have been checked for ones naming you`}.`
+          : [...state.trust.problems, ...(state.trust.notices ?? [])].join(' ')))),
+    (state.trust.notices?.length ?? 0) > 0 && !state.trust.problems.length
+      ? h('div', { class: 'actions' }, h('button', { class: 'btn btn-ghost', type: 'button', onclick: () => { acknowledgeNotices(me.id); runAudit().then(openSettings); } }, icon('check'), 'I made these changes'))
+      : null,
     h('div', { class: 'actions' },
       h('a', { class: 'btn btn-ghost', href: '/transparency', target: '_blank' }, icon('tree'), 'Transparency log'),
       h('a', { class: 'btn btn-ghost', href: '/ledger', target: '_blank' }, icon('ledger'), 'Entropy ledger')),
@@ -3491,6 +3506,7 @@ async function renderDevices(container) {
           if (!confirm(current ? 'Revoke this device? You will drop out of every MLS conversation on this browser.' : `Revoke ${d.label}? It will no longer be able to send or join conversations.`)) return;
           try {
             await Mls.revoke(d.device_id);
+            noteRevokedHere(me.id, d.device_id);
             if (current) state.mls = false;
             await renderDevices(container);
           } catch (err) { toast(err.message); }

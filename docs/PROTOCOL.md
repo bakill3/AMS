@@ -293,7 +293,38 @@ users. Clients:
    newer head, so the log can only grow;
 3. verify inclusion of every key they encrypt to;
 4. check every log entry for their *own* account matches their keys, which detects a
-   server that tries to register a key on their behalf.
+   server that tries to register a key on their behalf;
+5. scan the whole log for entries about themselves (below), because the server chooses
+   which entries step 4 sees.
+
+**Full-log self-audit.** The audit response lists the entries the server says belong to
+each user, so a server could leave a device binding or a revocation out of the owner's
+answer while showing it to everyone else. The browser therefore also reads every leaf,
+in index order, with `GET /api/transparency/leaves?start=A&end=B[&tree_size=N]` (signed
+in, at most 500 leaves per request, 120 requests a minute per account). It keeps a
+compact range of the tree (the roots of the perfect subtrees covering `[0, size)`, the
+incremental form of the RFC 9162 tree hash used by Certificate Transparency monitors)
+and, when it reaches the signed head, requires the root it rebuilt to equal the head's
+root. A run that stops early asks for `tree_size` on its last page and checks the
+returned RFC 9162 consistency proof from its rebuilt root to the head. Leaving out,
+adding, reordering or editing a leaf changes the root, so the scan fails instead of
+passing silently.
+
+Every leaf whose `user_id` is the user's, or whose `username` is theirs, is kept and
+checked: an identity key other than the one the browser holds, a device key that
+changes for the same device id, a different key for this browser's device, a logged
+entry that the per-user audit left out, a device that the log shows active but the
+server's device list (`own_devices` in the audit response) omits, and a device the log
+revoked that the server still lists. After the first complete scan, new device and
+revocation entries made elsewhere are shown in the trust bar until the user
+acknowledges them; revocations made from this browser are recorded and not reported.
+
+The scan state (scanned size, compact range, entries about the user, pending notices)
+is kept per account in `localStorage`, so each run reads only new leaves. A run reads
+at most 40 pages (20,000 leaves) and resumes 30 seconds later; device checks that
+need the whole log wait until the scan has caught up. The first scan in a browser is a
+baseline: it does not report devices added before it, which the device list in
+settings shows. The leaf endpoint returns nothing beyond the public log.
 
 The full log is public (`GET /api/transparency/entries`, `/transparency`) for external
 monitors.
