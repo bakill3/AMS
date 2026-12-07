@@ -154,6 +154,45 @@ final class MerkleTree
     }
 
     /**
+     * Add a leaf hash to the compact range (the roots of the perfect subtrees, left to
+     * right) of a tree of $size leaves. Same algorithm as compactAppend in
+     * public/assets/transparency.js; it lets a reader rebuild a root leaf by leaf while
+     * keeping only O(log n) hashes.
+     *
+     * @param list<string> $frontier
+     * @return list<string>
+     */
+    public static function compactAppend(array $frontier, int $size, string $leafHash): array
+    {
+        $frontier[] = $leafHash;
+        for ($s = $size; $s % 2 === 1; $s = intdiv($s, 2)) {
+            $right = (string) array_pop($frontier);
+            $left = (string) array_pop($frontier);
+            $frontier[] = self::nodeHash($left, $right);
+        }
+
+        return $frontier;
+    }
+
+    /**
+     * The root of the tree a compact range covers.
+     *
+     * @param list<string> $frontier
+     */
+    public static function compactRoot(array $frontier): string
+    {
+        if ($frontier === []) {
+            return hash('sha256', '', true);
+        }
+        $root = $frontier[count($frontier) - 1];
+        for ($i = count($frontier) - 2; $i >= 0; $i--) {
+            $root = self::nodeHash($frontier[$i], $root);
+        }
+
+        return $root;
+    }
+
+    /**
      * @param list<string> $leaves
      * @return list<string>
      */

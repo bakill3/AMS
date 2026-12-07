@@ -28,6 +28,18 @@ final class MerkleTreeTest extends TestCase
         );
     }
 
+    public function testACompactRangeRebuildsEveryRoot(): void
+    {
+        $leaves = self::leaves(70);
+        $frontier = [];
+        self::assertSame(bin2hex(MerkleTree::root([])), bin2hex(MerkleTree::compactRoot($frontier)));
+        foreach ($leaves as $i => $leaf) {
+            $frontier = MerkleTree::compactAppend($frontier, $i, $leaf);
+            self::assertSame(bin2hex(MerkleTree::root(array_slice($leaves, 0, $i + 1))), bin2hex(MerkleTree::compactRoot($frontier)), 'size ' . ($i + 1));
+            self::assertLessThanOrEqual(7, count($frontier));
+        }
+    }
+
     public function testEveryInclusionProofVerifies(): void
     {
         for ($n = 1; $n <= 33; $n++) {

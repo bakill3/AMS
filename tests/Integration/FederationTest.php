@@ -26,6 +26,9 @@ final class FederationTest extends IntegrationTestCase
     /** @var callable(string, array<string, mixed>): array<string, mixed>|null */
     private $tamper = null;
 
+    /** @var callable(string, array<string, string>): void|null */
+    private $recorder = null;
+
     private function server(string $host): Federation
     {
         if (!isset($this->servers[$host])) {
@@ -67,6 +70,9 @@ final class FederationTest extends IntegrationTestCase
         foreach ($headers as $name => $value) {
             $server['HTTP_' . strtoupper(str_replace('-', '_', $name))] = $value;
         }
+        if ($this->recorder !== null) {
+            ($this->recorder)($url, $headers);
+        }
         $target = $this->server($host);
         try {
             if ($path === '/.well-known/ams') {
@@ -74,6 +80,9 @@ final class FederationTest extends IntegrationTestCase
             } elseif (preg_match('#^/api/federation/users/([^/]+)$#', $path, $m) === 1) {
                 $peer = $target->authenticate(new Request($method, $path, $query, [], $server, $body));
                 $out = $target->describeUser(rawurldecode($m[1]), (int) ($query['since'] ?? 0), $peer);
+            } elseif ($path === '/api/federation/log') {
+                $peer = $target->authenticate(new Request($method, $path, $query, [], $server, $body));
+                $out = $target->describeLog((int) $query['start'], (int) $query['end'], isset($query['tree_size']) ? (int) $query['tree_size'] : null, $peer);
             } else {
                 return ['status' => 404, 'body' => '{}'];
             }
@@ -212,6 +221,142 @@ final class FederationTest extends IntegrationTestCase
         }
     }
 
+    /**
+     * A revoked device, put back in the answer. Returns the tamper hook's view of it.
+     *
+     * @param callable(list<array<string, mixed>>, string): list<array<string, mixed>> $entries
+     */
+    private function resurrectRevokedDevice(callable $entries): string
+    {
+        $bob = $this->makeUser('bob');
+        $device = $this->addDevice($bob);
+        $this->appWithDatabase()->mls()->revokeDevice($bob['id'], $device['device_id']);
+        $deviceId = $device['device_id'];
+        $this->tamper = static function (string $path, array $out) use ($entries, $deviceId): array {
+            if (str_contains($path, '/api/federation/users/')) {
+                foreach ($out['entries'] as $e) {
+                    $p = json_decode($e['payload'], true);
+                    if (($p['type'] ?? null) === 'device' && $p['device_id'] === $deviceId) {
+                        $out['devices'][] = ['device_id' => $deviceId, 'mls_signature_public' => $p['mls_signature_public'], 'label' => 'phone'];
+                    }
+                }
+                $out['entries'] = $entries($out['entries'], $deviceId);
+            }
+
+            return $out;
+        };
+
+        return "{$bob['username']}@b.test";
+    }
+
+    public function testEntriesOutOfOrderAreRefused(): void
+    {
+        // Revocation first, binding after: replayed in served order the device is live.
+        $address = $this->resurrectRevokedDevice(static fn (array $entries): array => array_reverse($entries));
+        try {
+            $this->server('a.test')->lookup($address);
+            self::fail('A reordered answer brought a revoked device back.');
+        } catch (FederationException $e) {
+            self::assertStringContainsString('order', $e->getMessage());
+        }
+    }
+
+    public function testAnAnswerLeavingOutARevocationIsRefused(): void
+    {
+        $address = $this->resurrectRevokedDevice(static fn (array $entries, string $deviceId): array => array_values(array_filter(
+            $entries,
+            static fn (array $e): bool => !str_contains($e['payload'], '"device-revoked"'),
+        )));
+        try {
+            $this->server('a.test')->lookup($address);
+            self::fail('An answer without the revocation brought a revoked device back.');
+        } catch (FederationException $e) {
+            self::assertStringContainsString('every log entry', $e->getMessage());
+        }
+    }
+
+    public function testALogPageThatHidesTheRevocationIsRefused(): void
+    {
+        // The peer also rewrites the log pages it serves, so that its count of entries
+        // about the user agrees with the answer: the rebuilt root then differs from the head.
+        $address = $this->resurrectRevokedDevice(static fn (array $entries): array => array_values(array_filter(
+            $entries,
+            static fn (array $e): bool => !str_contains($e['payload'], '"device-revoked"'),
+        )));
+        $inner = $this->tamper;
+        $this->tamper = static function (string $path, array $out) use ($inner): array {
+            if ($path === '/api/federation/log') {
+                foreach ($out['entries'] as $i => $e) {
+                    if (str_contains($e['payload'], '"device-revoked"')) {
+                        $out['entries'][$i]['payload'] = str_replace('"device-revoked"', '"device-gone"', $e['payload']);
+                    }
+                }
+
+                return $out;
+            }
+
+            return $inner === null ? $out : $inner($path, $out);
+        };
+        try {
+            $this->server('a.test')->lookup($address);
+            self::fail('Rewritten log pages hid a revocation.');
+        } catch (FederationException $e) {
+            self::assertStringContainsString('do not match its signed tree head', $e->getMessage());
+        }
+    }
+
+    public function testAnEntryOfUnknownTypeIsNotTakenForAnIdentity(): void
+    {
+        $bob = $this->makeUser('bob');
+        $box = base64_encode(random_bytes(32));
+        $sign = base64_encode(random_bytes(32));
+        // `"type": true` matched `case 'identity'` in a loose switch.
+        $append = new \ReflectionMethod($this->appWithDatabase()->transparency(), 'appendPayload');
+        $append->invoke($this->appWithDatabase()->transparency(), $bob['id'], ['type' => true, 'user_id' => $bob['id'], 'username' => $bob['username'], 'box_public' => $box, 'sign_public' => $sign]);
+        $this->tamper = static function (string $path, array $out) use ($box, $sign): array {
+            if (str_contains($path, '/api/federation/users/')) {
+                $out['user']['box_public'] = $box;
+                $out['user']['sign_public'] = $sign;
+            }
+
+            return $out;
+        };
+        try {
+            $this->server('a.test')->lookup("{$bob['username']}@b.test");
+            self::fail('An entry of type true was taken for an identity.');
+        } catch (FederationException $e) {
+            self::assertStringContainsString('unknown type', $e->getMessage());
+        }
+    }
+
+    public function testALongLogIsReadOverSeveralLookups(): void
+    {
+        $bob = $this->makeUser('bob');
+        $app = $this->appWithDatabase();
+        // Make sure the log is longer than one page whatever ran before.
+        for ($i = $app->transparency()->size(); $i <= Federation::LOG_PAGE; $i++) {
+            $app->transparency()->appendDevice($bob['id'], $bob['username'], 'filler' . $i, random_bytes(32));
+            $app->transparency()->appendDeviceRevocation($bob['id'], $bob['username'], 'filler' . $i);
+        }
+        $this->server('b.test');
+        $a = new Federation('a.test', $app->transparency(), $app->suitePolicy(), $app->users(), $app->devices(), new Peers($app->pdo()), $this->transport(), $app->redis(), true, 1);
+        $this->servers['a.test'] = $a;
+
+        $size = $app->transparency()->size();
+        $refusals = 0;
+        for ($try = 0; $try < 100; $try++) {
+            try {
+                $found = $a->lookup("{$bob['username']}@b.test");
+                break;
+            } catch (FederationException $e) {
+                self::assertStringContainsString('Still reading the log', $e->getMessage());
+                $refusals++;
+            }
+        }
+        self::assertSame((int) ceil($size / Federation::LOG_PAGE) - 1, $refusals, 'one page per lookup, each proven against the head by consistency');
+        self::assertSame($bob['username'] . '@b.test', $found['address'] ?? null);
+    }
+
     public function testIncomingRequestsMustBeSignedByAPinnedServerAndAreGoodOnce(): void
     {
         $a = $this->server('a.test');
@@ -221,7 +366,7 @@ final class FederationTest extends IntegrationTestCase
 
         $this->assertHttpError(401, fn () => $b->authenticate(new Request('GET', $path, [], [], ['REQUEST_URI' => $path])), 'no signature');
 
-        $headers = $a->sign('GET', $path . '?since=0');
+        $headers = $a->sign('b.test', 'GET', $path . '?since=0');
         $server = ['REQUEST_URI' => $path . '?since=0'];
         foreach ($headers as $k => $v) {
             $server['HTTP_' . strtoupper(str_replace('-', '_', $k))] = $v;
@@ -232,9 +377,43 @@ final class FederationTest extends IntegrationTestCase
         $server['HTTP_AMS_SIGNATURE'] = base64_encode(random_bytes(64));
         $this->assertHttpError(401, fn () => $b->authenticate(new Request('GET', $path, ['since' => '0'], [], $server)), 'forged');
 
-        $stale = $a->sign('GET', $path . '?since=0');
+        $stale = $a->sign('b.test', 'GET', $path . '?since=0');
         $server2 = ['REQUEST_URI' => $path . '?since=0', 'HTTP_AMS_SERVER' => 'a.test', 'HTTP_AMS_TIMESTAMP' => (string) (time() - 3600), 'HTTP_AMS_NONCE' => $stale['AMS-Nonce'], 'HTTP_AMS_SIGNATURE' => $stale['AMS-Signature']];
         $this->assertHttpError(401, fn () => $b->authenticate(new Request('GET', $path, ['since' => '0'], [], $server2)), 'old timestamp');
+    }
+
+    public function testARequestSignedForOneServerIsRefusedByAnother(): void
+    {
+        $bob = $this->makeUser('bob');
+        $a = $this->server('a.test');
+        $c = $this->server('c.test');
+        $this->appWithDatabase()->pdo()->exec("DELETE FROM federation_peers WHERE host = 'c.test'");
+        $seen = [];
+        $this->recorder = static function (string $url, array $headers) use (&$seen): void {
+            $seen[] = [$url, $headers];
+        };
+        $a->lookup("{$bob['username']}@b.test");
+        $this->recorder = null;
+
+        // a.test's signed request to b.test, replayed by b.test to c.test before the
+        // nonce reaches c.test, must not pass as a.test talking to c.test.
+        [$url, $headers] = array_values(array_filter($seen, static fn (array $r) => str_contains($r[0], '/api/federation/users/')))[0];
+        $parts = parse_url($url);
+        $uri = $parts['path'] . '?' . $parts['query'];
+        parse_str($parts['query'], $query);
+        $server = ['REQUEST_URI' => $uri];
+        foreach ($headers as $k => $v) {
+            $server['HTTP_' . strtoupper(str_replace('-', '_', $k))] = $v;
+        }
+        // The servers in this test share one Redis; separate servers do not share nonces.
+        $this->appWithDatabase()->redis()->del('ams:rl:fed-first:0.0.0.0', "ams:fed:seen:a.test:{$headers['AMS-Nonce']}");
+        try {
+            $c->authenticate(new Request('GET', $parts['path'], $query, [], $server));
+            self::fail('c.test accepted a request a.test signed for b.test.');
+        } catch (HttpError $e) {
+            self::assertSame(401, $e->status);
+            self::assertStringContainsString('signature does not verify', $e->getMessage());
+        }
     }
 
     public function testAddressesAreParsedStrictly(): void

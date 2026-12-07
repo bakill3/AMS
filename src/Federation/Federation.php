@@ -28,7 +28,8 @@ use Deost\Ams\Transparency\TransparencyLog;
 final class Federation
 {
     public const DOC_CONTEXT = 'ams:server-doc:v1:';
-    public const S2S_CONTEXT = 'ams:s2s:v1:';
+    /** v2 signs the receiving host too, so a request meant for one peer fails at every other. */
+    public const S2S_CONTEXT = 'ams:s2s:v2:';
     public const CLOCK_SKEW_SECONDS = 300;
     /**
      * A known peer's document is cached for ten minutes, so an honest peer costs about one
@@ -44,6 +45,15 @@ final class Federation
      * up 30 addresses a minute at its own server, so this allows a few busy accounts.
      */
     public const USER_LOOKUPS_PER_PEER = 120;
+    /**
+     * Before trusting a lookup, this server reads every leaf of the peer's log it has not
+     * read yet (LOG_PAGE leaves per request, at most LOG_PAGES_PER_LOOKUP requests per
+     * lookup; a longer backlog carries over to the next lookup). A peer serves at most
+     * LOG_PAGES_PER_PEER pages a minute to any one server.
+     */
+    public const LOG_PAGE = 500;
+    public const LOG_PAGES_PER_LOOKUP = 20;
+    public const LOG_PAGES_PER_PEER = 600;
 
     private readonly RateLimiter $limiter;
 
@@ -57,6 +67,7 @@ final class Federation
         private readonly Transport $transport,
         private readonly \Redis $redis,
         private readonly bool $allowPlainHttp = false,
+        private readonly int $logPagesPerLookup = self::LOG_PAGES_PER_LOOKUP,
     ) {
         $this->limiter = new RateLimiter($redis);
     }
@@ -83,7 +94,7 @@ final class Federation
             'host' => $this->host(),
             'log_public_key' => base64_encode($this->log->publicKey()),
             'ciphersuites' => $this->policy->allowed,
-            'endpoints' => ['users' => '/api/federation/users/{username}'],
+            'endpoints' => ['users' => '/api/federation/users/{username}', 'log' => '/api/federation/log'],
         ];
 
         return $body + ['signature' => base64_encode($this->log->sign(self::DOC_CONTEXT . self::canonical($body)))];
@@ -107,11 +118,12 @@ final class Federation
     }
 
     /**
-     * Headers that let the peer verify this request came from this server.
+     * Headers that let `$to` verify this request came from this server and was meant
+     * for it.
      *
      * @return array<string, string>
      */
-    public function sign(string $method, string $path, string $body = ''): array
+    public function sign(string $to, string $method, string $path, string $body = ''): array
     {
         $timestamp = (string) time();
         $nonce = bin2hex(random_bytes(16));
@@ -120,7 +132,7 @@ final class Federation
             'AMS-Server' => $this->host(),
             'AMS-Timestamp' => $timestamp,
             'AMS-Nonce' => $nonce,
-            'AMS-Signature' => base64_encode($this->log->sign(self::signedMessage($this->host(), $method, $path, $timestamp, $nonce, $body))),
+            'AMS-Signature' => base64_encode($this->log->sign(self::signedMessage($this->host(), self::validHost($to), $method, $path, $timestamp, $nonce, $body))),
         ];
     }
 
@@ -140,12 +152,12 @@ final class Federation
         $this->peer($host);
         $json = json_encode($body, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES);
 
-        return $this->transport->request('POST', $this->origin($host) . $path, $this->sign('POST', $path, $json) + ['Content-Type' => 'application/json'], $json);
+        return $this->transport->request('POST', $this->origin($host) . $path, $this->sign($host, 'POST', $path, $json) + ['Content-Type' => 'application/json'], $json);
     }
 
-    private static function signedMessage(string $host, string $method, string $path, string $timestamp, string $nonce, string $body): string
+    private static function signedMessage(string $from, string $to, string $method, string $path, string $timestamp, string $nonce, string $body): string
     {
-        return self::S2S_CONTEXT . $host . "\n" . strtoupper($method) . "\n" . $path . "\n" . $timestamp . "\n" . $nonce . "\n" . hash('sha256', $body);
+        return self::S2S_CONTEXT . $from . "\n" . $to . "\n" . strtoupper($method) . "\n" . $path . "\n" . $timestamp . "\n" . $nonce . "\n" . hash('sha256', $body);
     }
 
     /**
@@ -206,7 +218,7 @@ final class Federation
         }
         $peer = $this->peer($host);
         $path = '/api/federation/users/' . rawurlencode($username) . '?since=' . $peer['tree_size'];
-        $res = $this->transport->request('GET', $this->origin($host) . $path, $this->sign('GET', $path));
+        $res = $this->transport->request('GET', $this->origin($host) . $path, $this->sign($host, 'GET', $path));
         if ($res['status'] === 404) {
             throw new FederationException("No one called {$username} on {$host}.");
         }
@@ -222,15 +234,28 @@ final class Federation
         if (($user['username'] ?? null) !== $username || !is_string($user['box_public'] ?? null) || !is_string($user['sign_public'] ?? null)) {
             throw new FederationException("{$host} answered about a different user.");
         }
+        // Read the rest of the peer's log up to this head, so that this server knows how
+        // many entries name the user and can refuse an answer that leaves one out.
+        $this->readLog($peer, $head);
+        $expected = $this->peers->entriesAbout($host, $username);
+        if ($expected['scanned'] !== $head['tree_size']) {
+            // Another lookup stored a different stretch of the log at the same moment.
+            throw new FederationException("The log of {$host} changed while it was being read; try again.");
+        }
 
-        // Replay the user's log entries, each proven to be in the tree the head commits
-        // to, and require that what they say matches what the server claims now.
+        // Replay the user's log entries in log order, each proven to be in the tree the
+        // head commits to, and require that what they say matches what the server claims now.
         $identity = null;
         $boundDevices = [];
+        $previous = -1;
         foreach ($data['entries'] as $entry) {
             if (!is_array($entry) || !is_int($entry['index'] ?? null) || !is_string($entry['payload'] ?? null) || !is_array($entry['proof'] ?? null)) {
                 throw new FederationException("{$host} served a malformed log entry.");
             }
+            if ($entry['index'] <= $previous || $entry['index'] >= $head['tree_size']) {
+                throw new FederationException("{$host} served log entries out of order.");
+            }
+            $previous = $entry['index'];
             $proof = array_values(array_map(static fn ($p) => is_string($p) ? (string) hex2bin($p) : '', $entry['proof']));
             if (!MerkleTree::verifyInclusion(MerkleTree::leafHash($entry['payload']), $entry['index'], $head['tree_size'], $proof, (string) hex2bin($head['root_hash']))) {
                 throw new FederationException("{$host} served a log entry that is not in its tree.");
@@ -239,14 +264,27 @@ final class Federation
             if (!is_array($payload) || ($payload['username'] ?? null) !== $username) {
                 throw new FederationException("{$host} served a log entry for someone else.");
             }
-            // match compares strictly; a switch would take `"type": true` for 'identity'. A type
-            // the log does not have is refused rather than skipped (internal review 2, finding 4).
-            match ($payload['type'] ?? null) {
-                'identity' => $identity = $payload,
-                'device' => $boundDevices[(string) ($payload['device_id'] ?? '')] = (string) ($payload['mls_signature_public'] ?? ''),
-                'device-revoked' => $boundDevices = array_diff_key($boundDevices, [(string) ($payload['device_id'] ?? '') => true]),
-                default => throw new FederationException("{$host} served a log entry of an unknown type."),
-            };
+            $type = $payload['type'] ?? null;
+            if ($type === 'identity') {
+                if (!is_string($payload['box_public'] ?? null) || !is_string($payload['sign_public'] ?? null)) {
+                    throw new FederationException("{$host} served a malformed identity entry.");
+                }
+                $identity = $payload;
+            } elseif ($type === 'device' || $type === 'device-revoked') {
+                if (!is_string($payload['device_id'] ?? null) || ($type === 'device' && !is_string($payload['mls_signature_public'] ?? null))) {
+                    throw new FederationException("{$host} served a malformed device entry.");
+                }
+                if ($type === 'device') {
+                    $boundDevices[$payload['device_id']] = $payload['mls_signature_public'];
+                } else {
+                    unset($boundDevices[$payload['device_id']]);
+                }
+            } else {
+                throw new FederationException("{$host} served a log entry of an unknown type.");
+            }
+        }
+        if (count($data['entries']) !== $expected['entries'] || $previous !== $expected['last_index']) {
+            throw new FederationException("{$host} did not serve every log entry about {$username}: its log has {$expected['entries']}, the answer " . count($data['entries']) . '.');
         }
         if ($identity === null) {
             throw new FederationException("{$host} has no identity entry for {$username} in its log.");
@@ -308,11 +346,107 @@ final class Federation
         return ['tree_size' => $size, 'root_hash' => $root];
     }
 
+    /**
+     * Read the peer's log leaves from where this server last stopped up to $head (at most
+     * LOG_PAGES_PER_LOOKUP pages), rebuild the tree from them and require its root to be
+     * the head's root, or, when the backlog is longer, a prefix of it by a consistency
+     * proof. Only then are the leaves counted per username, which is what lets lookup()
+     * see that an answer left an entry out. Throws while the backlog is not yet read.
+     *
+     * @param array{host: string, log_public_key: non-empty-string, tree_size: int, root_hash: ?string} $peer
+     * @param array{tree_size: int, root_hash: string} $head
+     */
+    private function readLog(array $peer, array $head): void
+    {
+        $host = $peer['host'];
+        $scan = $this->peers->scan($host);
+        $from = $scan['size'];
+        $size = $from;
+        $frontier = $scan['frontier'];
+        $headRoot = (string) hex2bin($head['root_hash']);
+        if ($size > $head['tree_size']) {
+            throw new FederationException("The log of {$host} shrank from {$size} to {$head['tree_size']} entries.");
+        }
+        $target = min($head['tree_size'], $size + self::LOG_PAGE * max(1, $this->logPagesPerLookup));
+        $users = [];
+        $consistency = [];
+        while ($size < $target) {
+            $end = min($target, $size + self::LOG_PAGE);
+            // Only the last page of a run that stops short of the head needs a proof.
+            $path = "/api/federation/log?start={$size}&end={$end}" . ($end === $target && $end < $head['tree_size'] ? "&tree_size={$head['tree_size']}" : '');
+            $res = $this->transport->request('GET', $this->origin($host) . $path, $this->sign($host, 'GET', $path));
+            if ($res['status'] !== 200) {
+                throw new FederationException("{$host} refused to serve its log (HTTP {$res['status']}).");
+            }
+            $data = json_decode($res['body'], true);
+            if (!is_array($data) || !is_array($data['entries'] ?? null) || !array_is_list($data['entries']) || count($data['entries']) !== $end - $size) {
+                throw new FederationException("{$host} served a malformed page of its log.");
+            }
+            foreach ($data['entries'] as $entry) {
+                if (!is_array($entry) || ($entry['index'] ?? null) !== $size || !is_string($entry['payload'] ?? null)) {
+                    throw new FederationException("{$host} served its log out of order.");
+                }
+                $frontier = MerkleTree::compactAppend($frontier, $size, MerkleTree::leafHash($entry['payload']));
+                $payload = json_decode($entry['payload'], true);
+                $name = is_array($payload) ? ($payload['username'] ?? null) : null;
+                if (is_string($name) && $name !== '' && strlen($name) <= 64) {
+                    $users[$name] = ['entries' => ($users[$name]['entries'] ?? 0) + 1, 'last_index' => $size];
+                }
+                $size++;
+            }
+            $consistency = is_array($data['consistency'] ?? null) ? array_values($data['consistency']) : [];
+        }
+        $root = MerkleTree::compactRoot($frontier);
+        $matches = $size === $head['tree_size']
+            ? hash_equals($headRoot, $root)
+            : MerkleTree::verifyConsistency($size, $head['tree_size'], $root, $headRoot, array_map(static fn ($p) => is_string($p) ? (string) hex2bin($p) : '', $consistency));
+        if (!$matches) {
+            throw new FederationException("The log entries {$host} served do not match its signed tree head.");
+        }
+        if ($size > $from) {
+            // A concurrent lookup may have stored the same leaves first; then its counts stand.
+            $this->peers->recordScan($host, $from, $size, $frontier, $users);
+        }
+        if ($size < $head['tree_size']) {
+            throw new FederationException("Still reading the log of {$host} ({$size} of {$head['tree_size']} entries); try again in a moment.");
+        }
+    }
+
     /* ----------------------------------------------------------------------- */
     /* Incoming                                                                 */
     /* ----------------------------------------------------------------------- */
 
-    /** Verify that a request was signed by the server it names. Returns that host. */
+    /**
+     * Leaves [start, end) of this server's log for a peer that reads it to see every entry
+     * about the users it looks up; with tree_size, also a consistency proof from `end` to
+     * that size, for a reader that stops short of the head. The log is public anyway; the
+     * limit keeps one peer from making this server hash the tree in a loop.
+     *
+     * @return array{entries: list<array{index: int, payload: string}>, consistency: list<string>|null}
+     */
+    public function describeLog(int $start, int $end, ?int $treeSize, string $peer): array
+    {
+        if (!$this->limiter->attempt("fed-log:{$peer}", self::LOG_PAGES_PER_PEER, 60)) {
+            throw new HttpError(429, 'Too many log requests from this server; try again in a minute.');
+        }
+        $size = $this->log->size();
+        if ($start < 0 || $end <= $start || $end - $start > self::LOG_PAGE || $end > $size) {
+            throw new HttpError(422, sprintf('Give 0 <= start < end <= %d, at most %d leaves apart.', $size, self::LOG_PAGE));
+        }
+        if ($treeSize !== null && ($treeSize < $end || $treeSize > $size)) {
+            throw new HttpError(422, 'tree_size must be between end and the current log size.');
+        }
+
+        return [
+            'entries' => $this->log->leafRange($start, $end),
+            'consistency' => $treeSize === null || $treeSize === $end ? null : $this->log->consistencyBetween($end, $treeSize),
+        ];
+    }
+
+    /**
+     * Verify that a request was signed by the server it names, for this server. Returns
+     * the sender's host.
+     */
     public function authenticate(Request $request): string
     {
         $this->host();
@@ -341,7 +475,7 @@ final class Federation
             throw new HttpError(401, $e->getMessage());
         }
         $raw = base64_decode($signature, true);
-        if ($raw === false || $raw === '' || !sodium_crypto_sign_verify_detached($raw, self::signedMessage($host, $request->method, $request->path . ($request->rawQuery() !== '' ? '?' . $request->rawQuery() : ''), $timestamp, $nonce, $request->body()), $peer['log_public_key'])) {
+        if ($raw === false || $raw === '' || !sodium_crypto_sign_verify_detached($raw, self::signedMessage($host, strtolower($this->host()), $request->method, $request->path . ($request->rawQuery() !== '' ? '?' . $request->rawQuery() : ''), $timestamp, $nonce, $request->body()), $peer['log_public_key'])) {
             throw new HttpError(401, 'The request signature does not verify under the pinned key of ' . $host . '.');
         }
         // Each nonce is good once per peer, within the clock window.

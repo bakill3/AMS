@@ -289,6 +289,22 @@ CREATE TABLE IF NOT EXISTS federation_peers (
     last_seen_at    DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+-- How far this server has read each peer's log, leaf by leaf (log_frontier holds the
+-- 32-byte roots of the compact range), so a lookup can tell whether the peer served
+-- every entry about a user rather than a chosen few.
+ALTER TABLE federation_peers ADD COLUMN IF NOT EXISTS log_scanned BIGINT UNSIGNED NOT NULL DEFAULT 0;
+ALTER TABLE federation_peers ADD COLUMN IF NOT EXISTS log_frontier VARBINARY(2048) NOT NULL DEFAULT '';
+
+-- Per peer and username: how many of the leaves read so far name that user, and the last.
+CREATE TABLE IF NOT EXISTS federation_remote_users (
+    host        VARCHAR(253)    NOT NULL,
+    username    VARBINARY(64)   NOT NULL,
+    entries     INT UNSIGNED    NOT NULL,
+    last_index  BIGINT UNSIGNED NOT NULL,
+    PRIMARY KEY (host, username),
+    CONSTRAINT fk_remote_users_peer FOREIGN KEY (host) REFERENCES federation_peers (host) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 -- Account recovery. The browser derives two keys from a random recovery code it shows the
 -- user once: one proves possession to the server, the other wraps the identity. The server
 -- holds a hash of the first and the ciphertext under the second, and can open neither.

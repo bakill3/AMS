@@ -36,6 +36,12 @@ final class DeliveryService
      */
     public const MAX_DELIVERY_KEYS = 4;
     public const DELIVERY_KEY_WINDOW = 30 * 86400;
+    /**
+     * Sealed posts a group accepts per window from this server's clients, and forwarded
+     * messages it accepts per window from each peer server.
+     */
+    public const SEALED_PER_GROUP = 300;
+    public const SEALED_WINDOW = 10;
 
     public function __construct(
         private readonly DeviceRepository $devices,

@@ -645,6 +645,12 @@ final class FederatedConversations
                         throw new HttpError(403, 'The delivery tag does not match this group and epoch.');
                     }
                 }
+                // Every message goes on to all other mirrors, so each peer gets the
+                // group's local sealed budget for itself: one peer cannot flood the
+                // others, nor use up what this server's own members may send.
+                if ($this->limiter !== null && !$this->limiter->attempt("fwd:{$host}:{$conversationId}", DeliveryService::SEALED_PER_GROUP, DeliveryService::SEALED_WINDOW)) {
+                    throw new HttpError(429, "{$host} is forwarding messages to this group too quickly.");
+                }
                 try {
                     $row = $this->messages->createFederated($conversationId, $epoch, 'message', self::blob($body['blob'] ?? null, 'message'), null, null, $sender['address'] ?? null, null, $tag);
                 } catch (\PDOException $e) {

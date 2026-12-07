@@ -797,10 +797,15 @@ rule a witness applies to a log.
 
 **Server-to-server requests** carry `AMS-Server`, `AMS-Timestamp` (Unix seconds),
 `AMS-Nonce` (16 random bytes, hex) and `AMS-Signature`: the caller's log key over
-`"ams:s2s:v1:" ‖ host ‖ "\n" ‖ METHOD ‖ "\n" ‖ path-and-query ‖ "\n" ‖ timestamp ‖
-"\n" ‖ nonce ‖ "\n" ‖ SHA-256(body)`. The receiver fetches and pins the caller's
-document if it has not already, allows 300 s of clock skew, and accepts each nonce
-once per caller.
+`"ams:s2s:v2:" ‖ sender host ‖ "\n" ‖ receiver host ‖ "\n" ‖ METHOD ‖ "\n" ‖
+path-and-query ‖ "\n" ‖ timestamp ‖ "\n" ‖ nonce ‖ "\n" ‖ SHA-256(body)`. The receiver
+fetches and pins the caller's document if it has not already, verifies the signature
+with its own `AMS_HOST` as the receiver host, allows 300 s of clock skew, and accepts
+each nonce once per caller. Naming the receiver matters because an origin sends every
+mirror nearly the same body: without it, one mirror could replay its copy to another
+mirror before the origin's own copy arrived (internal review 2, finding 7). v1
+signatures, which did not name the receiver, are not accepted; there is no transition
+window, since no deployed servers depend on the old form.
 
 **Looking a user up.** A signed-in user may ask their own server about `name@host`
 (`GET /api/federation/lookup?address=`). The server asks the peer
@@ -808,14 +813,40 @@ once per caller.
 the last time this server verified it. The peer answers with the user's keys and
 active devices, its signed head, every log entry for that user with an inclusion proof,
 and a consistency proof from `n`. The asking server verifies the head under the pinned
-key, refuses a head smaller than `n`, verifies the consistency proof, verifies every
-inclusion proof, replays the entries (identity, device, device-revoked) and requires
-that the keys and the device set the peer claims are exactly what its log vouches for.
-Only then does the client get an answer, together with the peer's tree size and root so
-that a browser can later compare notes with that log's own witnesses. The asking server
-remembers the head, so the peer's log can only ever extend what it showed before.
+key, refuses a head smaller than `n`, verifies the consistency proof and every
+inclusion proof, and requires the entries in strictly ascending index order. It
+replays them (only the types `identity`, `device` and `device-revoked`, compared
+exactly; any other type refuses the answer) and requires that the keys and the device
+set the peer claims are exactly what its log vouches for.
 
-What a peer learns from a lookup: which server asked, about whom, and when.
+Inclusion proofs show that the served entries are in the log, not that they are all the
+entries about the user: a peer could leave out a later revocation or a newer identity
+key. So before accepting an answer the asking server reads the peer's log itself,
+`GET /api/federation/log?start=&end=[&tree_size=]` (signed like every other request;
+at most 500 leaves a page, 600 pages a minute per asking server), from the leaf where it
+last stopped up to the new head. It rebuilds the tree from the leaves with a compact
+range (the same construction as the browser's self-audit in section 6) and requires its
+root to equal the head's root; when it stops short of the head, the page carries a
+consistency proof from where it stopped. Only then does it count, per username, how
+many leaves name that user and which was last, and store the counts with the compact
+range in `federation_peers` and `federation_remote_users`. An answer must contain
+exactly that many entries, ending at that index (internal review 2, finding 3). A lookup
+reads at most 10,000 new leaves; a peer with a longer backlog is refused until later
+lookups have caught up.
+
+What this does not cover. The counts describe the log the peer showed this server: a
+peer that shows different servers different logs (a split view) is not caught here,
+since nothing ties the head it signed for this server to the one others see. The peer's
+`/api/transparency/head` already publishes its witness cosignatures and
+consistency proofs from them, but the witness keys are named by the peer itself, so
+checking them proves nothing unless the asking server is configured with witness keys
+it trusts for that peer; that is not implemented. The client gets the peer's tree size
+and root with every answer so that it can compare notes with that log's witnesses. The
+asking server remembers the head, so the peer's log can only ever extend what it showed
+before.
+
+What a peer learns from a lookup: which server asked, about whom, and when. Reading the
+log reveals nothing more, since the log is public.
 
 **Conversations across servers.** An MLS conversation may include `name@host` members.
 The server of whoever creates it is its *origin*: it orders commits and application
@@ -852,7 +883,15 @@ traffic as described above.
 - *Sealed sender.* A delivery key registered on any server is relayed to the origin and
   from there to every mirror. A sealed post to a mirror is forwarded without a sender,
   with its tag; the origin verifies the tag under the same delivery key before storing
-  the row, so a mirror cannot inject messages in a group it is merely relaying.
+  the row, so a server that holds no delivery key for the epoch cannot post into the
+  group. Every mirror does hold the raw delivery keys, though (it must, to check its own
+  members' tags), so a mirror can compute valid tags and post sealed rows itself. Such
+  rows are MLS ciphertext that no member can decrypt unless the mirror also holds a
+  leaf, so the effect is noise and load, not forged messages. The origin accepts at most
+  300 forwarded messages per 10 s from each peer server per conversation, the same
+  budget the group has for sealed posts from its own server's clients, and each peer's
+  budget is separate, so a misbehaving mirror cannot use up the others' or the local
+  members' share (internal review 2, finding 10).
 - *Commits.* Only members on the origin may add or remove people. Members elsewhere may
   commit a self-update, add their own devices, and drop leaves that their own server or
   the leaf's home server reported revoked. The origin advances the epoch, stores the
@@ -869,8 +908,12 @@ traffic as described above.
   conversation, and is retried with a growing delay, while other conversations to the
   same server keep moving. Several workers may share a queue; each claims a row with a
   short lease before sending it, so no row goes out twice at once. A request also tries
-  to deliver right away. A mirror answers a repeated delivery idempotently, by the
-  origin's message id, and the signed-request nonce refuses a replayed request outright.
+  to deliver right away, but starts no new send after 1.5 s and hands what is left back
+  to the worker, so a slow peer delays a user's request by at most that plus one
+  transport timeout (8 s). Every peer answer is read into memory and capped at 4 MiB,
+  announced or not. A mirror answers a repeated delivery idempotently, by the
+  origin's message id, the signed-request nonce refuses a replayed request outright, and
+  a request signed for one server does not verify at any other.
 
 What a server learns about a conversation it mirrors or hosts: which servers and
 addresses are in it, when each row was posted, and its size, padded to the buckets of

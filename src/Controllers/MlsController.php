@@ -9,6 +9,7 @@ use Deost\Ams\Http\HttpError;
 use Deost\Ams\Http\Request;
 use Deost\Ams\Http\Response;
 use Deost\Ams\Mls\ConversationUid;
+use Deost\Ams\Mls\DeliveryService;
 use Deost\Ams\Mls\RelayGate;
 
 /** HTTP face of the MLS delivery service. Blobs travel as base64; the service decodes and validates them. */
@@ -262,7 +263,7 @@ final class MlsController extends Controller
         // The per-group limit is charged only after the tag verifies: anyone can send a
         // forged tag, and charging those would let a stranger silence the group.
         $admit = function () use ($id): void {
-            if (!$this->app->rateLimiter()->attempt("sealed:{$id}", 300, 10)) {
+            if (!$this->app->rateLimiter()->attempt("sealed:{$id}", DeliveryService::SEALED_PER_GROUP, DeliveryService::SEALED_WINDOW)) {
                 throw new HttpError(429, 'Slow down a little - this group is receiving messages very quickly.');
             }
         };

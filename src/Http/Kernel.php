@@ -32,6 +32,7 @@ final class Kernel
             ->get('/health', [HealthController::class, 'show'], $public)
             ->get('/.well-known/ams', [PublicController::class, 'serverDocument'], $public)
             ->get('/api/federation/users/{username}', [PublicController::class, 'federatedUser'], $public)
+            ->get('/api/federation/log', [PublicController::class, 'federatedLog'], $public)
             ->post('/api/federation/key-packages', [FederationController::class, 'keyPackages'], $public)
             ->post('/api/federation/conversations', [FederationController::class, 'announce'], $public)
             ->post('/api/federation/conversations/{id}/events', [FederationController::class, 'event'], $public)

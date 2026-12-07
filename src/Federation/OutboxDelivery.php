@@ -11,30 +11,53 @@ namespace Deost\Ams\Federation;
  */
 final class OutboxDelivery
 {
+    /**
+     * Time a user's request may spend sending what it queued, in seconds. A row already
+     * on the wire still runs to the transport timeout, so the worst case is this plus one
+     * request; whatever is left goes to the worker (bin/ams federation:deliver).
+     */
+    public const REQUEST_BUDGET_SECONDS = 1.5;
+    public const REQUEST_ROWS = 20;
+
+    /** @var \Closure(): float */
+    private readonly \Closure $clock;
+
+    /** @param (\Closure(): float)|null $clock seconds, for tests */
     public function __construct(
         private readonly Federation $federation,
         private readonly Outbox $outbox,
+        ?\Closure $clock = null,
     ) {
+        $this->clock = $clock ?? static fn (): float => microtime(true);
     }
 
     /**
      * Deliver what is queued for this server: the head of each due stream, then the
-     * next head, until nothing is due or $limit rows went out. A failed row parks only
-     * its own stream, so nothing behind it overtakes it and other conversations to the
-     * same peer keep moving.
+     * next head, until nothing is due, $limit rows went out or $seconds have passed. A
+     * failed row parks only its own stream, so nothing behind it overtakes it and other
+     * conversations to the same peer keep moving. Rows claimed but not sent in time are
+     * released at once rather than left under their lease.
      *
      * @return array{sent: int, failed: int, dropped: int}
      */
-    public function deliver(int $limit = 100): array
+    public function deliver(int $limit = 100, ?float $seconds = null): array
     {
         $stats = ['sent' => 0, 'failed' => 0, 'dropped' => 0];
         if (!$this->federation->enabled()) {
             return $stats;
         }
+        $start = ($this->clock)();
         $budget = $limit;
         while ($budget > 0 && ($batch = $this->outbox->claim($this->federation->host(), $budget)) !== []) {
             $budget -= count($batch);
-            foreach ($batch as $row) {
+            foreach ($batch as $i => $row) {
+                if ($seconds !== null && ($this->clock)() - $start >= $seconds) {
+                    foreach (array_slice($batch, $i) as $left) {
+                        $this->outbox->release($left['id']);
+                    }
+
+                    return $stats;
+                }
                 $this->deliverRow($row, $stats);
             }
         }
@@ -74,11 +97,14 @@ final class OutboxDelivery
         }
     }
 
-    /** Best effort, right after a request queued something; the worker retries the rest. */
+    /**
+     * Best effort, right after a request queued something, within a small time budget so
+     * a slow peer cannot hold a user's request; the worker sends and retries the rest.
+     */
     public function flush(): void
     {
         try {
-            $this->deliver(50);
+            $this->deliver(self::REQUEST_ROWS, self::REQUEST_BUDGET_SECONDS);
         } catch (\Throwable $e) {
             error_log('federation outbox: ' . $e->getMessage());
         }

@@ -40,6 +40,16 @@ final class PublicController extends Controller
         return Response::json($federation->describeUser($username, $request->queryInt('since') ?? 0, $peer));
     }
 
+    /** Server-to-server: a page of the transparency log, for a peer checking completeness. */
+    public function federatedLog(Request $request): Response
+    {
+        $federation = $this->app->federation();
+        $peer = $federation->authenticate($request);
+        $treeSize = $request->query('tree_size') === null ? null : ($request->queryInt('tree_size') ?? -1);
+
+        return Response::json($federation->describeLog($request->queryInt('start') ?? -1, $request->queryInt('end') ?? -1, $treeSize, $peer));
+    }
+
     public function ledgerPage(Request $request): Response
     {
         return View::page('ledger', [

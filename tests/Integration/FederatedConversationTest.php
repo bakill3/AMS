@@ -100,6 +100,9 @@ final class FederatedConversationTest extends IntegrationTestCase
             } elseif (preg_match('#^/api/federation/users/([^/]+)$#', $path, $m) === 1) {
                 $target['federation']->authenticate($request);
                 $out = $target['federation']->describeUser(rawurldecode($m[1]), (int) ($query['since'] ?? 0));
+            } elseif ($path === '/api/federation/log') {
+                $peer = $target['federation']->authenticate($request);
+                $out = $target['federation']->describeLog((int) $query['start'], (int) $query['end'], isset($query['tree_size']) ? (int) $query['tree_size'] : null, $peer);
             } elseif ($path === '/api/federation/key-packages') {
                 $out = $target['federated']->receiveKeyPackageClaim($target['federation']->authenticate($request), $json['usernames'] ?? []);
             } elseif ($path === '/api/federation/conversations') {
@@ -359,6 +362,30 @@ final class FederatedConversationTest extends IntegrationTestCase
         self::assertLessThan((int) $two['id'], (int) $one['id'], 'delivered in the order they were sent');
     }
 
+    public function testDeliveryFromARequestStopsAtItsTimeBudget(): void
+    {
+        $s = $this->openConversation();
+        $a = $this->server('a.test');
+
+        $this->online = false;
+        for ($i = 0; $i < 3; $i++) {
+            $a['mls']->send($s['alice']['id'], $s['aDev']['device_id'], $s['origin'], 1, self::blob());
+        }
+        $this->appWithDatabase()->pdo()->exec('UPDATE federation_outbox SET next_attempt_at = NOW(3)');
+        $this->online = true;
+
+        // Each send "takes" a second against a budget of 1.5: after two, the rest waits
+        // for the worker, released rather than held under a lease.
+        $now = 0.0;
+        $clock = static function () use (&$now): float {
+            return $now += 1.0;
+        };
+        $slow = new OutboxDelivery($a['federation'], new Outbox($this->appWithDatabase()->pdo()), $clock);
+        self::assertSame(1, $slow->deliver(100, 1.5)['sent'], 'one send fits the budget; the queue is one stream');
+        self::assertSame(2, $a['delivery']->pending());
+        self::assertSame(2, $a['delivery']->deliver()['sent'], 'the rest is due at once, not after a lease');
+    }
+
     public function testServersMaySpeakOnlyForTheirOwnMembersAndConversations(): void
     {
         $s = $this->openConversation();
@@ -518,20 +545,36 @@ final class FederatedConversationTest extends IntegrationTestCase
         self::assertNotNull($b['federated']->receiveKeyPackageClaim('c.test', [$bob['username']])['devices'][0]['key_package'] ?? null);
     }
 
+    public function testForwardedMessagesAreRateLimitedPerServerAndConversation(): void
+    {
+        $s = $this->openConversation();
+        $a = $this->server('a.test')['federated'];
+        $redis = $this->appWithDatabase()->redis();
+        $redis->del("ams:rl:fwd:b.test:{$s['origin']}", "ams:rl:fwd:c.test:{$s['origin']}");
+        $forward = fn (): array => $a->receiveForward('b.test', $s['origin'], ['kind' => 'message', 'epoch' => 1, 'sender' => "{$s['bob']['username']}@b.test", 'blob' => self::blob()]);
+
+        // Fill b.test's bucket for this conversation up to one below the limit cheaply,
+        // then the last allowed forward and the first refused one go through for real.
+        $redis->set("ams:rl:fwd:b.test:{$s['origin']}", (string) (DeliveryService::SEALED_PER_GROUP - 1), ['ex' => DeliveryService::SEALED_WINDOW]);
+        self::assertArrayHasKey('message', $forward());
+        $this->assertHttpError(429, $forward, 'over the per-server limit for this conversation');
+        $redis->del("ams:rl:fwd:b.test:{$s['origin']}");
+    }
+
     public function testAReplayedForwardIsRefused(): void
     {
         $s = $this->openConversation();
         $b = $this->server('b.test');
         $path = "/api/federation/conversations/{$s['origin']}/messages";
         $body = json_encode(['kind' => 'message', 'epoch' => 1, 'sender' => "{$s['bob']['username']}@b.test", 'blob' => self::blob()], JSON_THROW_ON_ERROR);
-        $headers = $b['federation']->sign('POST', $path, $body) + ['Content-Type' => 'application/json'];
+        $headers = $b['federation']->sign('a.test', 'POST', $path, $body) + ['Content-Type' => 'application/json'];
 
         self::assertSame(200, $this->deliver('POST', "http://a.test{$path}", $headers, $body)['status']);
         // The same signed request again, as someone on the network might resend it.
         self::assertSame(401, $this->deliver('POST', "http://a.test{$path}", $headers, $body)['status']);
         // And with the body changed under the old signature.
         $tampered = str_replace('"epoch":1', '"epoch":2', $body);
-        $fresh = $b['federation']->sign('POST', $path, $body) + ['Content-Type' => 'application/json'];
+        $fresh = $b['federation']->sign('a.test', 'POST', $path, $body) + ['Content-Type' => 'application/json'];
         self::assertSame(401, $this->deliver('POST', "http://a.test{$path}", $fresh, $tampered)['status']);
     }
 }

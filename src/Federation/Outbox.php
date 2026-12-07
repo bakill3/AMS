@@ -79,6 +79,12 @@ final class Outbox
         $this->pdo->prepare('DELETE FROM federation_outbox WHERE id = ?')->execute([$id]);
     }
 
+    /** Give back a claimed row that was not attempted, so it is due again at once. */
+    public function release(int $id): void
+    {
+        $this->pdo->prepare('UPDATE federation_outbox SET next_attempt_at = NOW(3) WHERE id = ?')->execute([$id]);
+    }
+
     /** Record a failed attempt; the next try waits 2^attempts seconds, at most five minutes. */
     public function failed(int $id, int $attempts, string $error): void
     {
