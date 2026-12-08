@@ -24,9 +24,10 @@ bob.page.on('request', (r) => { if (r.method() === 'POST' && /\/(sealed|messages
 const groupName = `MLS squad ${suffix}`;
 const communityName = `Hill Runners ${suffix}`;
 const channelName = `Announcements ${suffix}`;
-const made = { group: null, community: false, channel: false, secondDevice: false };
+const made = { group: null, bound: null, community: false, channel: false, secondDevice: false };
 const SETUP = {
   group: 'alice creates an MLS group with bob and carol',
+  bound: 'a Welcome the server delivers under another conversation on first contact is refused by its MLS binding',
   community: 'alice starts a community and adds bob and carol',
   channel: 'a channel: the owner posts, members read, and a member\'s forged post is dropped by every browser',
   secondDevice: 'a second device of alice joins the group and receives history',
@@ -758,6 +759,7 @@ await step('a Welcome the server delivers under another conversation on first co
   await send(alice, text);
   await openConversation(carol, realName);
   await waitForMessage(carol, text);
+  made.bound = ids.real.id;
 });
 await step('a Welcome whose tree holds a device the conversation does not admit is not joined until it is', async () => {
   // Every leaf of a Welcome's tree is checked against the conversation's device ledger and
@@ -1401,6 +1403,7 @@ await step('replies, reactions, edits and deletions stay inside the ciphertext',
 
 // Disappearing messages, mentions and forwarding ride inside the payload too.
 await step('a timer makes messages vanish from every device; mentions and forwards render', async () => {
+  need('bound');
   await inGroup(alice, bob, carol);
   // Bob sets a 30 second timer; everyone sees the notice.
   await bob.page.click('#timer-btn');
@@ -1426,18 +1429,22 @@ await step('a timer makes messages vanish from every device; mentions and forwar
   await hello.hover();
   await hello.locator('.msg-actions [data-act=forward]').click();
   await alice.page.waitForSelector('#modal', { timeout: 10000 });
-  const targets = await alice.page.locator('#forward-targets .member').count();
-  if (targets) {
-    const targetName = await alice.page.textContent('#forward-targets .member strong');
-    await alice.page.click('#forward-targets .member');
-    await alice.page.click(`#conversation-list .row:has(.row-name:text-is("${targetName}"))`);
-    await alice.page.waitForSelector(`#messages .msg.me:has-text("mls hello ${suffix}") .fwd-label`, { timeout: 30000 });
-    await alice.page.click(`#conversation-list .row:has(.row-name:text-is("${groupName}"))`);
-    await alice.page.waitForSelector(`#peer-name:text-is("${groupName}")`, { timeout: 15000 });
-  } else {
-    console.log('NOTE forwarding: alice has no other conversation; picker shown, nothing forwarded');
-    await alice.page.keyboard.press('Escape');
-  }
+  // Forward into the bound group from the Welcome-binding step, picked and opened by id: the
+  // picker orders by recent activity, which cover traffic changes from run to run.
+  // Toasts last 4.5 s, so keep them for the error message if the forward never shows up.
+  await alice.page.evaluate(() => {
+    window.seenToasts = [];
+    new MutationObserver(() => { for (const t of document.querySelectorAll('#toasts .toast')) if (!window.seenToasts.includes(t.textContent)) window.seenToasts.push(t.textContent); })
+      .observe(document.getElementById('toasts'), { childList: true });
+  });
+  await alice.page.click(`#forward-targets .member[data-id="${made.bound}"]`);
+  await alice.page.click(`#conversation-list .row[data-id="${made.bound}"]`);
+  await alice.page.waitForSelector(`#messages .msg.me:has-text("mls hello ${suffix}") .fwd-label`, { timeout: 30000 }).catch(async (e) => {
+    const toasts = await alice.page.evaluate(() => window.seenToasts).catch(() => null);
+    throw new Error(`${e.message.split(String.fromCharCode(10))[0]} toasts=${JSON.stringify(toasts)}`);
+  });
+  await alice.page.click(`#conversation-list .row:has(.row-name:text-is("${groupName}"))`);
+  await alice.page.waitForSelector(`#peer-name:text-is("${groupName}")`, { timeout: 15000 });
   // Within a minute the message is gone from alice's thread and from the plaintext she kept.
   await alice.page.waitForFunction((t) => !document.querySelector('#messages').textContent.includes(t), text, { timeout: 60000 });
   const kept = await alice.page.evaluate((id) => Object.keys(localStorage).some((k) => k.endsWith(`.m.${id}`)), rowId);
