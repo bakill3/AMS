@@ -15,6 +15,9 @@
 //       deletes n consecutive ids of one site starting at [ctr, site]
 
 export const MAX_CHARS = 100_000;
+// Ops held for an anchor that has not arrived. Honest ops arrive in causal order, so this
+// only fills when a member sends ops that point at nothing.
+const MAX_PENDING = 1_000;
 const SITE = /^[0-9a-f]{12}$/;
 
 const key = (ctr, site) => `${ctr}:${site}`;
@@ -50,28 +53,38 @@ export class TextDoc {
   apply(op) {
     if (!valid(op)) return false;
     const changed = this.#apply(op);
-    if (changed === null) { this.pending.push(op); return false; }
+    if (changed === null) {
+      if (this.pending.length < MAX_PENDING) this.pending.push(op);
+      return false;
+    }
     // Something new may unblock held ops.
+    let text = changed;
     let progress = true;
     while (progress && this.pending.length) {
       progress = false;
       for (let i = 0; i < this.pending.length; i++) {
-        if (this.#apply(this.pending[i]) !== null) { this.pending.splice(i, 1); i--; progress = true; }
+        const held = this.#apply(this.pending[i]);
+        if (held !== null) { this.pending.splice(i, 1); i--; progress = true; text = held || text; }
       }
     }
-    return changed || progress;
+    return text;
   }
 
   // Returns true/false when applied, null when its anchor is missing.
   #apply(op) {
     if (op.t === 'i') {
       const [ctr, site] = op.id;
-      if (this.nodes.has(key(ctr, site))) return false; // already applied
+      const chars = [...op.s];
+      // A replay, or an insert that reuses ids already in the document (only a member
+      // forging another session's ids can send one). Taking it would replace those
+      // entries in `nodes` while the old characters stay in the list, where no delete
+      // can reach them. Every replica applies ops in the server's order, so refusing
+      // it leaves them all with the same text.
+      for (let k = 0; k < chars.length; k++) if (this.nodes.has(key(ctr + k, site))) return false;
       let prev = op.after ? this.nodes.get(key(op.after[0], op.after[1])) : this.head;
       if (!prev) return null;
       // No size check here: whether an op is accepted must not depend on what else has
       // arrived, or replicas would diverge. Local edits are limited instead (insert()).
-      const chars = [...op.s];
       for (let k = 0; k < chars.length; k++) {
         const node = { ctr: ctr + k, site, ch: chars[k], deleted: false, next: null };
         // Skip past concurrent inserts at the same spot that sort after this one.

@@ -105,3 +105,57 @@ test('random sessions converge whatever the delivery order', () => {
 test('site ids are 12 hex characters', () => {
   assert.match(newSite(), /^[0-9a-f]{12}$/);
 });
+
+test('an insert that reuses existing ids is refused, so every character stays deletable', () => {
+  const a = new TextDoc('aaaaaaaaaaaa');
+  const b = new TextDoc('bbbbbbbbbbbb');
+  const honest = a.insert(0, 'abc'); // ids [1..3, a]
+  b.apply(honest);
+  // A member forges an op from a's session whose ids overlap a's last two characters.
+  const forged = { t: 'i', id: [2, 'aaaaaaaaaaaa'], after: null, s: 'XYZ' };
+  for (const doc of [a, b]) {
+    assert.equal(doc.apply(structuredClone(forged)), false);
+    assert.equal(doc.text, 'abc');
+    assert.equal(doc.length, 3);
+  }
+  // Deleting everything still empties both copies.
+  const del = a.remove(0, 3);
+  b.apply(del);
+  assert.equal(a.text, '');
+  assert.equal(b.text, '');
+  assert.equal(a.length, 0);
+  assert.equal(b.length, 0);
+});
+
+test('replicas given the same ops in the same order agree even with forged overlaps', () => {
+  const ops = [];
+  const a = new TextDoc('aaaaaaaaaaaa');
+  ops.push(a.insert(0, 'hello'));
+  ops.push({ t: 'i', id: [4, 'aaaaaaaaaaaa'], after: [1, 'aaaaaaaaaaaa'], s: '!!!' });
+  ops.push(a.insert(5, ' world'));
+  ops.push(a.remove(0, 2));
+  const x = new TextDoc('cccccccccccc');
+  const y = new TextDoc('dddddddddddd');
+  for (const op of ops) { x.apply(structuredClone(op)); y.apply(structuredClone(op)); }
+  assert.equal(x.text, a.text);
+  assert.equal(y.text, a.text);
+  assert.equal(x.length, [...a.text].length);
+});
+
+test('ops whose anchor never arrives are held only up to a bound', () => {
+  const doc = new TextDoc('aaaaaaaaaaaa');
+  for (let i = 1; i <= 1500; i++) doc.apply({ t: 'i', id: [i, 'bbbbbbbbbbbb'], after: [i, 'cccccccccccc'], s: 'x' });
+  assert.equal(doc.pending.length, 1000);
+  assert.equal(doc.text, '');
+});
+
+test('apply() reports a change only when the text changed', () => {
+  const a = new TextDoc('aaaaaaaaaaaa');
+  const b = new TextDoc('bbbbbbbbbbbb');
+  const op = a.insert(0, 'hi');
+  assert.equal(b.apply(op), true);
+  assert.equal(b.apply(structuredClone(op)), false); // replay
+  const del = a.remove(0, 1);
+  assert.equal(b.apply(del), true);
+  assert.equal(b.apply(structuredClone(del)), false); // already deleted
+});
