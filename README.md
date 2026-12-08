@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/brand/hero.svg" alt="AMS. Privacy you can verify." width="100%">
+  <a href="https://github.com/bakill3/AMS/releases/tag/launch-film"><img src="docs/launch-film.jpg" alt="AMS. Privacy you can verify. Watch the launch film (0:42)" width="100%"></a>
 </p>
 
 <p align="center">
@@ -15,12 +15,11 @@
   Today conversations run on MLS with a hybrid post-quantum key exchange, and every device key sits in a public log your browser verifies.
 </p>
 
-<p align="center"><sub>Experimental and not independently audited: don't rely on it for sensitive conversations yet. Latest: <a href="https://github.com/bakill3/AMS/releases/tag/v0.2.1-experimental">v0.2.1-experimental</a>.</sub></p>
-
-<p align="center"><img src="docs/demo.gif" alt="Demo: an MLS conversation, the cipher view, the key inspector, a contact on another server, a shared document and search by meaning" width="100%"></p>
+<p align="center"><sub>Experimental and not independently audited: don't rely on it for sensitive conversations yet.</sub></p>
 
 <p align="center">
   <a href="#quick-start">Quick start</a> ·
+  <a href="#demo">Demo</a> ·
   <a href="#where-it-started">Where it started</a> ·
   <a href="#what-is-implemented">What is implemented</a> ·
   <a href="#mls-and-the-legacy-v3-protocol">MLS and v3</a> ·
@@ -29,6 +28,25 @@
   <a href="docs/PROTOCOL.md">Protocol</a> ·
   <a href="ROADMAP.md">Roadmap</a>
 </p>
+
+<img src="docs/brand/divider.svg" width="100%" alt="">
+
+## Quick start
+
+```bash
+git clone https://github.com/bakill3/AMS.git && cd AMS
+docker compose up -d --build
+```
+
+Open http://localhost:8080 and sign in as `alice`, `bob`, `carol` or `dave` with the password `atmospheric`. Open a private window as someone else to chat with yourself.
+
+Without a random.org key the server uses browser randomness only. To seed keys with signed noise, get a free [random.org API key](https://api.random.org/dashboard) with Signed API access, copy `.env.example` to `.env`, set `RANDOMORG_API_KEY` and restart. `ANU_QRNG_API_KEY` adds the second provider. For the onion service run `docker compose --profile tor up -d` and follow [docs/TOR.md](docs/TOR.md). [Configuration](#configuration) lists the main settings.
+
+## Demo
+
+<p align="center"><img src="docs/demo.gif" alt="Demo: an MLS conversation, the cipher view, the key inspector, a contact on another server, a shared document and search by meaning" width="100%"></p>
+
+An MLS conversation, the cipher view of what the server stores, the key inspector, a contact on another server, a shared document and search by meaning.
 
 <img src="docs/brand/divider.svg" width="100%" alt="">
 
@@ -153,22 +171,14 @@ A conversation is pinned to its protocol, and both sides refuse mixed envelopes.
 
 <sub>Captured from a local install with demo accounts. The ledger screenshot comes from an earlier install that had a random.org key. Neither public page needs an account.</sub>
 
-
 <img src="docs/brand/divider.svg" width="100%" alt="">
 
-## Quick start
+## Configuration
 
-```bash
-git clone https://github.com/bakill3/AMS.git && cd AMS
-docker compose up -d --build
-```
-
-Open http://localhost:8080 and sign in as `alice`, `bob`, `carol` or `dave` with the password `atmospheric`. Open a private window as someone else to chat with yourself.
-
-Without a random.org key the server uses browser randomness only. To seed keys with signed noise, get a free [random.org API key](https://api.random.org/dashboard) with Signed API access, copy `.env.example` to `.env`, set `RANDOMORG_API_KEY` and restart. `ANU_QRNG_API_KEY` adds the second provider. For the onion service run `docker compose --profile tor up -d` and follow [docs/TOR.md](docs/TOR.md).
+Set these in `.env`; `.env.example` has the full list.
 
 <details>
-<summary><b>Configuration</b></summary>
+<summary><b>Environment variables</b></summary>
 <br>
 
 | Variable | Default | Description |
