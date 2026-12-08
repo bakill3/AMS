@@ -1,3 +1,5 @@
+<p align="center"><img src="public/assets/logo.svg" alt="AMS logo" width="96"></p>
+
 <h1 align="center">AMS</h1>
 
 <p align="center"><b>Privacy you can verify.</b></p>
