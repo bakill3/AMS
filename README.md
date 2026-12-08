@@ -1,5 +1,5 @@
 <p align="center">
-  <a href="https://github.com/bakill3/AMS/releases/tag/launch-film"><img src="docs/launch-film.jpg" alt="AMS. Privacy you can verify. Watch the launch film (0:42)" width="100%"></a>
+  <img src="docs/brand/hero.svg" alt="AMS. Privacy you can verify." width="100%">
 </p>
 
 <p align="center">
@@ -16,6 +16,10 @@
 </p>
 
 <p align="center"><sub>Experimental and not independently audited: don't rely on it for sensitive conversations yet.</sub></p>
+
+https://github.com/user-attachments/assets/c5ebe0b6-1421-4bb1-a58e-7eff639bb93e
+
+<p align="center"><sub>The launch film, 0:42. Full 1080p file on the <a href="https://github.com/bakill3/AMS/releases/tag/launch-film">release page</a>.</sub></p>
 
 <p align="center">
   <a href="#quick-start">Quick start</a> ·
