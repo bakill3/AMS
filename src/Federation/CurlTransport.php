@@ -27,13 +27,7 @@ final class CurlTransport implements Transport
 
     public function request(string $method, string $url, array $headers = [], string $body = ''): array
     {
-        $parts = parse_url($url);
-        $scheme = is_array($parts) ? strtolower((string) ($parts['scheme'] ?? '')) : '';
-        $host = is_array($parts) ? (string) ($parts['host'] ?? '') : '';
-        if (!in_array($scheme, ['http', 'https'], true) || $host === '') {
-            throw new FederationException('Federation speaks http or https to a named host only.');
-        }
-        $port = is_array($parts) && isset($parts['port']) ? (int) $parts['port'] : ($scheme === 'https' ? 443 : 80);
+        ['host' => $host, 'port' => $port] = self::target($url);
         $pinned = implode(',', array_map(static fn (string $ip): string => str_contains($ip, ':') ? "[{$ip}]" : $ip, $this->addresses->pinAll($host)));
         $handle = curl_init($url);
         if ($handle === false) {
@@ -43,15 +37,53 @@ final class CurlTransport implements Transport
         if ($verb === '') {
             throw new FederationException('An HTTP method is required.');
         }
-        $lines = ['Accept: application/json'];
-        foreach ($headers as $name => $value) {
-            $lines[] = "{$name}: {$value}";
-        }
         // Setting POSTFIELDS at all turns the request into a POST, so only do it with a body.
         if ($body !== '') {
             curl_setopt($handle, CURLOPT_POSTFIELDS, $body);
         }
-        curl_setopt_array($handle, [
+        // Connect to the checked address; TLS still verifies the certificate for the name.
+        // A literal address needs no lookup; it was checked above as it is.
+        $resolve = filter_var(trim($host, '[]'), FILTER_VALIDATE_IP) !== false ? [] : ["{$host}:{$port}:{$pinned}"];
+        curl_setopt_array($handle, $this->options($verb, $headers, $resolve));
+
+        return $this->exec($handle);
+    }
+
+    /**
+     * Host and port of a peer URL; anything but http or https to a named host
+     * is refused.
+     *
+     * @return array{host: string, port: int}
+     */
+    private static function target(string $url): array
+    {
+        $parts = parse_url($url);
+        if (!is_array($parts)) {
+            $parts = [];
+        }
+        $scheme = strtolower((string) ($parts['scheme'] ?? ''));
+        $host = (string) ($parts['host'] ?? '');
+        if (!in_array($scheme, ['http', 'https'], true) || $host === '') {
+            throw new FederationException('Federation speaks http or https to a named host only.');
+        }
+        $port = isset($parts['port']) ? (int) $parts['port'] : ($scheme === 'https' ? 443 : 80);
+
+        return ['host' => $host, 'port' => $port];
+    }
+
+    /**
+     * @param array<string, string> $headers
+     * @param list<string>          $resolve CURLOPT_RESOLVE entries
+     * @return array<int, mixed>
+     */
+    private function options(string $verb, array $headers, array $resolve): array
+    {
+        $lines = ['Accept: application/json'];
+        foreach ($headers as $name => $value) {
+            $lines[] = "{$name}: {$value}";
+        }
+
+        return [
             CURLOPT_CUSTOMREQUEST => $verb === 'GET' ? null : $verb,
             CURLOPT_HTTPHEADER => $lines,
             CURLOPT_CONNECTTIMEOUT_MS => (int) ($this->timeoutSeconds * 1000),
@@ -64,13 +96,20 @@ final class CurlTransport implements Transport
             // An http_proxy in the environment would make the proxy resolve the name.
             CURLOPT_PROXY => '',
             CURLOPT_NOPROXY => '*',
-            // Connect to the checked address; TLS still verifies the certificate for the name.
-            // A literal address needs no lookup; it was checked above as it is.
-            CURLOPT_RESOLVE => filter_var(trim($host, '[]'), FILTER_VALIDATE_IP) !== false ? [] : ["{$host}:{$port}:{$pinned}"],
+            CURLOPT_RESOLVE => $resolve,
             CURLOPT_USERAGENT => 'AMS/2.0 federation (+https://github.com/bakill3/AMS)',
             // Refuses an announced Content-Length above the cap before reading the body.
             CURLOPT_MAXFILESIZE => $this->maxBytes,
-        ]);
+        ];
+    }
+
+    /**
+     * Run the request and read the answer, at most $maxBytes of it.
+     *
+     * @return array{status: int, body: string}
+     */
+    private function exec(\CurlHandle $handle): array
+    {
         // An unannounced length is counted as it arrives; returning less than was given
         // makes curl abort the transfer.
         $out = '';

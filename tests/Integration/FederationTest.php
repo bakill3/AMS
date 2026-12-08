@@ -11,6 +11,7 @@ use Deost\Ams\Federation\Transport;
 use Deost\Ams\Http\HttpError;
 use Deost\Ams\Http\Request;
 use Deost\Ams\Transparency\TransparencyLog;
+use PHPUnit\Framework\Attributes\DataProvider;
 
 /**
  * Two servers, a.test and b.test, built on the same database so one transparency log
@@ -430,5 +431,113 @@ final class FederationTest extends IntegrationTestCase
         $this->assertHttpError(429, fn () => $b->describeUser($alice['username'], 0, 'c.test'), 'the next lookup from the same peer');
         $this->assertHttpError(429, fn () => $b->describeUser('nobody_at_all', 0, 'c.test'), 'misses count too, or names could be probed');
         self::assertSame($alice['username'], $b->describeUser($alice['username'], 0, 'd.test')['user']['username'], 'another peer is not affected');
+    }
+
+    /**
+     * Every way a peer can tamper with what it serves to a first lookup, and the exact
+     * refusal each one meets. Each case runs against a fresh pair, so no pin or scanned
+     * stretch of the log is carried over.
+     *
+     * @return iterable<string, array{string, \Closure(array<string, mixed>): array<string, mixed>, string}>
+     */
+    public static function tamperedFirstLookups(): iterable
+    {
+        $users = '/api/federation/users/';
+        yield 'document for another host' => ['/.well-known/ams', static fn (array $o): array => ['host' => 'evil.test'] + $o, 'b.test served a malformed server document.'];
+        yield 'document not signed by its key' => ['/.well-known/ams', static fn (array $o): array => ['ciphersuites' => []] + $o, 'The server document of b.test is not signed by the key it names.'];
+        yield 'log page short of a leaf' => ['/api/federation/log', static fn (array $o): array => ['entries' => array_slice($o['entries'], 1)] + $o, 'b.test served a malformed page of its log.'];
+        yield 'log page shifted' => ['/api/federation/log', static function (array $o): array {
+            $o['entries'][0]['index']++;
+
+            return $o;
+        }, 'b.test served its log out of order.'];
+        yield 'answer without a consistency list' => [$users, static function (array $o): array {
+            unset($o['consistency']);
+
+            return $o;
+        }, 'b.test answered the lookup with a malformed body.'];
+        yield 'head with a non-hex root' => [$users, static function (array $o): array {
+            $o['head']['root_hash'] = str_repeat('z', 64);
+
+            return $o;
+        }, 'b.test served a malformed tree head.'];
+        yield 'answer about someone else' => [$users, static function (array $o): array {
+            $o['user']['username'] = 'mallory';
+
+            return $o;
+        }, 'b.test answered about a different user.'];
+        yield 'entry without a proof list' => [$users, static function (array $o): array {
+            $o['entries'][0]['proof'] = 'none';
+
+            return $o;
+        }, 'b.test served a malformed log entry.'];
+        yield 'entry not in the tree' => [$users, static function (array $o): array {
+            $o['entries'][0]['payload'] .= ' ';
+
+            return $o;
+        }, 'b.test served a log entry that is not in its tree.'];
+        yield 'device that is not an object' => [$users, static function (array $o): array {
+            $o['devices'][] = 'phone';
+
+            return $o;
+        }, 'b.test served a malformed device.'];
+    }
+
+    /** @param \Closure(array<string, mixed>): array<string, mixed> $mutate */
+    #[DataProvider('tamperedFirstLookups')]
+    public function testATamperedFirstLookupIsRefused(string $path, \Closure $mutate, string $message): void
+    {
+        $bob = $this->makeUser('bob');
+        $this->tamper = static fn (string $p, array $out): array => str_contains($p, $path) ? $mutate($out) : $out;
+
+        $this->expectException(FederationException::class);
+        $this->expectExceptionMessage($message);
+        $this->server('a.test')->lookup("{$bob['username']}@b.test");
+    }
+
+    public function testAPinnedPeerThatChangesItsLogKeyIsRefused(): void
+    {
+        $bob = $this->makeUser('bob');
+        $a = $this->server('a.test');
+        $a->lookup("{$bob['username']}@b.test");
+        $this->appWithDatabase()->redis()->del('ams:fed:doc:b.test');
+
+        // A document that verifies on its own, under a key that is not the pinned one.
+        $keys = sodium_crypto_sign_keypair();
+        $this->tamper = static function (string $path, array $out) use ($keys): array {
+            if ($path !== '/.well-known/ams') {
+                return $out;
+            }
+            unset($out['signature']);
+            $out['log_public_key'] = base64_encode(sodium_crypto_sign_publickey($keys));
+            ksort($out);
+            $signature = sodium_crypto_sign_detached(Federation::DOC_CONTEXT . json_encode($out, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES), sodium_crypto_sign_secretkey($keys));
+
+            return $out + ['signature' => base64_encode($signature)];
+        };
+
+        $this->expectException(FederationException::class);
+        $this->expectExceptionMessage('b.test now presents a different log key than the one pinned here. Refusing until an operator clears the pin.');
+        $a->lookup("{$bob['username']}@b.test");
+    }
+
+    public function testAHeadThatDoesNotExtendTheLastOneSeenIsRefused(): void
+    {
+        $bob = $this->makeUser('bob');
+        $a = $this->server('a.test');
+        $a->lookup("{$bob['username']}@b.test");
+        $this->makeUser('carol'); // the log grows, so the next answer must carry a consistency proof
+
+        $this->tamper = static function (string $path, array $out): array {
+            if (str_contains($path, '/api/federation/users/')) {
+                $out['consistency'] = [str_repeat('ab', 32)];
+            }
+
+            return $out;
+        };
+
+        $this->expectException(FederationException::class);
+        $this->expectExceptionMessage('The log of b.test no longer extends the history it showed before.');
+        $a->lookup("{$bob['username']}@b.test");
     }
 }

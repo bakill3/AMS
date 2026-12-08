@@ -167,35 +167,50 @@ final class FederatedConversations
         $vouched = [];
         foreach ($members as $m) {
             foreach ($m['devices'] as $d) {
-                $vouched[$m['username'] . '/' . $d['device_id']] = ['member' => $m, 'device' => $d];
+                $vouched[$m['username'] . '/' . $d['device_id']] = ['address' => $m['address'], 'mls_signature_public' => $d['mls_signature_public']];
             }
         }
         $reply = $this->call($host, '/api/federation/key-packages', ['usernames' => array_column($members, 'username')]);
         $out = [];
         foreach (self::arrayField($reply, 'devices') as $d) {
-            if (!is_array($d) || !is_string($d['username'] ?? null) || !is_string($d['device_id'] ?? null) || !is_string($d['mls_signature_public'] ?? null)) {
-                continue;
+            $claimed = self::vouchedClaim($vouched, $d);
+            if ($claimed !== null) {
+                $out[] = $claimed;
             }
-            // Only devices the log lookup vouched for, under the same signature key, are
-            // accepted, so the peer cannot slip a device of its own into the group.
-            $known = $vouched[$d['username'] . '/' . $d['device_id']] ?? null;
-            if ($known === null || $known['device']['mls_signature_public'] !== $d['mls_signature_public']) {
-                continue;
-            }
-            $address = $known['member']['address'];
-            $out[] = [
-                'id' => $address . '/' . $d['device_id'],
-                'user_id' => $address,
-                'address' => $address,
-                'device_id' => $d['device_id'],
-                'label' => is_string($d['label'] ?? null) ? $d['label'] : '',
-                'mls_signature_public' => $d['mls_signature_public'],
-                'key_package' => is_string($d['key_package'] ?? null) ? $d['key_package'] : null,
-                'remote' => true,
-            ];
         }
 
         return $out;
+    }
+
+    /**
+     * One device of a peer's key package reply, shaped like a local device, or null when
+     * the entry is malformed or names a device the log lookup did not vouch for under the
+     * same signature key. That way the peer cannot slip a device of its own into the group.
+     *
+     * @param array<string, array{address: string, mls_signature_public: mixed}> $vouched keyed username/device_id
+     * @return array<string, mixed>|null
+     */
+    private static function vouchedClaim(array $vouched, mixed $d): ?array
+    {
+        if (!is_array($d) || !is_string($d['username'] ?? null) || !is_string($d['device_id'] ?? null) || !is_string($d['mls_signature_public'] ?? null)) {
+            return null;
+        }
+        $known = $vouched[$d['username'] . '/' . $d['device_id']] ?? null;
+        if ($known === null || $known['mls_signature_public'] !== $d['mls_signature_public']) {
+            return null;
+        }
+        $address = $known['address'];
+
+        return [
+            'id' => $address . '/' . $d['device_id'],
+            'user_id' => $address,
+            'address' => $address,
+            'device_id' => $d['device_id'],
+            'label' => is_string($d['label'] ?? null) ? $d['label'] : '',
+            'mls_signature_public' => $d['mls_signature_public'],
+            'key_package' => is_string($d['key_package'] ?? null) ? $d['key_package'] : null,
+            'remote' => true,
+        ];
     }
 
     /**
@@ -498,34 +513,25 @@ final class FederatedConversations
      */
     public function receiveConversation(string $host, array $body): array
     {
-        $originId = (int) ($body['origin_id'] ?? 0);
-        $groupId = is_string($body['group_id'] ?? null) ? $body['group_id'] : '';
-        $kind = ($body['kind'] ?? '') === 'group' ? 'group' : 'direct';
-        $epoch = max(1, (int) ($body['epoch'] ?? 1));
-        if ($originId < 1 || preg_match('/^[0-9a-f]{32}$/', $groupId) !== 1 || !is_array($body['members'] ?? null) || !is_array($body['commit'] ?? null)) {
-            throw new HttpError(422, 'Malformed conversation announcement.');
-        }
-        // Servers from before the binding send no uid: their clients make unbound groups.
-        $conversationUid = ConversationUid::parse($body['conversation_uid'] ?? null);
-        if (($existing = $this->conversations->findByOrigin($host, $originId)) !== null) {
+        $announced = self::parseAnnouncement($body);
+        if (($existing = $this->conversations->findByOrigin($host, $announced['origin_id'])) !== null) {
             return ['id' => $existing];
         }
-        $members = $this->parseMembers($body['members']);
+        $members = $this->parseMembers($announced['members']);
         if ($members['local'] === []) {
             throw new HttpError(422, 'None of those members live on this server.');
         }
         if (!in_array($host, array_column($members['remote'], 'host'), true)) {
             throw new HttpError(403, 'The announcing server has no member in this conversation.');
         }
-        $title = is_string($body['title'] ?? null) ? mb_substr($body['title'], 0, 64) : null;
-        $blob = self::blob($body['commit']['blob'] ?? null, 'commit');
-        $creator = is_string($body['created_by'] ?? null) ? strtolower($body['created_by']) : null;
+        $blob = self::blob($announced['commit']['blob'] ?? null, 'commit');
         $localIds = array_keys($members['local']);
-        $id = $this->conversations->transaction(function () use ($kind, $title, $localIds, $groupId, $host, $originId, $epoch, $members, $body, $blob, $creator, $conversationUid): int {
-            $id = $this->conversations->createMls($kind, $title, $localIds[0], $localIds, $groupId, $host, $originId, $epoch, $conversationUid);
+        $id = $this->conversations->transaction(function () use ($host, $announced, $members, $localIds, $blob, $body): int {
+            $epoch = $announced['epoch'];
+            $id = $this->conversations->createMls($announced['kind'], $announced['title'], $localIds[0], $localIds, $announced['group_id'], $host, $announced['origin_id'], $epoch, $announced['conversation_uid']);
             $this->addRemote($id, $members['remote'], $epoch);
             // Founding commits are made before anyone else exists: stored, never replayed.
-            $this->messages->createFederated($id, $epoch - 1, 'commit', $blob, null, null, $creator, (int) ($body['commit']['id'] ?? 0) ?: null);
+            $this->messages->createFederated($id, $epoch - 1, 'commit', $blob, null, null, $announced['created_by'], (int) ($announced['commit']['id'] ?? 0) ?: null);
             $this->storeWelcomes($id, $epoch, $body['welcomes'] ?? []);
 
             return $id;
@@ -534,6 +540,37 @@ final class FederatedConversations
         $this->events->publish($localIds, 'mls.welcome', ['conversation_id' => $id]);
 
         return ['id' => $id];
+    }
+
+    /**
+     * The fields of a conversation announcement that need no lookup. Members and the
+     * founding commit stay raw: they are checked only for a conversation not seen yet.
+     *
+     * @param array<string, mixed> $body
+     * @return array{origin_id: int, group_id: string, kind: 'direct'|'group', epoch: int, members: array<mixed>, commit: array<mixed>, conversation_uid: ?string, title: ?string, created_by: ?string}
+     */
+    private static function parseAnnouncement(array $body): array
+    {
+        $originId = (int) ($body['origin_id'] ?? 0);
+        $groupId = is_string($body['group_id'] ?? null) ? $body['group_id'] : '';
+        $members = $body['members'] ?? null;
+        $commit = $body['commit'] ?? null;
+        if ($originId < 1 || preg_match('/^[0-9a-f]{32}$/', $groupId) !== 1 || !is_array($members) || !is_array($commit)) {
+            throw new HttpError(422, 'Malformed conversation announcement.');
+        }
+
+        return [
+            'origin_id' => $originId,
+            'group_id' => $groupId,
+            'kind' => ($body['kind'] ?? '') === 'group' ? 'group' : 'direct',
+            'epoch' => max(1, (int) ($body['epoch'] ?? 1)),
+            'members' => $members,
+            'commit' => $commit,
+            // Servers from before the binding send no uid: their clients make unbound groups.
+            'conversation_uid' => ConversationUid::parse($body['conversation_uid'] ?? null),
+            'title' => is_string($body['title'] ?? null) ? mb_substr($body['title'], 0, 64) : null,
+            'created_by' => is_string($body['created_by'] ?? null) ? strtolower($body['created_by']) : null,
+        ];
     }
 
     /**
@@ -1138,24 +1175,33 @@ final class FederatedConversations
                 }
                 continue;
             }
-            $box = is_string($m['box_public'] ?? null) ? base64_decode($m['box_public'], true) : false;
-            $sign = is_string($m['sign_public'] ?? null) ? base64_decode($m['sign_public'], true) : false;
-            if ($box === false || strlen($box) !== 32 || $sign === false || strlen($sign) !== 32) {
-                throw new HttpError(422, 'Malformed member keys.');
-            }
-            $devices = array_values(array_filter(self::arrayField($m, 'devices'), static fn ($d) => is_string($d) && preg_match('/^[0-9a-f]{32}$/', $d) === 1));
-            $remote[] = [
-                'address' => "{$username}@{$host}",
-                'host' => $host,
-                'username' => $username,
-                'display_name' => is_string($m['display_name'] ?? null) ? mb_substr($m['display_name'], 0, 48) : $username,
-                'box_public' => $box,
-                'sign_public' => $sign,
-                'devices' => $devices,
-            ];
+            $remote[] = self::parseRemoteMember($m, $username, $host);
         }
 
         return ['local' => $local, 'remote' => $remote];
+    }
+
+    /**
+     * @param array<mixed> $m a wire-form member living on $host
+     * @return array{address: string, host: string, username: string, display_name: string, box_public: string, sign_public: string, devices: list<string>}
+     */
+    private static function parseRemoteMember(array $m, string $username, string $host): array
+    {
+        $box = is_string($m['box_public'] ?? null) ? base64_decode($m['box_public'], true) : false;
+        $sign = is_string($m['sign_public'] ?? null) ? base64_decode($m['sign_public'], true) : false;
+        if ($box === false || strlen($box) !== 32 || $sign === false || strlen($sign) !== 32) {
+            throw new HttpError(422, 'Malformed member keys.');
+        }
+
+        return [
+            'address' => "{$username}@{$host}",
+            'host' => $host,
+            'username' => $username,
+            'display_name' => is_string($m['display_name'] ?? null) ? mb_substr($m['display_name'], 0, 48) : $username,
+            'box_public' => $box,
+            'sign_public' => $sign,
+            'devices' => array_values(array_filter(self::arrayField($m, 'devices'), static fn ($d) => is_string($d) && preg_match('/^[0-9a-f]{32}$/', $d) === 1)),
+        ];
     }
 
     /** @param list<array{address: string, host: string, username: string, display_name: string, box_public: string, sign_public: string, devices: list<string>}> $remote */

@@ -173,6 +173,27 @@ final class Federation
         if (!$this->limiter->attempt("fed-doc:{$host}", self::DOC_FETCHES_PER_HOST, self::FETCH_WINDOW)) {
             throw new FederationException("{$host} was looked up too often; try again in a few minutes.");
         }
+        $key = $this->fetchLogKey($host);
+        if ($known !== null && !hash_equals($known['log_public_key'], $key)) {
+            throw new FederationException("{$host} now presents a different log key than the one pinned here. Refusing until an operator clears the pin.");
+        }
+        if ($known === null) {
+            $this->peers->pin($host, $key);
+            $known = $this->peers->find($host) ?? throw new \RuntimeException('Pin failed.');
+        }
+        $this->redis->set("ams:fed:doc:{$host}", '1', ['ex' => 600]);
+
+        return $known;
+    }
+
+    /**
+     * The log key a host's server document names, once the document is shown to be
+     * signed by that key. Comparing it with a pin is up to the caller.
+     *
+     * @return non-empty-string
+     */
+    private function fetchLogKey(string $host): string
+    {
         $res = $this->transport->request('GET', $this->origin($host) . '/.well-known/ams');
         if ($res['status'] !== 200) {
             throw new FederationException("{$host} does not answer as an AMS server (HTTP {$res['status']}).");
@@ -191,16 +212,8 @@ final class Federation
         if (!sodium_crypto_sign_verify_detached($signature, self::DOC_CONTEXT . self::canonical($body), $key)) {
             throw new FederationException("The server document of {$host} is not signed by the key it names.");
         }
-        if ($known !== null && !hash_equals($known['log_public_key'], $key)) {
-            throw new FederationException("{$host} now presents a different log key than the one pinned here. Refusing until an operator clears the pin.");
-        }
-        if ($known === null) {
-            $this->peers->pin($host, $key);
-            $known = $this->peers->find($host) ?? throw new \RuntimeException('Pin failed.');
-        }
-        $this->redis->set("ams:fed:doc:{$host}", '1', ['ex' => 600]);
 
-        return $known;
+        return $key;
     }
 
     /**
@@ -215,18 +228,7 @@ final class Federation
             throw new FederationException('That address is on this server; look it up locally.');
         }
         $peer = $this->peer($host);
-        $path = '/api/federation/users/' . rawurlencode($username) . '?since=' . $peer['tree_size'];
-        $res = $this->transport->request('GET', $this->origin($host) . $path, $this->sign($host, 'GET', $path));
-        if ($res['status'] === 404) {
-            throw new FederationException("No one called {$username} on {$host}.");
-        }
-        if ($res['status'] !== 200) {
-            throw new FederationException("{$host} refused the lookup (HTTP {$res['status']}).");
-        }
-        $data = json_decode($res['body'], true);
-        if (!is_array($data) || !is_array($data['user'] ?? null) || !is_array($data['devices'] ?? null) || !is_array($data['head'] ?? null) || !is_array($data['entries'] ?? null) || !is_array($data['consistency'] ?? null)) {
-            throw new FederationException("{$host} answered the lookup with a malformed body.");
-        }
+        $data = $this->requestUser($peer, $username);
         $head = $this->verifiedHead($peer, $data['head'], array_values($data['consistency']));
         $user = $data['user'];
         if (($user['username'] ?? null) !== $username || !is_string($user['box_public'] ?? null) || !is_string($user['sign_public'] ?? null)) {
@@ -241,65 +243,18 @@ final class Federation
             throw new FederationException("The log of {$host} changed while it was being read; try again.");
         }
 
-        // Replay the user's log entries in log order, each proven to be in the tree the
-        // head commits to, and require that what they say matches what the server claims now.
-        $identity = null;
-        $boundDevices = [];
-        $previous = -1;
-        foreach ($data['entries'] as $entry) {
-            if (!is_array($entry) || !is_int($entry['index'] ?? null) || !is_string($entry['payload'] ?? null) || !is_array($entry['proof'] ?? null)) {
-                throw new FederationException("{$host} served a malformed log entry.");
-            }
-            if ($entry['index'] <= $previous || $entry['index'] >= $head['tree_size']) {
-                throw new FederationException("{$host} served log entries out of order.");
-            }
-            $previous = $entry['index'];
-            $proof = array_values(array_map(static fn ($p) => is_string($p) ? (string) hex2bin($p) : '', $entry['proof']));
-            if (!MerkleTree::verifyInclusion(MerkleTree::leafHash($entry['payload']), $entry['index'], $head['tree_size'], $proof, (string) hex2bin($head['root_hash']))) {
-                throw new FederationException("{$host} served a log entry that is not in its tree.");
-            }
-            $payload = json_decode($entry['payload'], true);
-            if (!is_array($payload) || ($payload['username'] ?? null) !== $username) {
-                throw new FederationException("{$host} served a log entry for someone else.");
-            }
-            $type = $payload['type'] ?? null;
-            if ($type === 'identity') {
-                if (!is_string($payload['box_public'] ?? null) || !is_string($payload['sign_public'] ?? null)) {
-                    throw new FederationException("{$host} served a malformed identity entry.");
-                }
-                $identity = $payload;
-            } elseif ($type === 'device' || $type === 'device-revoked') {
-                if (!is_string($payload['device_id'] ?? null) || ($type === 'device' && !is_string($payload['mls_signature_public'] ?? null))) {
-                    throw new FederationException("{$host} served a malformed device entry.");
-                }
-                if ($type === 'device') {
-                    $boundDevices[$payload['device_id']] = $payload['mls_signature_public'];
-                } else {
-                    unset($boundDevices[$payload['device_id']]);
-                }
-            } else {
-                throw new FederationException("{$host} served a log entry of an unknown type.");
-            }
-        }
-        if (count($data['entries']) !== $expected['entries'] || $previous !== $expected['last_index']) {
+        $history = self::replayUserLog($host, $username, $data['entries'], $head);
+        if (count($data['entries']) !== $expected['entries'] || $history['last_index'] !== $expected['last_index']) {
             throw new FederationException("{$host} did not serve every log entry about {$username}: its log has {$expected['entries']}, the answer " . count($data['entries']) . '.');
         }
+        $identity = $history['identity'];
         if ($identity === null) {
             throw new FederationException("{$host} has no identity entry for {$username} in its log.");
         }
         if ($identity['box_public'] !== $user['box_public'] || $identity['sign_public'] !== $user['sign_public']) {
             throw new FederationException("{$host} claims keys for {$username} that its log does not vouch for.");
         }
-        $devices = [];
-        foreach ($data['devices'] as $device) {
-            if (!is_array($device) || !is_string($device['device_id'] ?? null) || !is_string($device['mls_signature_public'] ?? null)) {
-                throw new FederationException("{$host} served a malformed device.");
-            }
-            if (($boundDevices[$device['device_id']] ?? null) !== $device['mls_signature_public']) {
-                throw new FederationException("{$host} lists a device for {$username} that its log does not vouch for.");
-            }
-            $devices[] = ['device_id' => $device['device_id'], 'mls_signature_public' => $device['mls_signature_public'], 'label' => is_string($device['label'] ?? null) ? $device['label'] : ''];
-        }
+        $devices = self::vouchedDevices($host, $username, $data['devices'], $history['devices']);
 
         return [
             'address' => "{$username}@{$host}",
@@ -308,6 +263,140 @@ final class Federation
             'devices' => $devices,
             'log' => ['tree_size' => $head['tree_size'], 'root_hash' => $head['root_hash']],
         ];
+    }
+
+    /**
+     * Ask the peer about one of its users. Only the shape of the answer is checked here.
+     *
+     * @param array{host: string, log_public_key: non-empty-string, tree_size: int, root_hash: ?string} $peer
+     * @return array{user: array<mixed>, devices: array<mixed>, head: array<mixed>, entries: array<mixed>, consistency: array<mixed>}
+     */
+    private function requestUser(array $peer, string $username): array
+    {
+        $host = $peer['host'];
+        $path = '/api/federation/users/' . rawurlencode($username) . '?since=' . $peer['tree_size'];
+        $res = $this->transport->request('GET', $this->origin($host) . $path, $this->sign($host, 'GET', $path));
+        if ($res['status'] === 404) {
+            throw new FederationException("No one called {$username} on {$host}.");
+        }
+        if ($res['status'] !== 200) {
+            throw new FederationException("{$host} refused the lookup (HTTP {$res['status']}).");
+        }
+        $data = json_decode($res['body'], true);
+        if (!is_array($data) || !is_array($data['user'] ?? null) || !is_array($data['devices'] ?? null) || !is_array($data['head'] ?? null) || !is_array($data['entries'] ?? null) || !is_array($data['consistency'] ?? null)) {
+            throw new FederationException("{$host} answered the lookup with a malformed body.");
+        }
+
+        return $data;
+    }
+
+    /**
+     * Replay the user's log entries in log order, each proven to be in the tree the head
+     * commits to, and return the identity and device keys they leave bound.
+     *
+     * @param array<mixed> $entries
+     * @param array{tree_size: int, root_hash: string} $head
+     * @return array{identity: ?array{box_public: string, sign_public: string}, devices: array<string, string>, last_index: int}
+     */
+    private static function replayUserLog(string $host, string $username, array $entries, array $head): array
+    {
+        $identity = null;
+        $devices = [];
+        $previous = -1;
+        foreach ($entries as $entry) {
+            [$previous, $payload] = self::provenEntry($host, $username, $entry, $previous, $head);
+            $type = $payload['type'] ?? null;
+            if ($type === 'identity') {
+                if (!is_string($payload['box_public'] ?? null) || !is_string($payload['sign_public'] ?? null)) {
+                    throw new FederationException("{$host} served a malformed identity entry.");
+                }
+                $identity = ['box_public' => $payload['box_public'], 'sign_public' => $payload['sign_public']];
+            } elseif ($type === 'device' || $type === 'device-revoked') {
+                self::applyDeviceEntry($host, $type, $payload, $devices);
+            } else {
+                throw new FederationException("{$host} served a log entry of an unknown type.");
+            }
+        }
+
+        return ['identity' => $identity, 'devices' => $devices, 'last_index' => $previous];
+    }
+
+    /**
+     * Check one served log entry: well formed, after the previous one, included in the
+     * tree under $head, and about $username. Returns its index and decoded payload.
+     *
+     * @param array{tree_size: int, root_hash: string} $head
+     * @return array{int, array<mixed>}
+     */
+    private static function provenEntry(string $host, string $username, mixed $entry, int $previous, array $head): array
+    {
+        if (!is_array($entry) || !is_int($entry['index'] ?? null) || !is_string($entry['payload'] ?? null) || !is_array($entry['proof'] ?? null)) {
+            throw new FederationException("{$host} served a malformed log entry.");
+        }
+        if ($entry['index'] <= $previous || $entry['index'] >= $head['tree_size']) {
+            throw new FederationException("{$host} served log entries out of order.");
+        }
+        if (!MerkleTree::verifyInclusion(MerkleTree::leafHash($entry['payload']), $entry['index'], $head['tree_size'], self::hexProof($entry['proof']), (string) hex2bin($head['root_hash']))) {
+            throw new FederationException("{$host} served a log entry that is not in its tree.");
+        }
+        $payload = json_decode($entry['payload'], true);
+        if (!is_array($payload) || ($payload['username'] ?? null) !== $username) {
+            throw new FederationException("{$host} served a log entry for someone else.");
+        }
+
+        return [$entry['index'], $payload];
+    }
+
+    /**
+     * Bind (`device`) or unbind (`device-revoked`) a device key.
+     *
+     * @param array<mixed> $payload
+     * @param array<string, string> $devices
+     */
+    private static function applyDeviceEntry(string $host, string $type, array $payload, array &$devices): void
+    {
+        if (!is_string($payload['device_id'] ?? null) || ($type === 'device' && !is_string($payload['mls_signature_public'] ?? null))) {
+            throw new FederationException("{$host} served a malformed device entry.");
+        }
+        if ($type === 'device') {
+            $devices[$payload['device_id']] = $payload['mls_signature_public'];
+        } else {
+            unset($devices[$payload['device_id']]);
+        }
+    }
+
+    /**
+     * The devices the peer lists, each required to carry the key its log binds.
+     *
+     * @param array<mixed> $listed
+     * @param array<string, string> $bound
+     * @return list<array{device_id: string, mls_signature_public: string, label: string}>
+     */
+    private static function vouchedDevices(string $host, string $username, array $listed, array $bound): array
+    {
+        $devices = [];
+        foreach ($listed as $device) {
+            if (!is_array($device) || !is_string($device['device_id'] ?? null) || !is_string($device['mls_signature_public'] ?? null)) {
+                throw new FederationException("{$host} served a malformed device.");
+            }
+            if (($bound[$device['device_id']] ?? null) !== $device['mls_signature_public']) {
+                throw new FederationException("{$host} lists a device for {$username} that its log does not vouch for.");
+            }
+            $devices[] = ['device_id' => $device['device_id'], 'mls_signature_public' => $device['mls_signature_public'], 'label' => is_string($device['label'] ?? null) ? $device['label'] : ''];
+        }
+
+        return $devices;
+    }
+
+    /**
+     * Hex-encoded proof hashes as raw bytes; anything that is not a string becomes ''.
+     *
+     * @param array<mixed> $proof
+     * @return list<string>
+     */
+    private static function hexProof(array $proof): array
+    {
+        return array_values(array_map(static fn ($p) => is_string($p) ? (string) hex2bin($p) : '', $proof));
     }
 
     /**
@@ -320,28 +409,40 @@ final class Federation
      */
     private function verifiedHead(array $peer, array $head, array $consistency): array
     {
-        $size = $head['tree_size'] ?? null;
-        $root = $head['root_hash'] ?? null;
-        $timestamp = $head['timestamp'] ?? null;
-        $signature = is_string($head['signature'] ?? null) ? base64_decode($head['signature'], true) : false;
-        if (!is_int($size) || !is_string($root) || !is_int($timestamp) || $signature === false || $signature === '' || !ctype_xdigit($root) || strlen($root) !== 64) {
-            throw new FederationException("{$peer['host']} served a malformed tree head.");
-        }
+        ['size' => $size, 'root' => $root, 'timestamp' => $timestamp, 'signature' => $signature] = self::parseHead($peer['host'], $head);
         if (!sodium_crypto_sign_verify_detached($signature, TransparencyLog::headMessage($size, $root, $timestamp), $peer['log_public_key'])) {
             throw new FederationException("The tree head of {$peer['host']} is not signed by its pinned log key.");
         }
         if ($size < $peer['tree_size']) {
             throw new FederationException("The log of {$peer['host']} shrank from {$peer['tree_size']} to {$size} entries.");
         }
-        if ($peer['tree_size'] > 0 && $peer['root_hash'] !== null) {
-            $proof = array_map(static fn ($p) => is_string($p) ? (string) hex2bin($p) : '', $consistency);
-            if (!MerkleTree::verifyConsistency($peer['tree_size'], $size, (string) hex2bin($peer['root_hash']), (string) hex2bin($root), $proof)) {
-                throw new FederationException("The log of {$peer['host']} no longer extends the history it showed before.");
-            }
+        if ($peer['tree_size'] > 0 && $peer['root_hash'] !== null
+            && !MerkleTree::verifyConsistency($peer['tree_size'], $size, (string) hex2bin($peer['root_hash']), (string) hex2bin($root), self::hexProof($consistency))) {
+            throw new FederationException("The log of {$peer['host']} no longer extends the history it showed before.");
         }
         $this->peers->advance($peer['host'], $size, $root);
 
         return ['tree_size' => $size, 'root_hash' => $root];
+    }
+
+    /**
+     * The fields of a served tree head, or a FederationException if any is missing or
+     * malformed. The signature is not checked here.
+     *
+     * @param array<string, mixed> $head
+     * @return array{size: int, root: string, timestamp: int, signature: non-empty-string}
+     */
+    private static function parseHead(string $host, array $head): array
+    {
+        $size = $head['tree_size'] ?? null;
+        $root = $head['root_hash'] ?? null;
+        $timestamp = $head['timestamp'] ?? null;
+        $signature = is_string($head['signature'] ?? null) ? base64_decode($head['signature'], true) : false;
+        if (!is_int($size) || !is_string($root) || !is_int($timestamp) || $signature === false || $signature === '' || !ctype_xdigit($root) || strlen($root) !== 64) {
+            throw new FederationException("{$host} served a malformed tree head.");
+        }
+
+        return ['size' => $size, 'root' => $root, 'timestamp' => $timestamp, 'signature' => $signature];
     }
 
     /**
@@ -361,7 +462,6 @@ final class Federation
         $from = $scan['size'];
         $size = $from;
         $frontier = $scan['frontier'];
-        $headRoot = (string) hex2bin($head['root_hash']);
         if ($size > $head['tree_size']) {
             throw new FederationException("The log of {$host} shrank from {$size} to {$head['tree_size']} entries.");
         }
@@ -371,33 +471,22 @@ final class Federation
         while ($size < $target) {
             $end = min($target, $size + self::LOG_PAGE);
             // Only the last page of a run that stops short of the head needs a proof.
-            $path = "/api/federation/log?start={$size}&end={$end}" . ($end === $target && $end < $head['tree_size'] ? "&tree_size={$head['tree_size']}" : '');
-            $res = $this->transport->request('GET', $this->origin($host) . $path, $this->sign($host, 'GET', $path));
-            if ($res['status'] !== 200) {
-                throw new FederationException("{$host} refused to serve its log (HTTP {$res['status']}).");
-            }
-            $data = json_decode($res['body'], true);
-            if (!is_array($data) || !is_array($data['entries'] ?? null) || !array_is_list($data['entries']) || count($data['entries']) !== $end - $size) {
-                throw new FederationException("{$host} served a malformed page of its log.");
-            }
-            foreach ($data['entries'] as $entry) {
-                if (!is_array($entry) || ($entry['index'] ?? null) !== $size || !is_string($entry['payload'] ?? null)) {
-                    throw new FederationException("{$host} served its log out of order.");
-                }
-                $frontier = MerkleTree::compactAppend($frontier, $size, MerkleTree::leafHash($entry['payload']));
-                $payload = json_decode($entry['payload'], true);
-                $name = is_array($payload) ? ($payload['username'] ?? null) : null;
-                if (is_string($name) && $name !== '' && strlen($name) <= 64) {
+            $page = $this->fetchLogPage($host, $size, $end, $end === $target && $end < $head['tree_size'] ? $head['tree_size'] : null);
+            foreach ($page['payloads'] as $payload) {
+                $frontier = MerkleTree::compactAppend($frontier, $size, MerkleTree::leafHash($payload));
+                $name = self::leafUsername($payload);
+                if ($name !== null) {
                     $users[$name] = ['entries' => ($users[$name]['entries'] ?? 0) + 1, 'last_index' => $size];
                 }
                 $size++;
             }
-            $consistency = is_array($data['consistency'] ?? null) ? array_values($data['consistency']) : [];
+            $consistency = $page['consistency'];
         }
         $root = MerkleTree::compactRoot($frontier);
+        $headRoot = (string) hex2bin($head['root_hash']);
         $matches = $size === $head['tree_size']
             ? hash_equals($headRoot, $root)
-            : MerkleTree::verifyConsistency($size, $head['tree_size'], $root, $headRoot, array_map(static fn ($p) => is_string($p) ? (string) hex2bin($p) : '', $consistency));
+            : MerkleTree::verifyConsistency($size, $head['tree_size'], $root, $headRoot, self::hexProof($consistency));
         if (!$matches) {
             throw new FederationException("The log entries {$host} served do not match its signed tree head.");
         }
@@ -408,6 +497,43 @@ final class Federation
         if ($size < $head['tree_size']) {
             throw new FederationException("Still reading the log of {$host} ({$size} of {$head['tree_size']} entries); try again in a moment.");
         }
+    }
+
+    /**
+     * Leaves $start to $end of the peer's log as payloads in index order. With $treeSize
+     * the peer also sends a proof that the first $end leaves are a prefix of that tree.
+     *
+     * @return array{payloads: list<string>, consistency: list<mixed>}
+     */
+    private function fetchLogPage(string $host, int $start, int $end, ?int $treeSize): array
+    {
+        $path = "/api/federation/log?start={$start}&end={$end}" . ($treeSize !== null ? "&tree_size={$treeSize}" : '');
+        $res = $this->transport->request('GET', $this->origin($host) . $path, $this->sign($host, 'GET', $path));
+        if ($res['status'] !== 200) {
+            throw new FederationException("{$host} refused to serve its log (HTTP {$res['status']}).");
+        }
+        $data = json_decode($res['body'], true);
+        if (!is_array($data) || !is_array($data['entries'] ?? null) || !array_is_list($data['entries']) || count($data['entries']) !== $end - $start) {
+            throw new FederationException("{$host} served a malformed page of its log.");
+        }
+        $payloads = [];
+        foreach ($data['entries'] as $offset => $entry) {
+            if (!is_array($entry) || ($entry['index'] ?? null) !== $start + $offset || !is_string($entry['payload'] ?? null)) {
+                throw new FederationException("{$host} served its log out of order.");
+            }
+            $payloads[] = $entry['payload'];
+        }
+
+        return ['payloads' => $payloads, 'consistency' => is_array($data['consistency'] ?? null) ? array_values($data['consistency']) : []];
+    }
+
+    /** The username a log leaf names, if it names a plausible one. */
+    private static function leafUsername(string $payload): ?string
+    {
+        $decoded = json_decode($payload, true);
+        $name = is_array($decoded) ? ($decoded['username'] ?? null) : null;
+
+        return is_string($name) && $name !== '' && strlen($name) <= 64 ? $name : null;
     }
 
     // Incoming.

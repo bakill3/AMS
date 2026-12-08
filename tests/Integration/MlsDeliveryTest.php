@@ -352,6 +352,71 @@ final class MlsDeliveryTest extends IntegrationTestCase
         $this->assertHttpError(404, fn () => $app->mls()->revokeDevice($bob['id'], $aDev['device_id']), "another account's device looks like no device");
     }
 
+    public function testANewConversationIsCheckedInOrderBeforeAnythingIsStored(): void
+    {
+        $app = $this->appWithDatabase();
+        $alice = $this->makeUser('alice');
+        $bob = $this->makeUser('bob');
+        $carol = $this->makeUser('carol');
+        $aDev = $this->registerMlsDevice($alice);
+        $bDev = $this->registerMlsDevice($bob);
+        $taken = bin2hex(random_bytes(16));
+        $app->mls()->create($alice['id'], $aDev['device_id'], 'group', [$carol['username']], 'Taken', bin2hex(random_bytes(16)), self::blob(), [], conversationUid: $taken);
+        $welcome = [(string) $bDev['row'] => self::blob()];
+        $refused = function (int $status, string $message, array $change) use ($app, $alice, $aDev, $bob, $welcome): void {
+            $a = $change + ['kind' => 'group', 'usernames' => [$bob['username']], 'title' => 'Club', 'group_id' => bin2hex(random_bytes(16)), 'commit' => self::blob(), 'uid' => null];
+            try {
+                $app->mls()->create($alice['id'], $aDev['device_id'], $a['kind'], $a['usernames'], $a['title'], $a['group_id'], $a['commit'], $welcome, conversationUid: $a['uid']);
+                self::fail("Expected HTTP {$status}: {$message}");
+            } catch (HttpError $e) {
+                self::assertSame([$status, $message], [$e->status, $e->getMessage()]);
+            }
+        };
+
+        // Each case also breaks every later rule, so only the first check can be the one that answers.
+        $refused(422, 'Unknown conversation kind.', ['kind' => 'channel', 'group_id' => 'XYZ', 'usernames' => []]);
+        $refused(422, 'Malformed group id.', ['group_id' => 'XYZ', 'uid' => $taken, 'usernames' => []]);
+        $refused(409, 'Another conversation already has that uid.', ['uid' => $taken, 'usernames' => []]);
+        $refused(404, 'Some of those people do not exist.', ['usernames' => []]);
+        $refused(404, 'Some of those people do not exist.', ['usernames' => [$bob['username'], 'nobody_here'], 'title' => '']);
+        $refused(422, "You don't need to add yourself.", ['usernames' => [$alice['username']], 'kind' => 'direct', 'title' => '']);
+        $refused(422, 'A direct conversation has exactly two people.', ['usernames' => [$bob['username'], $carol['username']], 'kind' => 'direct', 'commit' => '%%%']);
+        $refused(422, 'Groups need a name of up to 64 characters.', ['title' => '   ', 'commit' => '%%%']);
+        $refused(422, 'Groups need a name of up to 64 characters.', ['title' => str_repeat('a', 65)]);
+        $refused(422, 'Malformed commit.', ['commit' => '%%%']);
+        self::assertSame(1, count($app->conversations()->inbox($alice['id'])), 'only the conversation made on purpose exists');
+
+        // A direct conversation that already exists is handed back instead of made twice.
+        $direct = $app->mls()->create($alice['id'], $aDev['device_id'], 'direct', [$bob['username']], 'ignored', bin2hex(random_bytes(16)), self::blob(), $welcome);
+        self::assertTrue($direct['created']);
+        self::assertNull($direct['conversation']['title']);
+        $again = $app->mls()->create($alice['id'], $aDev['device_id'], 'direct', [$bob['username']], null, bin2hex(random_bytes(16)), '%%%', []);
+        self::assertFalse($again['created']);
+        self::assertSame($direct['conversation']['id'], $again['conversation']['id']);
+    }
+
+    public function testACommitThatRemovesAMemberTellsThemTheyLeft(): void
+    {
+        $app = $this->appWithDatabase();
+        $alice = $this->makeUser('alice');
+        $bob = $this->makeUser('bob');
+        $aDev = $this->registerMlsDevice($alice);
+        $bDev = $this->registerMlsDevice($bob);
+        $cid = $app->mls()->create($alice['id'], $aDev['device_id'], 'group', [$bob['username']], 'Club', bin2hex(random_bytes(16)), self::blob(), [(string) $bDev['row'] => self::blob()])['conversation']['id'];
+
+        $aliceCursor = $app->events()->latestId($alice['id']);
+        $bobCursor = $app->events()->latestId($bob['id']);
+        $app->mls()->commit($alice['id'], $aDev['device_id'], $cid, 1, self::blob(), [], [], [$bob['username']]);
+
+        self::assertSame(['message.created', 'conversation.updated'], array_column($app->events()->read($alice['id'], $aliceCursor, 100), 'type'));
+        $toBob = $app->events()->read($bob['id'], $bobCursor, 100);
+        self::assertSame(['message.created', 'conversation.updated', 'conversation.left'], array_column($toBob, 'type'), 'the removed member hears the commit, then that they left');
+        self::assertSame(['conversation_id' => $cid], $toBob[2]['data']);
+        self::assertSame([(int) $alice['id']], array_map('intval', $app->conversations()->memberIds($cid)));
+        // The removed member's device is out of the tree with them.
+        self::assertNotContains($bDev['row'], array_column($app->conversations()->devicesIn($cid), 'id'));
+    }
+
     private static function delivery(App $app, SealPolicy $seals): DeliveryService
     {
         return new DeliveryService($app->devices(), $app->users(), $app->conversations(), $app->messages(), $app->transparency(), $app->events(), $app->chat(), seals: $seals);

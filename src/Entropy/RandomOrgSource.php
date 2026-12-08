@@ -38,6 +38,16 @@ final class RandomOrgSource implements EntropySource
             throw new \InvalidArgumentException('random.org blobs must be between 1 and 131072 bytes.');
         }
 
+        return self::batch($this->request($bytes), $bytes);
+    }
+
+    /**
+     * One generateSignedBlobs call, decoded; an API error becomes EntropyUnavailable.
+     *
+     * @return array<mixed>
+     */
+    private function request(int $bytes): array
+    {
         $raw = $this->http->postRaw(self::ENDPOINT, [
             'jsonrpc' => '2.0',
             'method' => 'generateSignedBlobs',
@@ -61,6 +71,17 @@ final class RandomOrgSource implements EntropySource
             throw new EntropyUnavailable('random.org: ' . $message);
         }
 
+        return $response;
+    }
+
+    /**
+     * The signed blob in a successful response, exactly $bytes long, with what a client
+     * needs to check random.org's signature over it.
+     *
+     * @param array<mixed> $response
+     */
+    private static function batch(array $response, int $bytes): EntropyBatch
+    {
         $result = $response['result'] ?? null;
         $random = is_array($result) ? ($result['random'] ?? null) : null;
         $blob = is_array($random) ? ($random['data'][0] ?? null) : null;

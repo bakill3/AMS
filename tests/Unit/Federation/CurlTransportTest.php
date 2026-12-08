@@ -26,8 +26,12 @@ final class CurlTransportTest extends TestCase
         mkdir($this->dir);
         file_put_contents($this->dir . '/index.php', <<<'PHP'
             <?php
-            $size = (int) ($_GET['size'] ?? 0);
             header('Content-Type: application/json');
+            if (isset($_GET['echo'])) {
+                echo json_encode(['method' => $_SERVER['REQUEST_METHOD'], 'body' => file_get_contents('php://input'), 'accept' => $_SERVER['HTTP_ACCEPT'] ?? null, 'sig' => $_SERVER['HTTP_AMS_SIGNATURE'] ?? null]);
+                return;
+            }
+            $size = (int) ($_GET['size'] ?? 0);
             if (($_GET['announce'] ?? '') === '1') {
                 header('Content-Length: ' . $size);
             }
@@ -65,6 +69,26 @@ final class CurlTransportTest extends TestCase
         }
         array_map('unlink', (array) glob($this->dir . '/*'));
         @rmdir($this->dir);
+    }
+
+    public function testTheMethodHeadersAndBodyReachThePeer(): void
+    {
+        $transport = new CurlTransport(5.0, new PeerAddress(true));
+        $echo = static fn (array $res): mixed => json_decode($res['body'], true);
+
+        $post = $echo($transport->request('post', "http://localhost:{$this->port}/?echo=1", ['AMS-Signature' => 'c2ln'], '{"a":1}'));
+        self::assertSame(['method' => 'POST', 'body' => '{"a":1}', 'accept' => 'application/json', 'sig' => 'c2ln'], $post);
+        $get = $echo($transport->request('GET', "http://localhost:{$this->port}/?echo=1"));
+        self::assertSame(['GET', ''], [$get['method'], $get['body']]);
+        $delete = $echo($transport->request('DELETE', "http://localhost:{$this->port}/?echo=1"));
+        self::assertSame('DELETE', $delete['method'], 'a verb other than GET is sent as given, even without a body');
+
+        try {
+            $transport->request('', "http://localhost:{$this->port}/?echo=1");
+            self::fail('A request without a method was sent.');
+        } catch (FederationException $e) {
+            self::assertSame('An HTTP method is required.', $e->getMessage());
+        }
     }
 
     public function testAnAnswerWithinTheCapIsRead(): void

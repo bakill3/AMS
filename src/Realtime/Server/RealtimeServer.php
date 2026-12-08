@@ -141,33 +141,41 @@ final class RealtimeServer
 
         $sessionId = $request->getCookieParams()['ams_session'] ?? '';
         if (!is_string($sessionId) || preg_match('/^[A-Za-z0-9,-]{20,128}$/', $sessionId) !== 1) {
-            return Response::json(['error' => 'You are not signed in.'])->withStatus(401);
+            return self::signedOut();
         }
 
         $lastEventId = $request->getHeaderLine('Last-Event-ID') ?: ($request->getQueryParams()['last_event_id'] ?? '');
+        $resume = is_string($lastEventId) && EventBus::isValidId($lastEventId) ? $lastEventId : null;
 
-        $signedOut = static fn () => Response::json(['error' => 'You are not signed in.'])->withStatus(401);
+        return $this->signedInUser($sessionId)
+            ->then(fn (?array $who) => $who === null ? self::signedOut() : $this->open($who['uid'], $who['sid'], $resume))
+            ->then(null, fn (\Throwable $e) => Response::json(['error' => 'Realtime is temporarily unavailable.'])->withStatus(503));
+    }
 
-        return $this->command('get', ['ams:sess:' . $sessionId])->then(function ($raw) use ($lastEventId, $signedOut) {
+    /**
+     * The user behind a PHP session id, or null when the session is gone. The PHP session
+     * must still have a live record in the session registry (see SessionRegistry):
+     * revocation, recovery and sign-out end that record.
+     *
+     * @return PromiseInterface<array{uid: int, sid: string}|null>
+     */
+    private function signedInUser(string $sessionId): PromiseInterface
+    {
+        return $this->command('get', ['ams:sess:' . $sessionId])->then(function ($raw) {
             $session = is_string($raw) ? @unserialize($raw, ['allowed_classes' => false]) : null;
-            $userId = is_array($session) && is_int($session['uid'] ?? null) ? $session['uid'] : null;
-            $token = is_array($session) && is_string($session['sid'] ?? null) ? $session['sid'] : null;
-
-            if ($userId === null || $token === null) {
-                return $signedOut();
+            if (!is_array($session) || !is_int($session['uid'] ?? null) || !is_string($session['sid'] ?? null)) {
+                return null;
             }
+            $who = ['uid' => $session['uid'], 'sid' => $session['sid']];
 
-            // The PHP session must still have a live record in the session registry
-            // (see SessionRegistry): revocation, recovery and sign-out end that record.
-            return $this->command('hget', [SessionRegistry::KEY . $token, 'uid'])->then(function ($uid) use ($userId, $token, $lastEventId, $signedOut) {
-                if ($uid !== (string) $userId) {
-                    return $signedOut();
-                }
-                $resume = is_string($lastEventId) && EventBus::isValidId($lastEventId) ? $lastEventId : null;
+            return $this->command('hget', [SessionRegistry::KEY . $who['sid'], 'uid'])
+                ->then(static fn ($uid) => $uid === (string) $who['uid'] ? $who : null);
+        });
+    }
 
-                return $this->open($userId, $token, $resume);
-            });
-        })->then(null, fn (\Throwable $e) => Response::json(['error' => 'Realtime is temporarily unavailable.'])->withStatus(503));
+    private static function signedOut(): Response
+    {
+        return Response::json(['error' => 'You are not signed in.'])->withStatus(401);
     }
 
     private function open(int $userId, string $token, ?string $lastEventId): Response

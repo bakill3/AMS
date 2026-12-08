@@ -32,6 +32,9 @@ final class FederatedConversationTest extends IntegrationTestCase
     /** When false, the transport behaves as if the peer were down. */
     private bool $online = true;
 
+    /** @var (\Closure(array<string, mixed>): array<string, mixed>)|null rewrites a key package reply on its way back */
+    private ?\Closure $tamperKeyPackages = null;
+
     protected function setUp(): void
     {
         parent::setUp();
@@ -105,6 +108,7 @@ final class FederatedConversationTest extends IntegrationTestCase
                 $out = $target['federation']->describeLog((int) $query['start'], (int) $query['end'], isset($query['tree_size']) ? (int) $query['tree_size'] : null, $peer);
             } elseif ($path === '/api/federation/key-packages') {
                 $out = $target['federated']->receiveKeyPackageClaim($target['federation']->authenticate($request), $json['usernames'] ?? []);
+                $out = $this->tamperKeyPackages !== null ? ($this->tamperKeyPackages)($out) : $out;
             } elseif ($path === '/api/federation/conversations') {
                 $out = $target['federated']->receiveConversation($target['federation']->authenticate($request), $json);
             } elseif (preg_match('#^/api/federation/conversations/(\d+)/events$#', $path, $m) === 1) {
@@ -567,5 +571,73 @@ final class FederatedConversationTest extends IntegrationTestCase
         $tampered = str_replace('"epoch":1', '"epoch":2', $body);
         $fresh = $b['federation']->sign('a.test', 'POST', $path, $body) + ['Content-Type' => 'application/json'];
         self::assertSame(401, $this->deliver('POST', "http://a.test{$path}", $fresh, $tampered)['status']);
+    }
+
+    public function testAMalformedAnnouncementIsRefusedBeforeAnythingIsStored(): void
+    {
+        $alice = $this->makeUser('alice');
+        $bob = $this->makeUser('bob');
+        $b = $this->server('b.test')['federated'];
+        $aliceMember = ['address' => "{$alice['username']}@a.test", 'box_public' => base64_encode($alice['box_public']), 'sign_public' => base64_encode($alice['sign_public'])];
+        $bobMember = ['address' => "{$bob['username']}@b.test"];
+        $announce = static fn (array $change): array => $change + [
+            'origin_id' => random_int(900000, 2000000000), 'kind' => 'group', 'group_id' => bin2hex(random_bytes(16)), 'epoch' => 1,
+            'members' => [$aliceMember, $bobMember], 'commit' => ['id' => 1, 'blob' => self::blob()],
+        ];
+        $refused = function (int $status, string $message, array $change) use ($b, $announce): void {
+            try {
+                $b->receiveConversation('a.test', $announce($change));
+                self::fail("Expected HTTP {$status}: {$message}");
+            } catch (HttpError $e) {
+                self::assertSame([$status, $message], [$e->status, $e->getMessage()]);
+            }
+        };
+
+        $refused(422, 'Malformed conversation announcement.', ['origin_id' => 0]);
+        $refused(422, 'Malformed conversation announcement.', ['group_id' => 'XYZ']);
+        $refused(422, 'Malformed conversation announcement.', ['members' => 'everyone']);
+        $refused(422, 'Malformed conversation announcement.', ['commit' => null]);
+        $refused(422, 'Malformed member.', ['members' => [$aliceMember, ['address' => 7]]]);
+        $refused(422, 'Malformed member keys.', ['members' => [['box_public' => base64_encode('short')] + $aliceMember, $bobMember]]);
+        $refused(422, 'None of those members live on this server.', ['members' => [$aliceMember]]);
+        $refused(403, 'The announcing server has no member in this conversation.', ['members' => [$bobMember]]);
+        $refused(422, 'Malformed commit.', ['commit' => ['id' => 1, 'blob' => '%%%']]);
+        self::assertSame([], $this->appWithDatabase()->conversations()->inbox($bob['id']), 'none of them left a conversation behind');
+    }
+
+    public function testAnAnnouncementIsIdempotentOnItsOriginId(): void
+    {
+        $s = $this->openConversation();
+        $b = $this->server('b.test')['federated'];
+
+        // The origin retries: the same conversation comes back, and the body is not read again.
+        $again = $b->receiveConversation('a.test', ['origin_id' => $s['origin'], 'group_id' => str_repeat('0', 32), 'members' => [], 'commit' => []]);
+        self::assertSame($s['mirror'], $again['id']);
+        // The shape is still checked first.
+        $this->assertHttpError(422, fn () => $b->receiveConversation('a.test', ['origin_id' => $s['origin']]));
+    }
+
+    public function testOnlyDevicesTheLogVouchesForAreClaimed(): void
+    {
+        $alice = $this->makeUser('alice');
+        $bob = $this->makeUser('bob');
+        $this->addDevice($alice);
+        $bDev = $this->addDevice($bob);
+        $a = $this->server('a.test');
+        $address = "{$bob['username']}@b.test";
+        $this->tamperKeyPackages = static function (array $reply) use ($bob, $bDev): array {
+            $honest = $reply['devices'][0];
+            $reply['devices'][] = ['device_id' => bin2hex(random_bytes(16))] + $honest; // a device of b.test's own
+            $reply['devices'][] = ['mls_signature_public' => base64_encode(random_bytes(32))] + $honest; // a swapped key
+            $reply['devices'][] = ['username' => $bob['username'], 'device_id' => $bDev['device_id']]; // malformed
+            $reply['devices'][] = 'not a device';
+
+            return $reply;
+        };
+
+        $claim = $a['mls']->claimKeyPackages($alice['id'], [$address]);
+        self::assertSame(["{$address}/{$bDev['device_id']}"], array_column($claim['devices'], 'id'));
+        self::assertTrue($claim['devices'][0]['remote']);
+        self::assertSame($address, $claim['devices'][0]['address']);
     }
 }
