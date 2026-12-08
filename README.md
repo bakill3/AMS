@@ -2,8 +2,6 @@
 
 <h1 align="center">AMS</h1>
 
-<p align="center"><b>Privacy you can verify.</b></p>
-
 https://github.com/user-attachments/assets/c5ebe0b6-1421-4bb1-a58e-7eff639bb93e
 
 <p align="center"><sub>The launch film, 0:42. Full 1080p file on the <a href="https://github.com/bakill3/AMS/releases/tag/launch-film">release page</a>.</sub></p>
