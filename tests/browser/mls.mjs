@@ -214,6 +214,21 @@ await step('sealed sender: the stored row names no sender, members still see the
   if (msgs.some((r) => !r.sealed_tag)) throw new Error('a message row has no sealed tag');
   const conv = await alice.page.evaluate(async (id) => (await (await fetch(`/api/conversations/${id}`)).json()).conversation, c);
   if (conv.sealed !== true) throw new Error('conversation is not marked sealed');
+  // A commit registers the epoch's key in the background and the next send registers it
+  // again; overlapping calls must share one request, or the second can be refused as a
+  // different key while the first is still being stored (seen in CI on a forward).
+  const posts = [];
+  const count = (r) => { if (r.method() === 'POST' && r.url().endsWith(`/conversations/${c}/delivery-key`)) posts.push(r.url()); };
+  alice.page.on('request', count);
+  const shared = await alice.page.evaluate(async (conversation) => {
+    const M = await import('/assets/mls.js');
+    const first = M.registerDeliveryKey(conversation);
+    const second = M.registerDeliveryKey(conversation);
+    await Promise.all([first, second]);
+    return first === second;
+  }, conv);
+  alice.page.off('request', count);
+  if (!shared || posts.length !== 1) throw new Error(`two overlapping registrations made ${posts.length} requests (shared promise: ${shared})`);
   // Bob attributes alice's message from the MLS credential, not from the server.
   const sender = await bob.page.evaluate((s) => [...document.querySelectorAll('#messages .msg.peer')].find((n) => n.textContent.includes(`mls hello ${s}`))?.querySelector('.sender')?.textContent ?? null, suffix);
   if (!sender || !sender.startsWith('Alice')) throw new Error(`bob sees sender ${JSON.stringify(sender)}, expected Alice`);

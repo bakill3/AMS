@@ -525,11 +525,23 @@ export function exportHistory(conversationId) {
 const DELIVERY_LABEL = 'ams:sealed-sender:v1';
 const deliveryKey = (c) => client.exportSecret(c.group_id, DELIVERY_LABEL, 32);
 
+// A commit registers the new epoch's key in the background (sealAfterCommit) and the next
+// send registers it again before posting. The server lets an account add one key per
+// epoch and stores it only after forwarding it to the origin, so a second request that
+// lands in that window is refused as a different key. Calls for the same key share one
+// request instead.
+const registering = new Map();
+
 export function registerDeliveryKey(c) {
-  return api(`/api/mls/conversations/${c.id}/delivery-key`, {
-    method: 'POST',
-    body: { epoch: c.current_epoch, key: C.b64(deliveryKey(c)) },
-  });
+  const key = C.b64(deliveryKey(c));
+  const id = `${c.id}:${c.current_epoch}:${key}`;
+  if (!registering.has(id)) {
+    registering.set(id, api(`/api/mls/conversations/${c.id}/delivery-key`, {
+      method: 'POST',
+      body: { epoch: c.current_epoch, key },
+    }).finally(() => registering.delete(id)));
+  }
+  return registering.get(id);
 }
 
 /** Encrypt for the group and tag it for delivery. Returns {message, tag}; nothing is sent yet. */
