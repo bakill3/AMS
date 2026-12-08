@@ -3,7 +3,7 @@
 This report compares the repository before and after a maintainability pass done in December 2026. The pass was carried out by the project with AI assistance. It is an internal engineering report: it is not an audit, and it does not change the project's status. AMS is still experimental and unaudited.
 
 - Before: `f2de828` (tag `v0.2.1-experimental`).
-- After: `c9daabe` on `integrate/final`, which passed CI run [47955878619](https://github.com/bakill3/AMS/actions/runs/47955878619) with 13 of 13 jobs green.
+- After: `c9daabe` on `integrate/final`, which passed CI run [47955878619](https://github.com/bakill3/AMS/actions/runs/47955878619) with 13 of 13 jobs green, plus one client fix described under "Known open items".
 
 The aim was code that is easier to read and change, with the same behaviour. Cryptography, wire formats, the database schema and public routes were not changed. No test was removed or weakened.
 
@@ -135,7 +135,7 @@ Written guidance was used as principles rather than run as tools: Addy Osmani's 
 
 ## Known open items
 
-- **Intermittent browser timeouts in CI.** The integrated tree failed three CI runs, each on a different step. One was a test bug: the forward check picked whichever conversation the picker listed first, which changed between runs. It is fixed in `df543a7`. The other two, a second device waiting for history and the community drawer opening, passed on rerun. In the green run every tab ended under 12 MB of JS heap and 8 MB of wasm memory, with one live-update stream each, so memory growth and connection leaks are ruled out. Earlier "tab crashed" failures have not recurred since `860d241`, which closes browser contexts a suite no longer needs, but their cause was never confirmed.
+- **Intermittent browser timeouts in CI.** The integrated tree failed four CI runs, each on a different step. Two causes were found and fixed. The forward check picked whichever conversation the picker listed first, which changed between runs (`df543a7`). Once it forwarded into a fixed group, the timeout showed a product race: right after a rotation, the client registered the same delivery key twice, and the server refused the second as a different key while the first was still being forwarded to the origin. `Mls.registerDeliveryKey` now shares one request per conversation, epoch and key, and the sealed-sender step checks it. The other two failures, a second device waiting for history and the community drawer opening, passed on rerun and have no known cause. In a green run every tab ended under 12 MB of JS heap and 8 MB of wasm memory, with one live-update stream each, so memory growth and connection leaks are ruled out. Earlier "tab crashed" failures have not recurred since `860d241`, which closes browser contexts a suite no longer needs, but their cause was never confirmed.
 - **Possible stall after a reload.** `claimOwnership` in `mls.js` takes the device Web Lock only if it is free. If the previous page still holds it during a reload, the tab registers a new device. That needs a recent password proof, so the tab can wait on a password prompt. Not reproduced.
 - **Shared documents.** The CRDT's duplicate check in `crdt.js` looks only at an insert's first character id. A member who sends an insert overlapping existing ids could make copies diverge; honest clients never send one. Ops whose anchor never arrives stay pending forever.
 - **Not rerun:** server load tests, long fuzzing campaigns and the Docker image build (Docker was not available on the machine used).
