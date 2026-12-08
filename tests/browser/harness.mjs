@@ -54,6 +54,7 @@ export function createReport(suite) {
   const results = [];
   const errors = [];
   const sessions = [];
+  const timings = [];
   let running = '';
   let crashed = false;
   const record = (line) => { results.push(line); console.log(line); };
@@ -79,6 +80,7 @@ export function createReport(suite) {
   };
   const step = async (name, fn) => {
     running = name;
+    const started = Date.now();
     try {
       await fn();
       record(`PASS ${name}`);
@@ -86,6 +88,7 @@ export function createReport(suite) {
       if (e instanceof StepSkipped) skip(name, e.message);
       else { fail(name, e); await tidy(); }
     } finally {
+      timings.push([name, Date.now() - started]);
       running = '';
       if (DIAG) await logDiagnostics(name);
     }
@@ -115,6 +118,14 @@ export function createReport(suite) {
     const relevant = errors.filter((e) => !/favicon|Download the React/.test(e));
     if (relevant.length) { console.log(`${NEWLINE}Browser errors:`); relevant.slice(0, 20).forEach((e) => console.log('  ' + e)); }
     if (crashed) console.log(`${NEWLINE}Chromium output at the end:${NEWLINE}${browserLog.slice(-60).join(NEWLINE)}`);
+    // Job logs need a signed-in download; annotations show on the public run page, so the
+    // figures that tell a slow runner from a growing tab go there too.
+    if (process.env.GITHUB_ACTIONS) {
+      const note = (title, lines) => console.log(`::notice title=${suite} ${title}::${lines.join(' | ').slice(0, 3000)}`);
+      note('slowest steps', [...timings].sort((a, b) => b[1] - a[1]).slice(0, 6).map(([n, ms]) => `${(ms / 1000).toFixed(1)} s ${n.slice(0, 70)}`));
+      note('tabs at the end', sessions.map((x) => `${x.label}: ${x.lastDiagnostics ?? 'none'}`));
+      if (relevant.length) note('browser errors', relevant.slice(0, 15).map((e) => e.slice(0, 180)));
+    }
     process.exit(count('FAIL') ? 1 : 0);
   };
   return { results, errors, sessions, step, fail, skip, crash, finish, running: () => running };
