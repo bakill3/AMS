@@ -10,7 +10,8 @@ declare(strict_types=1);
  *   php bench/server.php http://localhost:8080 [--senders=8] [--messages=400]
  *                        [--streams=500] [--stream-url=URL] [--docker] [--json=out.json]
  *
- * --docker samples `docker stats` for the compose services while the streams are open.
+ * --docker samples `docker stats` for the compose services while the streams are open,
+ * and counts the Redis AOF fsyncs that were slow enough to hold writes back.
  * Registration is limited to 20 accounts per hour per address, so senders is at most 19.
  */
 
@@ -143,6 +144,31 @@ function dockerStats(): array
     return $rows;
 }
 
+/**
+ * Time the host spent stalled on I/O so far (Linux pressure stall information), in ms:
+ * `some` while at least one task waited on I/O, `full` while every runnable task did.
+ * Null where the kernel does not expose it.
+ *
+ * @return array{some: float, full: float}|null
+ */
+function ioStall(): ?array
+{
+    $raw = @file_get_contents('/proc/pressure/io');
+    if (!is_string($raw) || preg_match('/^some .*total=(\d+)$/m', $raw, $some) !== 1 || preg_match('/^full .*total=(\d+)$/m', $raw, $full) !== 1) {
+        return null;
+    }
+
+    return ['some' => (int) $some[1] / 1000, 'full' => (int) $full[1] / 1000];
+}
+
+/** Redis's count of AOF fsyncs slow enough that it held writes back, or null. */
+function redisDelayedFsyncs(): ?int
+{
+    $out = (string) shell_exec('docker compose exec -T redis redis-cli INFO persistence 2>/dev/null');
+
+    return preg_match('/^aof_delayed_fsync:(\d+)/m', $out, $m) === 1 ? (int) $m[1] : null;
+}
+
 $result = ['base' => $base, 'when' => gmdate('c'), 'php' => PHP_VERSION, 'senders' => $senders, 'messages' => $messages, 'streams' => $streams];
 fwrite(STDERR, "registering {$senders} senders and one receiver\n");
 $bob = register($base, 'bench_rx');
@@ -171,6 +197,8 @@ $result['send_sequential'] = ['requests' => count($lat)] + summary($lat);
 // 2. Every sender with one request in flight: latency under concurrent writes. The send
 // limit window is waited out first so the sequential run does not count against it.
 sleep(11);
+$ioBefore = ioStall();
+$aofBefore = isset($opts['docker']) ? redisDelayedFsyncs() : null;
 $mh = curl_multi_init();
 $perSender = intdiv($messages, $senders);
 $left = array_fill(0, $senders, $perSender);
@@ -217,13 +245,22 @@ $result['send_concurrent'] = ['requests' => count($lat), 'in_flight' => $senders
 // The shape of the tail tells its causes apart. Requests that waited for a web worker to
 // exist (Apache prefork starts 5 and spawns 1, 2, 4, 8 more per second) cluster near
 // whole seconds and are mostly each sender's first request, sent while the proxy opened
-// its upstream connections; lock or disk stalls fall anywhere and hit any request.
+// its upstream connections; lock or disk stalls fall anywhere and hit any request. A disk
+// stall also shows in the host's I/O pressure and, for Redis, in its delayed fsyncs.
 sort($lat);
 $result['send_concurrent'] += [
     'over_1s' => count(array_filter($lat, static fn (float $ms): bool => $ms > 1000)),
     'slowest_ms' => implode(' ', array_map(static fn (float $ms): string => (string) round($ms), array_slice(array_reverse($lat), 0, 12))),
     'first_per_sender_max_ms' => round($first === [] ? 0 : max($first), 1),
 ];
+$ioAfter = ioStall();
+if ($ioBefore !== null && $ioAfter !== null) {
+    $result['send_concurrent'] += ['io_stall_some_ms' => round($ioAfter['some'] - $ioBefore['some'], 1), 'io_stall_full_ms' => round($ioAfter['full'] - $ioBefore['full'], 1)];
+}
+$aofAfter = $aofBefore === null ? null : redisDelayedFsyncs();
+if ($aofBefore !== null && $aofAfter !== null) {
+    $result['send_concurrent']['redis_delayed_fsyncs'] = $aofAfter - $aofBefore;
+}
 
 // 3. The receiver holds many open streams; one message must reach every one of them.
 fwrite(STDERR, "opening {$streams} streams\n");
