@@ -11,6 +11,7 @@ use Deost\Ams\Federation\Transport;
 use Deost\Ams\Http\HttpError;
 use Deost\Ams\Http\Request;
 use Deost\Ams\Transparency\TransparencyLog;
+use Deost\Ams\Transparency\Witness;
 use PHPUnit\Framework\Attributes\DataProvider;
 
 /**
@@ -29,13 +30,21 @@ final class FederationTest extends IntegrationTestCase
     /** @var callable(string, array<string, string>): void|null */
     private $recorder = null;
 
+    /** @var array<string, list<string>> witness keys a.test's operator trusts per peer */
+    private array $trustedByA = [];
+
     private function server(string $host): Federation
     {
         if (!isset($this->servers[$host])) {
             $app = $this->appWithDatabase();
-            $app->redis()->del("ams:fed:doc:a.test", "ams:fed:doc:b.test", 'ams:rl:fed-doc:a.test', 'ams:rl:fed-doc:b.test', 'ams:rl:fed-first:0.0.0.0');
+            // Each test starts with fresh per-peer windows; otherwise lookups from earlier
+            // tests in the same minute count against this one.
+            $app->redis()->del(
+                "ams:fed:doc:a.test", "ams:fed:doc:b.test", 'ams:rl:fed-doc:a.test', 'ams:rl:fed-doc:b.test', 'ams:rl:fed-first:0.0.0.0',
+                'ams:rl:fed-user:a.test', 'ams:rl:fed-user:b.test', 'ams:rl:fed-log:a.test', 'ams:rl:fed-log:b.test',
+            );
             $app->pdo()->exec("DELETE FROM federation_peers WHERE host IN ('a.test', 'b.test')");
-            $this->servers[$host] = new Federation($host, $app->transparency(), $app->suitePolicy(), $app->users(), $app->devices(), new Peers($app->pdo()), $this->transport(), $app->redis(), true);
+            $this->servers[$host] = new Federation($host, $app->transparency(), $app->suitePolicy(), $app->users(), $app->devices(), new Peers($app->pdo()), $this->transport(), $app->redis(), true, trustedWitnesses: $host === 'a.test' ? $this->trustedByA : []);
         }
 
         return $this->servers[$host];
@@ -539,5 +548,176 @@ final class FederationTest extends IntegrationTestCase
         $this->expectException(FederationException::class);
         $this->expectExceptionMessage('The log of b.test no longer extends the history it showed before.');
         $a->lookup("{$bob['username']}@b.test");
+    }
+
+    /**
+     * Rebuild one of the two servers with a log that names these witnesses, keeping the
+     * pins the other server holds.
+     *
+     * @param list<string> $witnessKeys raw Ed25519 public keys
+     */
+    private function withWitnesses(string $host, array $witnessKeys): void
+    {
+        $this->server('a.test');
+        $this->server('b.test');
+        $app = $this->appWithDatabase();
+        $log = new TransparencyLog($app->pdo(), $app->vault()->derive('transparency-log-signing-key'), $witnessKeys);
+        $this->servers[$host] = new Federation($host, $log, $app->suitePolicy(), $app->users(), $app->devices(), new Peers($app->pdo()), $this->transport(), $app->redis(), true);
+        $app->redis()->del("ams:fed:doc:{$host}");
+    }
+
+    /** A witness cosigns the log's current head, as bin/ams transparency:witness does. */
+    private function cosignHead(string $witness): void
+    {
+        $app = $this->appWithDatabase();
+        $public = sodium_crypto_sign_publickey($witness);
+        $log = new TransparencyLog($app->pdo(), $app->vault()->derive('transparency-log-signing-key'), [$public]);
+        $head = $log->head();
+        $signature = sodium_crypto_sign_detached(Witness::message($head['tree_size'], $head['root_hash']), sodium_crypto_sign_secretkey($witness));
+        self::assertTrue($log->cosign($public, $head['tree_size'], $head['root_hash'], $signature));
+    }
+
+    public function testAPeerHeadNeedsAMajorityOfItsWitnesses(): void
+    {
+        [$w1, $w2] = [sodium_crypto_sign_keypair(), sodium_crypto_sign_keypair()];
+        $this->withWitnesses('b.test', [sodium_crypto_sign_publickey($w1), sodium_crypto_sign_publickey($w2)]);
+        $bob = $this->makeUser('bob');
+        $this->cosignHead($w1);
+        $a = $this->server('a.test');
+
+        try {
+            $a->lookup("{$bob['username']}@b.test");
+            self::fail('a head confirmed by one of two witnesses was accepted');
+        } catch (FederationException $e) {
+            self::assertSame('Only 1 of 2 witnesses of b.test have confirmed its log (need 2).', $e->getMessage());
+        }
+
+        // Once the second witness has seen it, the head counts, and so does a later head
+        // that extends the witnessed one by a consistency proof.
+        $this->cosignHead($w2);
+        self::assertSame("{$bob['username']}@b.test", $a->lookup("{$bob['username']}@b.test")['address']);
+        $carol = $this->makeUser('carol');
+        // A new request on b.test, so its log sees the leaf carol added.
+        $this->withWitnesses('b.test', [sodium_crypto_sign_publickey($w1), sodium_crypto_sign_publickey($w2)]);
+        self::assertSame("{$carol['username']}@b.test", $a->lookup("{$carol['username']}@b.test")['address']);
+        self::assertCount(2, (new Peers($this->appWithDatabase()->pdo()))->find('b.test')['witnesses'] ?? []);
+    }
+
+    public function testAPeerHeadThatForksAfterTheWitnessedSizeIsRefused(): void
+    {
+        $w = sodium_crypto_sign_keypair();
+        $this->withWitnesses('b.test', [sodium_crypto_sign_publickey($w)]);
+        $bob = $this->makeUser('bob');
+        $this->cosignHead($w);
+        $this->makeUser('carol'); // the head moves past the witnessed size
+
+        $this->tamper = static function (string $path, array $out): array {
+            if (str_contains($path, '/api/federation/users/')) {
+                $out['witnesses'][0]['consistency'] = [str_repeat('cd', 32)];
+            }
+
+            return $out;
+        };
+
+        $this->expectException(FederationException::class);
+        $this->expectExceptionMessage('The log of b.test does not extend what one of its witnesses saw: possible split view.');
+        $this->server('a.test')->lookup("{$bob['username']}@b.test");
+    }
+
+    public function testAForgedWitnessCosignatureIsRefused(): void
+    {
+        $w = sodium_crypto_sign_keypair();
+        $this->withWitnesses('b.test', [sodium_crypto_sign_publickey($w)]);
+        $bob = $this->makeUser('bob');
+        $this->cosignHead($w);
+        $forger = sodium_crypto_sign_keypair();
+
+        $this->tamper = static function (string $path, array $out) use ($forger): array {
+            if (str_contains($path, '/api/federation/users/')) {
+                $c = $out['witnesses'][0];
+                $out['witnesses'][0]['signature'] = base64_encode(sodium_crypto_sign_detached(Witness::message($c['tree_size'], $c['root_hash']), sodium_crypto_sign_secretkey($forger)));
+            }
+
+            return $out;
+        };
+
+        $this->expectException(FederationException::class);
+        $this->expectExceptionMessage('A witness cosignature on the log of b.test does not verify.');
+        $this->server('a.test')->lookup("{$bob['username']}@b.test");
+    }
+
+    public function testAPeerThatDropsAPinnedWitnessIsRefusedButMayAddOne(): void
+    {
+        [$w1, $w2] = [sodium_crypto_sign_keypair(), sodium_crypto_sign_keypair()];
+        $this->withWitnesses('b.test', [sodium_crypto_sign_publickey($w1)]);
+        $bob = $this->makeUser('bob');
+        $this->cosignHead($w1);
+        $a = $this->server('a.test');
+        $a->lookup("{$bob['username']}@b.test");
+
+        // Adding a witness is allowed, and from then on it is part of the quorum.
+        $this->withWitnesses('b.test', [sodium_crypto_sign_publickey($w1), sodium_crypto_sign_publickey($w2)]);
+        $this->cosignHead($w2);
+        $a->lookup("{$bob['username']}@b.test");
+
+        // Dropping the inconvenient one is not.
+        $this->withWitnesses('b.test', [sodium_crypto_sign_publickey($w2)]);
+        $this->expectException(FederationException::class);
+        $this->expectExceptionMessage('b.test no longer lists log witness ' . substr(base64_encode(sodium_crypto_sign_publickey($w1)), 0, 12) . '…, which it listed before. Refusing until an operator clears the pin.');
+        $a->lookup("{$bob['username']}@b.test");
+    }
+
+    public function testTheServerDocumentListsItsLogWitnesses(): void
+    {
+        $w = sodium_crypto_sign_keypair();
+        $this->withWitnesses('b.test', [sodium_crypto_sign_publickey($w)]);
+        self::assertSame([base64_encode(sodium_crypto_sign_publickey($w))], $this->servers['b.test']->document()['witness_keys']);
+        self::assertSame([], $this->server('a.test')->document()['witness_keys']);
+    }
+
+    public function testWitnessesTheOperatorTrustsAreCountedApartFromThePeersOwn(): void
+    {
+        // b.test lists three witnesses of its own choosing and a fourth that a.test's
+        // operator trusts. The three can confirm a head between them, but a.test still
+        // needs the one it trusts.
+        $own = [sodium_crypto_sign_keypair(), sodium_crypto_sign_keypair(), sodium_crypto_sign_keypair()];
+        $trusted = sodium_crypto_sign_keypair();
+        $listed = [...array_map('sodium_crypto_sign_publickey', $own), sodium_crypto_sign_publickey($trusted)];
+        $this->trustedByA = ['b.test' => [sodium_crypto_sign_publickey($trusted)]];
+        $this->withWitnesses('b.test', $listed);
+        $bob = $this->makeUser('bob');
+        foreach ($own as $w) {
+            $this->cosignHead($w);
+        }
+        $a = $this->server('a.test');
+
+        try {
+            $a->lookup("{$bob['username']}@b.test");
+            self::fail('a head without the trusted witness was accepted');
+        } catch (FederationException $e) {
+            self::assertSame('Only 0 of 1 witnesses of b.test that this server trusts have confirmed its log (need 1).', $e->getMessage());
+        }
+
+        $this->cosignHead($trusted);
+        self::assertSame("{$bob['username']}@b.test", $a->lookup("{$bob['username']}@b.test")['address']);
+    }
+
+    public function testTrustedWitnessesAreParsedStrictly(): void
+    {
+        $k1 = base64_encode(sodium_crypto_sign_publickey(sodium_crypto_sign_keypair()));
+        $k2 = base64_encode(sodium_crypto_sign_publickey(sodium_crypto_sign_keypair()));
+        $parsed = Federation::parseTrustedWitnesses(" b.test={$k1},{$k2} ; peer.example:8443={$k2};");
+        self::assertSame(['b.test', 'peer.example:8443'], array_keys($parsed));
+        self::assertSame([base64_decode($k1), base64_decode($k2)], $parsed['b.test']);
+        self::assertSame([], Federation::parseTrustedWitnesses(''));
+
+        foreach (['b.test=', 'b.test=not-a-key', 'b.test'] as $bad) {
+            try {
+                Federation::parseTrustedWitnesses($bad);
+                self::fail("accepted {$bad}");
+            } catch (\InvalidArgumentException) {
+                self::addToAssertionCount(1);
+            }
+        }
     }
 }

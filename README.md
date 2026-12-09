@@ -103,7 +103,7 @@ Everything listed here is in the code and covered by tests that run in CI, with 
 
 **Through a relay.** A sealed post can travel through a privacy relay somebody else runs ([relay/](relay/)). The request is sealed to a server key signed by the transparency log and the answer to a one-time key the browser put inside, so the relay reads nothing and the server never sees the browser's address. Each browser chooses a relay in Settings.
 
-**Across servers.** A server with `AMS_HOST` set publishes a signed server document and answers signed requests from other servers. Looking up `name@other.server` fetches that user's keys and devices together with the other log's head, inclusion proofs and a consistency proof; the asking server pins the other log's key on first contact and refuses anything the log does not vouch for. It also reads the other log's leaves itself and refuses an answer that leaves out an entry about the user. A server that shows different logs to different peers is not detected yet. Requests between servers are signed and name the receiving server. An MLS conversation can include people on other servers: the creator's server orders the group, the other servers keep a mirror and forward their members' posts, and a queue delivers commits and messages in order with retries. Only members on the hosting server can add or remove people, and the hosting server has to be up for anyone to send.
+**Across servers.** A server with `AMS_HOST` set publishes a signed server document and answers signed requests from other servers. Looking up `name@other.server` fetches that user's keys and devices together with the other log's head, inclusion proofs and a consistency proof; the asking server pins the other log's key on first contact and refuses anything the log does not vouch for. It also reads the other log's leaves itself and refuses an answer that leaves out an entry about the user. If the other server lists log witnesses, your server pins that list on first contact and requires a majority of them to have cosigned a head the answer extends; an operator can also name witnesses it trusts for a peer (`FEDERATION_PEER_WITNESSES`), which is the check that does not rely on the peer. A server with no witnesses that shows different logs to different peers is not detected. Requests between servers are signed and name the receiving server. An MLS conversation can include people on other servers: the creator's server orders the group, the other servers keep a mirror and forward their members' posts, and a queue delivers commits and messages in order with retries. Only members on the hosting server can add or remove people, and the hosting server has to be up for anyone to send.
 
 **If the password is lost.** A recovery code, created in Settings and shown once, wraps the keys in the browser. Proving it sets a new password and ends every other session; the keys, devices, passkeys and safety number stay the same. The server holds a hash and a ciphertext it cannot open.
 
@@ -111,7 +111,7 @@ Everything listed here is in the code and covered by tests that run in CI, with 
 
 </details>
 
-Not implemented yet: checking a remote device's log proof in the browser (your own server checks it), checking another server's log witnesses, moving a conversation to another hosting server, post-quantum signatures, and on-device summaries, translation and transcription.
+Not implemented yet: checking a remote device's log proof in the browser (your own server checks it), moving a conversation to another hosting server, post-quantum signatures, and on-device summaries, translation and transcription.
 
 ## MLS and the legacy v3 protocol
 
@@ -190,6 +190,7 @@ Set these in `.env`; `.env.example` has the full list.
 | `ANU_QRNG_API_KEY` | (empty) | ANU Quantum Numbers key; a second, unsigned provider used when random.org is down or absent |
 | `APP_KEY` | auto | Server secret (signs the transparency log, derives decoy salts). Protects no messages |
 | `TRANSPARENCY_WITNESSES` | (empty) | Public keys of the witnesses clients should require |
+| `FEDERATION_PEER_WITNESSES` | (empty) | Witnesses this server requires on other servers' logs: `host=key,key;host=key` |
 | `ENTROPY_REFILL_BYTES` | `1024` | Noise per provider request |
 | `ROTATE_EVERY_MESSAGES` / `ROTATE_EVERY_SECONDS` | `500` / `604800` | Scheduled v3 key rotation |
 | `V3_CONVERSATIONS` | `allow` | `no-new` refuses new v3 conversations, `read-only` also refuses v3 messages; see [docs/POST-QUANTUM.md](docs/POST-QUANTUM.md) |
@@ -252,7 +253,7 @@ tests/                    PHPUnit (unit, integration, adversarial) · Node tests
 | Server operator reading messages | Protected. The server only has ciphertext. |
 | Database dump or stolen backup | Protected, if the password is strong. The dump holds ciphertext, sealed Welcomes and password-encrypted identities, but a weak password can be guessed offline from the stored hash. |
 | Forged or replayed messages | Protected. MLS authenticates its own framing and refuses replays; v3 envelopes carry a signed counter. |
-| Server swapping in a fake key or device | Protected for local accounts: a device joins a group only if its key package matches a logged, unrevoked binding signed by the account's identity key. For people on other servers, your server checks their log for you, but a server that shows different logs to different peers is not caught. Safety numbers remain the out-of-band check. |
+| Server swapping in a fake key or device | Protected for local accounts: a device joins a group only if its key package matches a logged, unrevoked binding signed by the account's identity key. For people on other servers, your server checks their log for you; a server that shows different logs to different peers is caught only through witnesses, and only through witnesses your operator configured is the check independent of that server. Safety numbers remain the out-of-band check. |
 | Weak or dishonest randomness provider | Protected for v3 keys. Signed batches are verified, unsigned ones never enter the ledger, browser randomness is always mixed in. MLS keys come from the browser CSPRNG. |
 | Recorded traffic read by a future quantum computer | Protected for MLS conversations (ML-KEM-768 + X25519), and for history handed to a new device and backup files made by current clients. Not for v3, or for history blobs and backups sealed by older clients. Authentication is classical everywhere. |
 | Server pushing a weaker MLS ciphersuite | Protected. Browsers refuse an older signed policy and any policy that allows a suite weaker than hybrid ML-KEM-768 + X25519. A server serving modified JavaScript could remove that check. |

@@ -214,6 +214,7 @@ final class App
             new FederationTransport(8.0, new PeerAddress(Env::bool('FEDERATION_ALLOW_PRIVATE', Env::bool('FEDERATION_ALLOW_HTTP')))),
             $this->redis(),
             Env::bool('FEDERATION_ALLOW_HTTP'),
+            trustedWitnesses: Federation::parseTrustedWitnesses((string) Env::get('FEDERATION_PEER_WITNESSES', '')),
         ));
     }
 

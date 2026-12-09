@@ -12,6 +12,7 @@ use Deost\Ams\Repository\UserRepository;
 use Deost\Ams\Support\RateLimiter;
 use Deost\Ams\Transparency\MerkleTree;
 use Deost\Ams\Transparency\TransparencyLog;
+use Deost\Ams\Transparency\Witness;
 
 /**
  * Talking to other AMS servers.
@@ -24,6 +25,11 @@ use Deost\Ams\Transparency\TransparencyLog;
  * together with the remote log's head, inclusion proofs for the entries that bind those
  * keys, and a consistency proof from the last head this server saw. All of it is checked
  * here before anything is handed to a client.
+ *
+ * When a peer's document lists log witnesses, its heads are held to the rule browsers
+ * apply to their own server's log: the witness set is pinned and may only grow, and a
+ * majority of it must have cosigned a head the served one consistently extends. A peer
+ * that shows two servers different histories then needs the witnesses to sign both.
  */
 final class Federation
 {
@@ -54,6 +60,8 @@ final class Federation
     public const LOG_PAGE = 500;
     public const LOG_PAGES_PER_LOOKUP = 20;
     public const LOG_PAGES_PER_PEER = 600;
+    /** Log witnesses a server document may list (the pins hold 32 bytes each in 2 KiB). */
+    public const MAX_WITNESSES = 64;
 
     private readonly RateLimiter $limiter;
 
@@ -68,6 +76,8 @@ final class Federation
         private readonly \Redis $redis,
         private readonly bool $allowPlainHttp = false,
         private readonly int $logPagesPerLookup = self::LOG_PAGES_PER_LOOKUP,
+        /** @var array<string, list<string>> per peer host, raw witness keys this operator trusts for its log */
+        private readonly array $trustedWitnesses = [],
     ) {
         $this->limiter = new RateLimiter($redis);
     }
@@ -94,6 +104,7 @@ final class Federation
             'host' => $this->host(),
             'log_public_key' => base64_encode($this->log->publicKey()),
             'ciphersuites' => $this->policy->allowed,
+            'witness_keys' => $this->log->witnessKeys(),
             'endpoints' => ['users' => '/api/federation/users/{username}', 'log' => '/api/federation/log'],
         ];
 
@@ -161,7 +172,7 @@ final class Federation
     /**
      * Fetch and verify a peer's server document, pinning its log key the first time.
      *
-     * @return array{host: string, log_public_key: non-empty-string, tree_size: int, root_hash: ?string}
+     * @return array{host: string, log_public_key: non-empty-string, tree_size: int, root_hash: ?string, witnesses: list<string>}
      */
     public function peer(string $host): array
     {
@@ -173,26 +184,34 @@ final class Federation
         if (!$this->limiter->attempt("fed-doc:{$host}", self::DOC_FETCHES_PER_HOST, self::FETCH_WINDOW)) {
             throw new FederationException("{$host} was looked up too often; try again in a few minutes.");
         }
-        $key = $this->fetchLogKey($host);
+        ['key' => $key, 'witnesses' => $listed] = $this->fetchDocument($host);
         if ($known !== null && !hash_equals($known['log_public_key'], $key)) {
             throw new FederationException("{$host} now presents a different log key than the one pinned here. Refusing until an operator clears the pin.");
         }
+        foreach ($known['witnesses'] ?? [] as $pinned) {
+            if (!in_array($pinned, $listed, true)) {
+                throw new FederationException("{$host} no longer lists log witness " . substr(base64_encode($pinned), 0, 12) . '…, which it listed before. Refusing until an operator clears the pin.');
+            }
+        }
         if ($known === null) {
             $this->peers->pin($host, $key);
-            $known = $this->peers->find($host) ?? throw new \RuntimeException('Pin failed.');
         }
+        if ($known === null || count($listed) !== count($known['witnesses'])) {
+            $this->peers->pinWitnesses($host, $listed);
+        }
+        $known = $this->peers->find($host) ?? throw new \RuntimeException('Pin failed.');
         $this->redis->set("ams:fed:doc:{$host}", '1', ['ex' => 600]);
 
         return $known;
     }
 
     /**
-     * The log key a host's server document names, once the document is shown to be
-     * signed by that key. Comparing it with a pin is up to the caller.
+     * The log key and log witnesses a host's server document names, once the document is
+     * shown to be signed by that key. Comparing them with the pins is up to the caller.
      *
-     * @return non-empty-string
+     * @return array{key: non-empty-string, witnesses: list<string>}
      */
-    private function fetchLogKey(string $host): string
+    private function fetchDocument(string $host): array
     {
         $res = $this->transport->request('GET', $this->origin($host) . '/.well-known/ams');
         if ($res['status'] !== 200) {
@@ -213,7 +232,30 @@ final class Federation
             throw new FederationException("The server document of {$host} is not signed by the key it names.");
         }
 
-        return $key;
+        return ['key' => $key, 'witnesses' => self::witnessKeys($host, $doc['witness_keys'] ?? [])];
+    }
+
+    /**
+     * The raw keys of a document's witness_keys list. Servers from before witnesses were
+     * published send none.
+     *
+     * @return list<string>
+     */
+    private static function witnessKeys(string $host, mixed $listed): array
+    {
+        if (!is_array($listed) || !array_is_list($listed) || count($listed) > self::MAX_WITNESSES) {
+            throw new FederationException("{$host} served a malformed list of log witnesses.");
+        }
+        $keys = [];
+        foreach ($listed as $encoded) {
+            $key = is_string($encoded) ? base64_decode($encoded, true) : false;
+            if ($key === false || strlen($key) !== SODIUM_CRYPTO_SIGN_PUBLICKEYBYTES) {
+                throw new FederationException("{$host} served a malformed list of log witnesses.");
+            }
+            $keys[] = $key;
+        }
+
+        return array_values(array_unique($keys));
     }
 
     /**
@@ -229,7 +271,7 @@ final class Federation
         }
         $peer = $this->peer($host);
         $data = $this->requestUser($peer, $username);
-        $head = $this->verifiedHead($peer, $data['head'], array_values($data['consistency']));
+        $head = $this->verifiedHead($peer, $data['head'], array_values($data['consistency']), $data['witnesses'] ?? []);
         $user = $data['user'];
         if (($user['username'] ?? null) !== $username || !is_string($user['box_public'] ?? null) || !is_string($user['sign_public'] ?? null)) {
             throw new FederationException("{$host} answered about a different user.");
@@ -268,8 +310,8 @@ final class Federation
     /**
      * Ask the peer about one of its users. Only the shape of the answer is checked here.
      *
-     * @param array{host: string, log_public_key: non-empty-string, tree_size: int, root_hash: ?string} $peer
-     * @return array{user: array<mixed>, devices: array<mixed>, head: array<mixed>, entries: array<mixed>, consistency: array<mixed>}
+     * @param array{host: string, log_public_key: non-empty-string, tree_size: int, root_hash: ?string, witnesses: list<string>} $peer
+     * @return array{user: array<mixed>, devices: array<mixed>, head: array<mixed>, entries: array<mixed>, consistency: array<mixed>, witnesses?: array<mixed>}
      */
     private function requestUser(array $peer, string $username): array
     {
@@ -283,7 +325,7 @@ final class Federation
             throw new FederationException("{$host} refused the lookup (HTTP {$res['status']}).");
         }
         $data = json_decode($res['body'], true);
-        if (!is_array($data) || !is_array($data['user'] ?? null) || !is_array($data['devices'] ?? null) || !is_array($data['head'] ?? null) || !is_array($data['entries'] ?? null) || !is_array($data['consistency'] ?? null)) {
+        if (!is_array($data) || !is_array($data['user'] ?? null) || !is_array($data['devices'] ?? null) || !is_array($data['head'] ?? null) || !is_array($data['entries'] ?? null) || !is_array($data['consistency'] ?? null) || !is_array($data['witnesses'] ?? [])) {
             throw new FederationException("{$host} answered the lookup with a malformed body.");
         }
 
@@ -400,14 +442,16 @@ final class Federation
     }
 
     /**
-     * Check a head against the pinned key and the last head seen, then remember it.
+     * Check a head against the pinned key, the last head seen and the peer's witnesses,
+     * then remember it.
      *
-     * @param array{host: string, log_public_key: non-empty-string, tree_size: int, root_hash: ?string} $peer
+     * @param array{host: string, log_public_key: non-empty-string, tree_size: int, root_hash: ?string, witnesses: list<string>} $peer
      * @param array<string, mixed> $head
      * @param list<mixed> $consistency
+     * @param array<mixed> $witnesses cosignatures the peer served with the head
      * @return array{tree_size: int, root_hash: string}
      */
-    private function verifiedHead(array $peer, array $head, array $consistency): array
+    private function verifiedHead(array $peer, array $head, array $consistency, array $witnesses): array
     {
         ['size' => $size, 'root' => $root, 'timestamp' => $timestamp, 'signature' => $signature] = self::parseHead($peer['host'], $head);
         if (!sodium_crypto_sign_verify_detached($signature, TransparencyLog::headMessage($size, $root, $timestamp), $peer['log_public_key'])) {
@@ -420,9 +464,94 @@ final class Federation
             && !MerkleTree::verifyConsistency($peer['tree_size'], $size, (string) hex2bin($peer['root_hash']), (string) hex2bin($root), self::hexProof($consistency))) {
             throw new FederationException("The log of {$peer['host']} no longer extends the history it showed before.");
         }
+        $this->checkWitnesses($peer, $size, $root, $witnesses);
         $this->peers->advance($peer['host'], $size, $root);
 
         return ['tree_size' => $size, 'root_hash' => $root];
+    }
+
+    /**
+     * Require a majority of the peer's pinned witnesses, and separately a majority of the
+     * witnesses this operator trusts for that peer (FEDERATION_PEER_WITNESSES), to have
+     * cosigned a head that the served one extends: the rule browsers apply to their own
+     * server's log (transparency.js). The peer names its own witnesses, so the pinned set
+     * only holds it to the witnesses it listed at first contact; the operator's set is the
+     * one a peer cannot choose. The two are counted apart so that witnesses a peer adds
+     * cannot outvote the operator's. A cosignature for a smaller tree counts only with a
+     * consistency proof from it to the served head, so the peer cannot fork history after
+     * the size a witness saw. A cosignature that fails is a refusal, not a vote short.
+     *
+     * @param array{host: string, log_public_key: non-empty-string, tree_size: int, root_hash: ?string, witnesses: list<string>} $peer
+     * @param array<mixed> $witnesses
+     */
+    private function checkWitnesses(array $peer, int $size, string $root, array $witnesses): void
+    {
+        $host = $peer['host'];
+        $pinned = $peer['witnesses'];
+        $trusted = $this->trustedWitnesses[$host] ?? [];
+        if ($pinned === [] && $trusted === []) {
+            return;
+        }
+        $confirmed = [];
+        foreach ($witnesses as $w) {
+            $key = is_array($w) && is_string($w['public_key'] ?? null) ? base64_decode($w['public_key'], true) : false;
+            if ($key === false || $key === '' || isset($confirmed[$key]) || (!in_array($key, $pinned, true) && !in_array($key, $trusted, true))) {
+                continue; // a witness this server does not hold the peer to
+            }
+            $seen = $w['tree_size'] ?? null;
+            $seenRoot = $w['root_hash'] ?? null;
+            $signature = is_string($w['signature'] ?? null) ? base64_decode($w['signature'], true) : false;
+            if (!is_int($seen) || $seen < 1 || $seen > $size || !is_string($seenRoot) || preg_match('/^[0-9a-f]{64}$/', $seenRoot) !== 1
+                || $signature === false || strlen($signature) !== SODIUM_CRYPTO_SIGN_BYTES || !is_array($w['consistency'] ?? null)) {
+                throw new FederationException("{$host} served a malformed witness cosignature.");
+            }
+            if (!sodium_crypto_sign_verify_detached($signature, Witness::message($seen, $seenRoot), $key)) {
+                throw new FederationException("A witness cosignature on the log of {$host} does not verify.");
+            }
+            $extends = $seen === $size
+                ? hash_equals($seenRoot, $root)
+                : MerkleTree::verifyConsistency($seen, $size, (string) hex2bin($seenRoot), (string) hex2bin($root), self::hexProof(array_values($w['consistency'])));
+            if (!$extends) {
+                throw new FederationException("The log of {$host} does not extend what one of its witnesses saw: possible split view.");
+            }
+            $confirmed[$key] = true;
+        }
+        foreach (['' => $pinned, ' that this server trusts' => $trusted] as $which => $set) {
+            $have = count(array_filter($set, static fn (string $k) => isset($confirmed[$k])));
+            $quorum = intdiv(count($set), 2) + 1;
+            if ($set !== [] && $have < $quorum) {
+                throw new FederationException("Only {$have} of " . count($set) . " witnesses of {$host}{$which} have confirmed its log (need {$quorum}).");
+            }
+        }
+    }
+
+    /**
+     * Parse FEDERATION_PEER_WITNESSES: `host=key,key;host=key`, base64 Ed25519 keys of the
+     * witnesses this operator trusts for each peer's log. A malformed entry is an error,
+     * not a skipped line, since it would silently weaken the check.
+     *
+     * @return array<string, list<string>>
+     */
+    public static function parseTrustedWitnesses(string $config): array
+    {
+        $out = [];
+        foreach (array_filter(array_map('trim', explode(';', $config))) as $entry) {
+            [$host, $keys] = array_pad(explode('=', $entry, 2), 2, '');
+            $host = self::validHost($host);
+            foreach (array_filter(array_map('trim', explode(',', $keys))) as $encoded) {
+                $key = base64_decode($encoded, true);
+                if ($key === false || strlen($key) !== SODIUM_CRYPTO_SIGN_PUBLICKEYBYTES) {
+                    throw new \InvalidArgumentException("FEDERATION_PEER_WITNESSES: {$encoded} is not a base64 Ed25519 public key.");
+                }
+                $out[$host][] = $key;
+            }
+            if (($out[$host] ?? []) === []) {
+                throw new \InvalidArgumentException("FEDERATION_PEER_WITNESSES: no witness keys for {$host}.");
+            }
+            $out[$host] = array_values(array_unique($out[$host]));
+        }
+
+        return $out;
     }
 
     /**
@@ -452,7 +581,7 @@ final class Federation
      * proof. Only then are the leaves counted per username, which is what lets lookup()
      * see that an answer left an entry out. Throws while the backlog is not yet read.
      *
-     * @param array{host: string, log_public_key: non-empty-string, tree_size: int, root_hash: ?string} $peer
+     * @param array{host: string, log_public_key: non-empty-string, tree_size: int, root_hash: ?string, witnesses: list<string>} $peer
      * @param array{tree_size: int, root_hash: string} $head
      */
     private function readLog(array $peer, array $head): void
@@ -632,6 +761,7 @@ final class Federation
             'head' => $head,
             'entries' => $this->log->entriesFor((int) $user['id']),
             'consistency' => $since > 0 && $since < $head['tree_size'] ? $this->log->consistency($since) : [],
+            'witnesses' => $this->log->witnessed(),
         ];
     }
 
