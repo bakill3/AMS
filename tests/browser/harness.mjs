@@ -205,6 +205,12 @@ export function watchPage(report, session, page, label = session.label) {
       console.log(`[${label}] ${m.text()}`);
     }
   });
+  // The console says only "502 (Bad Gateway)"; name the request and the server's reason.
+  page.on('response', async (r) => {
+    if (r.status() < 500) return;
+    const reason = await r.json().then((b) => b?.error ?? '', () => '');
+    report.errors.push(`${label} ${r.status()} ${r.request().method()} ${new URL(r.url()).pathname}${reason ? `: ${reason}` : ''}`);
+  });
   page.on('crash', () => report.crash({ ...session, label }, recent));
 }
 

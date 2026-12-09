@@ -24,12 +24,15 @@ final class ApiController extends Controller
     /** Look a `name@server` address up on the other server, verifying its log along the way. */
     public function remoteUser(Request $request): Response
     {
-        $this->userId();
-        if (!$this->app->rateLimiter()->attempt('fed-lookup:' . $this->userId(), 30, 60)) {
-            throw new HttpError(429, 'Too many remote lookups. Try again in a minute.');
-        }
+        $userId = $this->userId();
+        // Only lookups that reach the other server count against the user.
+        $limit = function () use ($userId): void {
+            if (!$this->app->rateLimiter()->attempt('fed-lookup:' . $userId, 30, 60)) {
+                throw new HttpError(429, 'Too many remote lookups. Try again in a minute.');
+            }
+        };
         try {
-            return Response::json($this->app->federation()->lookup($request->query('address') ?? ''));
+            return Response::json($this->app->federation()->recentLookup($request->query('address') ?? '', $limit));
         } catch (FederationException $e) {
             throw new HttpError(502, $e->getMessage());
         }

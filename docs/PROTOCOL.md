@@ -809,12 +809,16 @@ A server takes part in federation once `AMS_HOST` names its public host. Its ide
 is its transparency log key, the same Ed25519 key that signs tree heads (§6).
 
 **Server document.** `GET /.well-known/ams` returns
-`{v, host, log_public_key, ciphersuites, endpoints, signature}` where `signature` is
+`{v, host, log_public_key, witness_keys, ciphersuites, endpoints, signature}` where `signature` is
 by the log key over `"ams:server-doc:v1:" ‖ JSON(body without signature, keys sorted)`.
 A server fetching another's document for the first time checks the signature, checks
 that `host` is the host it asked, and pins the key in `federation_peers`. A later
 document with a different key is refused until an operator clears the pin, the same
-rule a witness applies to a log.
+rule a witness applies to a log. `witness_keys` lists the base64 keys of the server's
+log witnesses (`TRANSPARENCY_WITNESSES`, at most 64). The fetching server pins that
+list too, and like a client (section 6) lets it only grow: a document that drops a
+pinned witness is refused until an operator clears the pin. Documents without the
+field are read as listing no witnesses.
 
 **Server-to-server requests** carry `AMS-Server`, `AMS-Timestamp` (Unix seconds),
 `AMS-Nonce` (16 random bytes, hex) and `AMS-Signature`: the caller's log key over
@@ -840,6 +844,11 @@ replays them (only the types `identity`, `device` and `device-revoked`, compared
 exactly; any other type refuses the answer) and requires that the keys and the device
 set the peer claims are exactly what its log vouches for.
 
+A verified answer is kept for 30 seconds and given to other users of the same server who
+ask about the same address, so the members of one group cost the peer one lookup between
+them. Only lookups that reach the peer count against a user's 30 a minute. Adding
+someone's devices to a group always asks the peer afresh.
+
 Inclusion proofs show that the served entries are in the log, not that they are all the
 entries about the user: a peer could leave out a later revocation or a newer identity
 key. So before accepting an answer the asking server reads the peer's log itself,
@@ -855,16 +864,27 @@ exactly that many entries, ending at that index (internal review 2, finding 3). 
 reads at most 10,000 new leaves; a peer with a longer backlog is refused until later
 lookups have caught up.
 
-What this does not cover. The counts describe the log the peer showed this server: a
-peer that shows different servers different logs (a split view) is not caught here,
-since nothing ties the head it signed for this server to the one others see. The peer's
-`/api/transparency/head` already publishes its witness cosignatures and
-consistency proofs from them, but the witness keys are named by the peer itself, so
-checking them proves nothing unless the asking server is configured with witness keys
-it trusts for that peer; that is not implemented. The client gets the peer's tree size
-and root with every answer so that it can compare notes with that log's witnesses. The
+**Witnesses.** The counts describe the log the peer showed this server; witnesses are
+what ties that log to the one others see. Each answer carries `witnesses`: the newest
+cosignature from each of the peer's witnesses (`public_key`, `tree_size`, `root_hash`,
+`signature`) with a consistency proof from the witnessed size to the answer's head,
+the same data `/api/transparency/head` serves. The asking server holds the peer to two
+sets of witnesses: those pinned from its server document, and those its own operator
+lists for that host in `FEDERATION_PEER_WITNESSES` (`host=key,key;host=key`). For each
+nonempty set, a majority (floor(n/2)+1) must have a cosignature that verifies under the
+witness key, on a size no larger than the head, with a root the head extends (equal at
+the same size, otherwise by the consistency proof). A cosignature from a held witness
+that fails any of these refuses the whole answer, since it means the peer's log does not
+extend what that witness saw. Cosignatures from other keys are ignored.
+
+What this does not cover. The pinned set is trust on first use: a peer that is already
+malicious at first contact can name witnesses it controls. Only operator-configured
+witnesses are independent of the peer. The peer also chooses which cosignature to relay
+and the message carries no time, so a peer can keep relaying an older cosignature; a
+fork made after the newest witnessed size it relays is not caught. A peer with no
+witnesses, and no operator-configured ones, is not checked for split views at all. The
 asking server remembers the head, so the peer's log can only ever extend what it showed
-before.
+before, and the client gets the peer's tree size and root with every answer.
 
 What a peer learns from a lookup: which server asked, about whom, and when. Reading the
 log reveals nothing more, since the log is public.
@@ -1149,9 +1169,11 @@ settings, and it is offered only when the server has the models installed.
   another server is added if its key package matches the binding your server proved
   against that server's log. A malicious home server could vouch for a device the
   remote log never listed; the inspector shows the remote proof status.
-- **Remote logs are not witnessed.** Your server reads another server's whole log, so
-  an answer cannot leave out an entry, but it does not check that log's witnesses: a
-  server that shows different peers different logs is not caught (§9).
+- **Remote split views need witnesses.** Your server reads another server's whole log,
+  so an answer cannot leave out an entry. A server that shows different peers different
+  logs is caught only by witnesses: the ones it names itself (trust on first use) or the
+  ones your operator configures for it, and not for a fork newer than the cosignature it
+  chooses to relay (§9).
 - **Offline password guessing.** A database copy lets an attacker test passwords
   against the stored hash at Argon2id cost (64 MiB, 2 passes per guess). Long
   passphrases or passkeys are the defence.

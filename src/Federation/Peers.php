@@ -13,23 +13,36 @@ final class Peers
     {
     }
 
-    /** @return array{host: string, log_public_key: non-empty-string, tree_size: int, root_hash: ?string}|null */
+    /** @return array{host: string, log_public_key: non-empty-string, tree_size: int, root_hash: ?string, witnesses: list<string>}|null */
     public function find(string $host): ?array
     {
-        $stmt = $this->pdo->prepare('SELECT host, log_public_key, tree_size, root_hash FROM federation_peers WHERE host = ?');
+        $stmt = $this->pdo->prepare('SELECT host, log_public_key, tree_size, root_hash, witness_keys FROM federation_peers WHERE host = ?');
         $stmt->execute([$host]);
         $row = $stmt->fetch();
         if (!$row || !is_string($row['log_public_key']) || $row['log_public_key'] === '') {
             return null;
         }
+        $witnesses = (string) $row['witness_keys'];
 
-        return ['host' => (string) $row['host'], 'log_public_key' => $row['log_public_key'], 'tree_size' => (int) $row['tree_size'], 'root_hash' => $row['root_hash'] === null ? null : (string) $row['root_hash']];
+        return [
+            'host' => (string) $row['host'],
+            'log_public_key' => $row['log_public_key'],
+            'tree_size' => (int) $row['tree_size'],
+            'root_hash' => $row['root_hash'] === null ? null : (string) $row['root_hash'],
+            'witnesses' => $witnesses === '' ? [] : str_split($witnesses, SODIUM_CRYPTO_SIGN_PUBLICKEYBYTES),
+        ];
     }
 
     public function pin(string $host, string $logPublicKey): void
     {
         $this->pdo->prepare('INSERT INTO federation_peers (host, log_public_key) VALUES (?, ?) ON DUPLICATE KEY UPDATE last_seen_at = NOW(3)')
             ->execute([$host, $logPublicKey]);
+    }
+
+    /** @param list<string> $keys raw 32-byte witness keys, the pinned set and any new ones */
+    public function pinWitnesses(string $host, array $keys): void
+    {
+        $this->pdo->prepare('UPDATE federation_peers SET witness_keys = ? WHERE host = ?')->execute([implode('', $keys), $host]);
     }
 
     public function advance(string $host, int $treeSize, string $rootHash): void

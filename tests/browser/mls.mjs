@@ -128,6 +128,8 @@ await step('a key package the server swaps between devices is refused before any
   // package is validly signed, but by a device other than the one its row names.
   const swap = async (route) => {
     const res = await route.fetch();
+    // A refusal (say, the claim limit) goes to the page as it is, and the step reports it.
+    if (!res.ok()) return route.fulfill({ response: res });
     const body = await res.json();
     const withPkg = body.devices.filter((d) => d.key_package);
     if (withPkg.length < 2) throw new Error('expected at least two devices with key packages');
@@ -151,6 +153,7 @@ await step('a device the server slips into a claim for someone else is refused',
   for (const variant of ['another account', 'relabelled as remote']) {
     const inject = async (route) => {
       const res = await route.fetch({ postData: JSON.stringify({ usernames: ['bob', 'carol'] }) });
+      if (!res.ok()) return route.fulfill({ response: res });
       const body = await res.json();
       const carolId = body.users.find((u) => u.username === 'carol')?.id;
       const extra = body.devices.find((d) => d.user_id === carolId && d.key_package);
@@ -261,6 +264,25 @@ await step('bob replies; alice and carol decrypt', async () => {
   await bob.page.click('#send-btn');
   await alice.page.waitForSelector(`#messages .msg.peer .bubble:has-text("${text}")`, { timeout: 30000 });
   await carol.page.waitForSelector(`#messages .msg.peer .bubble:has-text("${text}")`, { timeout: 30000 });
+});
+await step('on a phone-sized screen the open thread fits the width, with the back and send buttons on screen', async () => {
+  await inGroup(carol);
+  try {
+    for (const width of [390, 360]) {
+      await carol.page.setViewportSize({ width, height: 760 });
+      await carol.page.waitForSelector('#back-btn', { state: 'visible', timeout: 5000 });
+      const fit = await carol.page.evaluate(() => {
+        const box = (sel) => document.querySelector(sel).getBoundingClientRect();
+        const inside = (r) => r.left >= 0 && r.right <= innerWidth;
+        return { scroll: document.documentElement.scrollWidth, width: innerWidth, back: inside(box('#back-btn')), send: inside(box('#send-btn')), input: box('#composer-input').width };
+      });
+      if (fit.scroll > fit.width) throw new Error(`at ${width}px the page is ${fit.scroll}px wide`);
+      if (!fit.back || !fit.send) throw new Error(`at ${width}px the ${fit.back ? 'send' : 'back'} button is off screen`);
+      if (fit.input < width / 2) throw new Error(`at ${width}px the message box is only ${Math.round(fit.input)}px wide`);
+    }
+  } finally {
+    await carol.page.setViewportSize({ width: 1280, height: 820 });
+  }
 });
 await step('a file sent in an MLS group decrypts for others; the server holds ciphertext', async () => {
   await inGroup(alice, bob);

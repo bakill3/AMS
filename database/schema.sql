@@ -295,6 +295,10 @@ CREATE TABLE IF NOT EXISTS federation_peers (
 ALTER TABLE federation_peers ADD COLUMN IF NOT EXISTS log_scanned BIGINT UNSIGNED NOT NULL DEFAULT 0;
 ALTER TABLE federation_peers ADD COLUMN IF NOT EXISTS log_frontier VARBINARY(2048) NOT NULL DEFAULT '';
 
+-- The peer's log witnesses (concatenated 32-byte Ed25519 keys), pinned from its server
+-- document. The set may only grow: a document that drops a pinned witness is refused.
+ALTER TABLE federation_peers ADD COLUMN IF NOT EXISTS witness_keys VARBINARY(2048) NOT NULL DEFAULT '';
+
 -- Per peer and username: how many of the leaves read so far name that user, and the last.
 CREATE TABLE IF NOT EXISTS federation_remote_users (
     host        VARCHAR(253)    NOT NULL,

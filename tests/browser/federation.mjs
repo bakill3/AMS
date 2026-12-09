@@ -218,6 +218,39 @@ await step('a group made from the picker includes a contact on another server', 
   acrossGroupMade = true;
 });
 
+// Alice now shares two conversations with bob. A reload audits both at once; bob must be
+// looked up once at a time, since the server allows each user 30 lookups a minute and a
+// larger account would run out on page load.
+await step('a reload looks a person on another server up once at a time, however many conversations share them', async () => {
+  if (!acrossGroupMade) throw new Error('needs the group across servers');
+  const inFlight = new Map();
+  let most = 0;
+  let total = 0;
+  const lookupOf = (r) => (r.url().includes('/api/federation/lookup?') ? new URL(r.url()).searchParams.get('address') : null);
+  const started = (r) => {
+    const a = lookupOf(r);
+    if (!a) return;
+    total++;
+    inFlight.set(a, (inFlight.get(a) ?? 0) + 1);
+    most = Math.max(most, inFlight.get(a));
+  };
+  const ended = (r) => { const a = lookupOf(r); if (a) inFlight.set(a, inFlight.get(a) - 1); };
+  alice.page.on('request', started);
+  alice.page.on('requestfinished', ended);
+  alice.page.on('requestfailed', ended);
+  try {
+    await alice.page.reload();
+    await alice.page.waitForSelector('#trust-bar.ok, #trust-bar.bad', { timeout: 30000 });
+    await alice.page.waitForTimeout(1500);
+  } finally {
+    alice.page.off('request', started);
+    alice.page.off('requestfinished', ended);
+    alice.page.off('requestfailed', ended);
+  }
+  if (total === 0) throw new Error('the reload looked nobody up');
+  if (most > 1) throw new Error(`${address} was looked up ${most} times at once (${total} lookups in all)`);
+});
+
 // The relay step needs a TURN server behind both servers' ICE settings. CI starts coturn
 // and sets AMS_TURN=1, which turns a missing relay into a failure instead of a skip.
 await step('a relay-only call goes through the TURN server', async () => {

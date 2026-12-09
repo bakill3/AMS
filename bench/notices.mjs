@@ -25,7 +25,7 @@ if (server) {
   ]);
   // Regression guard for the multi-second tail on concurrent sends (docs/BENCHMARKS.md).
   if (j.send_concurrent.max_ms > 1000) {
-    console.log(`::warning title=concurrent send tail::max ${j.send_concurrent.max_ms} ms, ${j.send_concurrent.over_1s ?? '?'} requests over 1 s, slowest ${j.send_concurrent.slowest_ms ?? '?'} ms`);
+    console.log(`::warning title=concurrent send tail::max ${j.send_concurrent.max_ms} ms, ${j.send_concurrent.over_1s ?? '?'} requests over 1 s, slowest ${j.send_concurrent.slowest_ms ?? '?'} ms; host I/O stall (all tasks) ${j.send_concurrent.io_stall_full_ms ?? '?'} ms, Redis delayed fsyncs ${j.send_concurrent.redis_delayed_fsyncs ?? '?'}`);
   }
 }
 const idle = read('docker-idle.txt');
