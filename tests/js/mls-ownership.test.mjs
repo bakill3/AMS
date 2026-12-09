@@ -15,6 +15,7 @@ if (!globalThis.navigator?.locks) {
     if (!q?.length || q[0].held) return;
     const head = q[0];
     head.held = true;
+    clearInterval(head.keepAlive);
     head.signal?.removeEventListener('abort', head.onAbort);
     Promise.resolve().then(head.callback).then(head.resolve, head.reject).finally(() => {
       q.shift();
@@ -27,8 +28,11 @@ if (!globalThis.navigator?.locks) {
       return new Promise((resolve, reject) => {
         const { signal } = options;
         if (signal?.aborted) return reject(signal.reason);
-        const entry = { callback, resolve, reject, signal, held: false };
+        // A waiting request keeps the process alive, as native locks do; the timer behind
+        // AbortSignal.timeout() does not.
+        const entry = { callback, resolve, reject, signal, held: false, keepAlive: setInterval(() => {}, 1000) };
         entry.onAbort = () => {
+          clearInterval(entry.keepAlive);
           const q = queues.get(name);
           q.splice(q.indexOf(entry), 1);
           reject(signal.reason);
