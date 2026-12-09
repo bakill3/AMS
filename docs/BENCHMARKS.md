@@ -140,6 +140,7 @@ Runs since the change (GitHub-hosted runners, 4 cores, same 16 senders and 608 r
 | 33d0274, Dec 5 | EPYC 9V45 | 29.7 ms | 37.4 ms | 40.1 ms | 48.2 ms | 0 |
 | 7a369b3, Dec 9 | EPYC 9V74 | 42.5 ms | 790 ms | 1391 ms | 1399 ms | 16 |
 | 193332d, Dec 9 | EPYC 7763 | 49.8 ms | 69.2 ms | 92.2 ms | 102 ms | 0 |
+| 2a8adea, Dec 9 | EPYC 7763 | 51.6 ms | 72.4 ms | 87.2 ms | 91.7 ms | 0 |
 
 The 7a369b3 run does not look like the old tail. All 16 slow requests took 1.39 to 1.40 s,
 as many as were in flight, so they stalled together; no sender's first request was slow
@@ -210,6 +211,26 @@ whenever the random damage hit that byte with a suitable mask. The core now refu
 and Megolm messages that are not the exact encoding of what they decode to. Five further
 runs of 5,000 cases with fresh seeds passed. CI now also puts the seed of a failing
 property in the failure annotation.
+
+### Two runs on the same runner CPU
+
+193332d and 2a8adea both ran on an AMD EPYC 7763 (4 cores), so they can be compared.
+Between them, only federation lookups, the delivery queue and the browser client changed;
+the server send path did not.
+
+| | 193332d | 2a8adea |
+|---|---|---|
+| Send, one at a time, p50 | 7.83 ms | 8.3 ms |
+| Send, 16 concurrent, per second | 308 | 297 |
+| Fan-out to 1,000 streams, all delivered (3 rounds) | 46.8 to 50.3 ms | 48.2 to 51.3 ms |
+| Federation, 20 messages, p50 | 328 ms | 324 ms |
+| Federation, 20 messages, p95 | 375 ms | 548 ms |
+
+Everything but the federation p95 is within a few percent, which is the usual spread
+between runs. The p95 of 20 messages is decided by the slowest one or two. Each message's
+time was only in the run's artifact, so the higher tail is not explained; the notice now
+lists every sample in order. It is recorded here as a worse result, to be checked on the
+next runs.
 
 ## Still open
 

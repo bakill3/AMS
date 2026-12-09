@@ -134,7 +134,9 @@ if (Number(process.env.AMS_BENCH_ROUNDS) > 0) {
     const result = { rounds, p50_ms: at(0.5), p95_ms: at(0.95), max_ms: sorted.at(-1), samples_ms: times };
     writeFileSync(`${OUT}/bench-federation.json`, JSON.stringify(result, null, 1));
     console.log('federation delivery', JSON.stringify(result));
-    if (process.env.GITHUB_ACTIONS) console.log(`::notice title=federation benchmark::${rounds} messages, p50 ${result.p50_ms} ms, p95 ${result.p95_ms} ms`);
+    // Every sample in the notice: with 20 messages the p95 is one or two of them, and the
+    // notice is readable without downloading the artifact.
+    if (process.env.GITHUB_ACTIONS) console.log(`::notice title=federation benchmark::${rounds} messages, p50 ${result.p50_ms} ms, p95 ${result.p95_ms} ms, max ${result.max_ms} ms; in order: ${times.join(' ')}`);
   });
 }
 
