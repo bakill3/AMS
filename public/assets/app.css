@@ -399,7 +399,7 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width:
 .composer { display: flex; align-items: flex-end; gap: 10px; padding: 12px clamp(14px, 4vw, 48px) 18px; }
 .composer-box { position: relative; flex: 1; display: flex; border-radius: 18px; border: 1px solid var(--line-strong); background: rgba(14, 19, 34, 0.85); transition: border-color 0.15s, box-shadow 0.15s; }
 .composer-box:focus-within { border-color: var(--teal); box-shadow: 0 0 0 4px rgba(94, 234, 212, 0.1); }
-.composer textarea { flex: 1; resize: none; border: 0; outline: none; background: transparent; color: var(--text); font: inherit; padding: 13px 16px; max-height: 180px; line-height: 1.45; }
+.composer textarea { flex: 1; min-width: 0; resize: none; border: 0; outline: none; background: transparent; color: var(--text); font: inherit; padding: 13px 16px; max-height: 180px; line-height: 1.45; }
 .composer textarea::placeholder { color: var(--faint); }
 .counter { position: absolute; right: 12px; bottom: -18px; font-size: 11px; color: var(--faint); }
 .counter.over { color: var(--danger); }
@@ -471,12 +471,19 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width:
 }
 
 @media (max-width: 760px) {
-  .app { grid-template-columns: 1fr; }
+  .app { grid-template-columns: minmax(0, 1fr); }
+  .sidebar { border-right: 0; }
   .chat { display: none; }
   .app.thread-open .sidebar { display: none; }
   .app.thread-open .chat { display: flex; }
-  .thread-head { padding: 10px 12px; gap: 10px; }
+  .thread-head { padding: 8px 10px; gap: 6px; }
   .thread-head .back { display: inline-grid; }
+  .thread-head .icon-btn { width: 34px; height: 34px; }
+  .thread-head .key-chip { padding: 0 8px; gap: 5px; }
+  /* Tools on their own row, so the message box and send button keep the full width. */
+  .composer { flex-wrap: wrap; gap: 4px 8px; padding: 8px 10px max(10px, env(safe-area-inset-bottom)); }
+  .composer > .icon-btn { width: 34px; height: 34px; }
+  .composer-box { flex: 1 0 calc(100% - 56px); min-width: 0; }
   .msg { max-width: 86%; }
   .stats { grid-template-columns: 1fr; }
   .search kbd { display: none; }

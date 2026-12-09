@@ -262,6 +262,25 @@ await step('bob replies; alice and carol decrypt', async () => {
   await alice.page.waitForSelector(`#messages .msg.peer .bubble:has-text("${text}")`, { timeout: 30000 });
   await carol.page.waitForSelector(`#messages .msg.peer .bubble:has-text("${text}")`, { timeout: 30000 });
 });
+await step('on a phone-sized screen the open thread fits the width, with the back and send buttons on screen', async () => {
+  await inGroup(carol);
+  try {
+    for (const width of [390, 360]) {
+      await carol.page.setViewportSize({ width, height: 760 });
+      await carol.page.waitForSelector('#back-btn', { state: 'visible', timeout: 5000 });
+      const fit = await carol.page.evaluate(() => {
+        const box = (sel) => document.querySelector(sel).getBoundingClientRect();
+        const inside = (r) => r.left >= 0 && r.right <= innerWidth;
+        return { scroll: document.documentElement.scrollWidth, width: innerWidth, back: inside(box('#back-btn')), send: inside(box('#send-btn')), input: box('#composer-input').width };
+      });
+      if (fit.scroll > fit.width) throw new Error(`at ${width}px the page is ${fit.scroll}px wide`);
+      if (!fit.back || !fit.send) throw new Error(`at ${width}px the ${fit.back ? 'send' : 'back'} button is off screen`);
+      if (fit.input < width / 2) throw new Error(`at ${width}px the message box is only ${Math.round(fit.input)}px wide`);
+    }
+  } finally {
+    await carol.page.setViewportSize({ width: 1280, height: 820 });
+  }
+});
 await step('a file sent in an MLS group decrypts for others; the server holds ciphertext', async () => {
   await inGroup(alice, bob);
   const marker = `plain file body ${suffix}`;
