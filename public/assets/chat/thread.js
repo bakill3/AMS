@@ -180,7 +180,13 @@ export function renderMessages({ scroll = 'auto' } = {}) {
     prev = m;
   }
 
+  // The rebuild replaces every node: carry over the toolbar under the pointer, and keyboard focus.
+  const hovered = box.querySelector('.msg:hover')?.dataset.id;
+  const focused = box.contains(document.activeElement) && document.activeElement.matches(':focus-visible') ? document.activeElement.closest('.msg')?.dataset.id : undefined;
   box.replaceChildren(frag);
+  const byId = (id) => (id ? box.querySelector(`.msg[data-id="${CSS.escape(id)}"]`) : null);
+  revealActions(byId(hovered));
+  byId(focused)?.focus({ preventScroll: true });
   syncTypingRow();
   if (scroll === 'bottom' || (scroll === 'auto' && nearBottom)) box.scrollTop = box.scrollHeight;
   else if (scroll === 'preserve') box.scrollTop = box.scrollHeight - prevHeight + prevTop;
@@ -228,12 +234,13 @@ function messageNode(c, m, { cont, gap, seen }) {
   const poll = m.deleted ? null : pollOf(m.payload);
   const doc = m.deleted ? null : docOf(m.payload);
   if (poll || doc) text.replaceChildren();
-  const node = h('div', { class: classes.join(' '), dataset: { id: String(m.id), ...(m.payload?.id ? { pid: m.payload.id } : {}) } },
+  // Messages that can be acted on take focus, so the keyboard reaches their toolbar (see revealActions).
+  const actionable = !(m.pending || m.deleted || (m.status && m.status !== 'ok'));
+  const node = h('div', { class: classes.join(' '), tabindex: actionable ? '0' : null, dataset: { id: String(m.id), ...(m.payload?.id ? { pid: m.payload.id } : {}) } },
     !mine && c.kind === 'group' && !cont ? h('span', { class: 'sender' }, senderName(m)) : null,
     h('div', { class: 'bubble' }, quoteNode(c, m), media, poll ? pollNode(c, m, poll) : null, doc ? docNode(c, m, doc) : null, text, meta),
     reactionsNode(c, m),
-    threadChip(c, m),
-    m.pending || m.deleted || (m.status && m.status !== 'ok') ? null : actionsNode(c, m));
+    threadChip(c, m));
   if (seen) node.append(h('span', { class: 'seen' }, icon('checks'), seen));
   return node;
 }
@@ -301,6 +308,19 @@ function reactionsNode(c, m) {
     onclick: () => react(c, m, r.emoji, !r.mine),
   }, r.emoji, h('small', {}, String(r.count)))));
 }
+
+/**
+ * A message's toolbar is built when the pointer or keyboard focus first reaches the message.
+ * Building one per message on every render cost about 30 hidden elements and 9 listeners a
+ * message, and laying them out made a render of 1,000 messages take hundreds of milliseconds.
+ */
+function revealActions(node) {
+  if (!node?.matches('.msg[tabindex]') || node.querySelector(':scope > .msg-actions')) return;
+  const c = current();
+  const m = c && findMessage(node.dataset.id);
+  if (m) node.insertBefore(actionsNode(c, m), node.querySelector(':scope > .seen'));
+}
+for (const type of ['mouseover', 'focusin']) els.messages?.addEventListener(type, (e) => revealActions(e.target.closest?.('.msg')));
 
 function actionsNode(c, m) {
   const mine = m.sender_id === me.id;

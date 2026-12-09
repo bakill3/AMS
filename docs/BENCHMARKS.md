@@ -16,6 +16,10 @@ for comparing versions on similar hardware, not promises about a deployment.
     serves the realtime stream on another port takes `--stream-url=`.
   - Federation, with both stacks up (`COMPOSE_PROFILES=peer docker compose up`):
     `AMS_BENCH_ROUNDS=20 node tests/browser/federation.mjs`.
+  - Client rendering, against a running stack: `cd tests/browser && npm run render-bench`
+    (`SIZES=200,1000,3000`, `BENCH_JSON=out.json`).
+  - Memory of a tab left open: `cd tests/browser && npm run soak` (`MESSAGES`, `CYCLES`,
+    `SOAK_JSON`). It fails if listeners or DOM nodes keep growing while nothing changes.
 
 ## What is measured
 
@@ -146,6 +150,53 @@ the host's I/O stall time (Linux pressure stall information, `io_stall_some_ms` 
 `io_stall_full_ms`) and the Redis AOF fsyncs that were slow enough to hold writes back
 (`redis_delayed_fsyncs`). On 193332d those were 46 ms, 7.6 ms and 0. Three runs are too
 few to call the tail gone; a future warning will say whether a stall came from the disk.
+
+### A long thread cost a full rebuild per event
+
+The client rebuilds the open thread on every new message, reaction, receipt or refresh.
+A soak run (200 messages, then 40 switches away and back, sampled after a forced garbage
+collection) showed each message adding exactly 9 event listeners and 36 DOM nodes, and
+switching adding nothing. Of those nodes, about 30 were the message's action toolbar
+(six reactions, reply, forward, edit, pin, delete, with their icons), hidden with
+`opacity: 0` and so still styled and laid out. A CPU profile of a render of 1,000
+messages put most of the time in layout forced by the scroll reads at the end of the
+render, and 9% in parsing icon markup.
+
+Change (`thread.js`, `dom.js`): a toolbar is built when the pointer or keyboard focus first
+reaches its message, and each message that has actions takes focus (`tabindex=0`), so the
+keyboard reaches one stop per message instead of about 11 buttons. Icons are parsed once
+and cloned.
+
+Measured on one machine (AMD Ryzen 5 8400F, 16 GB, Windows 11, Chrome 158, local `php -S`
+stack) by filling the page's thread with readable copies of a text message and timing
+15 renders, the method `render-bench` uses; medians, before and after on the same day:
+
+| Messages | Before | After | Elements before | Elements after |
+|---|---|---|---|---|
+| 200 | 72.5 ms | 13.9 ms | 6,272 | 1,869 |
+| 1,000 | 373 ms | 66.8 ms | 31,341 | 9,335 |
+| 3,000 | 1,277 ms | 229 ms | 94,002 | 28,002 |
+
+The soak test after the change: 200 messages took the tab from 103 to 116 listeners
+(before: 100 to 1,899) and from 743 to 3,146 DOM nodes (before: 691 to 7,878), about 12
+nodes a message; the JS heap grew 0.4 MB per 100 messages in both runs, and switching
+conversations still added nothing.
+
+Two later runs of `render-bench` itself on the same machine gave 15.7, 78.8 and 251 ms for
+200, 1,000 and 3,000 messages, and 79.6 and 245 ms for 1,000 and 3,000, so runs differ by
+up to about 20%; the reduction is about five times either way.
+
+A render still rebuilds every message, so its cost still grows linearly with what is
+loaded: about 0.07 ms per message after the change, against 0.4 ms before. A thread opens
+with its last 50 messages and adds 50 each time the reader scrolls to the top, so it holds
+1,000 only after 19 such loads. Loaded pages, and messages that arrive, stay for as long
+as the tab is open.
+Rendering only what changed would remove the remaining linear cost; it is not done.
+
+An earlier draft of the soak test reported growth of about 9 listeners and 37 nodes per
+switch. That was the test itself: Playwright's `waitForSelector` returns an element handle,
+and an undisposed handle keeps its element and everything under it alive. The soak test
+now disposes every handle.
 
 ### The intermittent property test failure
 

@@ -1478,6 +1478,25 @@ await step('replies, reactions, edits and deletions stay inside the ciphertext',
   await alice.page.screenshot({ path: `${OUT}/mls-replies.png` });
 });
 
+// Toolbars are built when a message is first hovered or focused (thread.js revealActions).
+await step('message actions open from the keyboard, and idle messages carry no toolbar', async () => {
+  await inGroup(alice, bob);
+  await bob.page.mouse.move(0, 0);
+  const text = `keyboard ${suffix}`;
+  await alice.page.fill('#composer-input', text);
+  await alice.page.click('#send-btn');
+  const onBob = bob.page.locator(`#messages .msg.peer:has-text("${text}")`).first();
+  await onBob.waitFor({ timeout: 45000 });
+  const built = await bob.page.locator('#messages .msg-actions').count();
+  if (built) throw new Error(`${built} toolbars were built with nothing hovered or focused`);
+  await onBob.focus();
+  await bob.page.keyboard.press('Tab');
+  const act = await bob.page.evaluate(() => (document.activeElement?.closest('.msg-actions') ? document.activeElement.dataset.act : document.activeElement?.className));
+  if (act !== 'react') throw new Error(`Tab from a message lands on ${act}, not its first action`);
+  await bob.page.keyboard.press('Enter');
+  await alice.page.locator(`#messages .msg.me:has-text("${text}") .reactions .reaction`).waitFor({ timeout: 45000 });
+});
+
 // Disappearing messages, mentions and forwarding ride inside the payload too.
 await step('a timer makes messages vanish from every device; mentions and forwards render', async () => {
   need('bound');
