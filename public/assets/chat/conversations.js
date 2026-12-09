@@ -25,6 +25,9 @@ function previewText(c) {
   const msg = decode(c.last_message);
   const who = msg.sender_id === me.id ? 'You: ' : c.kind === 'group' ? `${senderName(msg).split(' ')[0]}: ` : '';
   if (msg.status === 'handshake') return c.protocol === 'mls' ? '🔐 Group keys updated' : '';
+  // A message this device has no key for (sent before it joined) is not suspect; the
+  // thread says the same. Every other failure is a warning.
+  if (msg.status === 'no-key') return '🔒 Not readable on this device';
   if (msg.status !== 'ok') return '⚠ Unverified message';
   if (heldBack(c, msg)) return '📣 Channel';
   if (Cover.isCover(msg.payload)) return '🕶 Cover traffic';
