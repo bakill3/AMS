@@ -4,6 +4,46 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
+// Node gained navigator.locks in v24; on older runtimes (CI runs Node 22) stand in with
+// the part of the Web Locks API that mls.js uses: exclusive locks granted in request
+// order, and a signal that withdraws a request still waiting, rejecting with its reason.
+// Browsers, the real target, are covered by the Playwright suites.
+if (!globalThis.navigator?.locks) {
+  const queues = new Map();
+  const grant = (name) => {
+    const q = queues.get(name);
+    if (!q?.length || q[0].held) return;
+    const head = q[0];
+    head.held = true;
+    head.signal?.removeEventListener('abort', head.onAbort);
+    Promise.resolve().then(head.callback).then(head.resolve, head.reject).finally(() => {
+      q.shift();
+      grant(name);
+    });
+  };
+  const locks = {
+    request(name, options, callback) {
+      if (typeof options === 'function') [callback, options] = [options, {}];
+      return new Promise((resolve, reject) => {
+        const { signal } = options;
+        if (signal?.aborted) return reject(signal.reason);
+        const entry = { callback, resolve, reject, signal, held: false };
+        entry.onAbort = () => {
+          const q = queues.get(name);
+          q.splice(q.indexOf(entry), 1);
+          reject(signal.reason);
+        };
+        signal?.addEventListener('abort', entry.onAbort, { once: true });
+        if (!queues.has(name)) queues.set(name, []);
+        queues.get(name).push(entry);
+        grant(name);
+      });
+    },
+  };
+  if (globalThis.navigator) Object.defineProperty(globalThis.navigator, 'locks', { value: locks, configurable: true });
+  else Object.defineProperty(globalThis, 'navigator', { value: { locks }, configurable: true });
+}
+
 // mls.js reads the page's meta tags when it loads.
 globalThis.document ??= { querySelector: () => null };
 const { claimOwnership } = await import('../../public/assets/mls.js');
