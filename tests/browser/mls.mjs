@@ -128,6 +128,8 @@ await step('a key package the server swaps between devices is refused before any
   // package is validly signed, but by a device other than the one its row names.
   const swap = async (route) => {
     const res = await route.fetch();
+    // A refusal (say, the claim limit) goes to the page as it is, and the step reports it.
+    if (!res.ok()) return route.fulfill({ response: res });
     const body = await res.json();
     const withPkg = body.devices.filter((d) => d.key_package);
     if (withPkg.length < 2) throw new Error('expected at least two devices with key packages');
@@ -151,6 +153,7 @@ await step('a device the server slips into a claim for someone else is refused',
   for (const variant of ['another account', 'relabelled as remote']) {
     const inject = async (route) => {
       const res = await route.fetch({ postData: JSON.stringify({ usernames: ['bob', 'carol'] }) });
+      if (!res.ok()) return route.fulfill({ response: res });
       const body = await res.json();
       const carolId = body.users.find((u) => u.username === 'carol')?.id;
       const extra = body.devices.find((d) => d.user_id === carolId && d.key_package);
