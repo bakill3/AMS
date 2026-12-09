@@ -4,7 +4,8 @@
   "type": "module",
   "scripts": {
     "test": "node epoch-keys.mjs && node mls.mjs && node returning-user.mjs && node federation.mjs",
-    "stress": "node stress-second-device.mjs"
+    "stress": "node stress-second-device.mjs",
+    "soak": "node soak.mjs"
   },
   "devDependencies": {
     "playwright": "^1.49.1"
