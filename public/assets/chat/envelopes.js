@@ -89,16 +89,42 @@ const groupBase = (c) => (c.origin_host || !c.group_since ? (c.v3_epochs || 0) :
 export const groupCurrent = (c) => Mls.epochOf(c) + groupBase(c) === c.current_epoch;
 const admittedAt = (c, epoch) => Admission.leavesAt(admissionOf(c).candidates, epoch);
 
+// The server allows each user 30 remote lookups a minute, and an audit loads every
+// conversation at once, so a person met in several conversations is looked up once at a
+// time, and a conversation refused for the rate tries again when the minute is over.
+const lookupsInFlight = new Map();
+const retryingAfterLimit = new Set();
+
+function lookupRemoteProof(address) {
+  let lookup = lookupsInFlight.get(address);
+  if (!lookup) {
+    lookup = api(`/api/federation/lookup?address=${encodeURIComponent(address)}`)
+      .then(({ devices }) => { state.remoteProofs.set(address, { devices: devices ?? [], at: Date.now() }); })
+      .finally(() => lookupsInFlight.delete(address));
+    lookupsInFlight.set(address, lookup);
+  }
+  return lookup;
+}
+
 /** Look up remote members through this server, which checks their home server's log. */
 export async function loadRemoteProofs(c, force = false) {
+  let limited = false;
   await Promise.all(Admission.remoteMembers(c).map(async ({ address }) => {
     const known = state.remoteProofs.get(address);
     if (known && !force && Date.now() - known.at < 10 * 60_000) return;
     try {
-      const { devices } = await api(`/api/federation/lookup?address=${encodeURIComponent(address)}`);
-      state.remoteProofs.set(address, { devices: devices ?? [], at: Date.now() });
-    } catch { /* unreachable for now: its devices stay unadmitted */ }
+      await lookupRemoteProof(address);
+    } catch (e) {
+      if (e?.status === 429) limited = true; // otherwise unreachable for now: its devices stay unadmitted
+    }
   }));
+  if (limited && !retryingAfterLimit.has(c.id)) {
+    retryingAfterLimit.add(c.id);
+    setTimeout(() => {
+      retryingAfterLimit.delete(c.id);
+      loadRemoteProofs(c).then(() => refreshConversation(c.id)).catch(() => {});
+    }, 61_000);
+  }
 }
 
 /**
