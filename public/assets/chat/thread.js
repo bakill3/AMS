@@ -188,7 +188,11 @@ export function renderMessages({ scroll = 'auto' } = {}) {
   revealActions(byId(hovered));
   byId(focused)?.focus({ preventScroll: true });
   syncTypingRow();
-  if (scroll === 'bottom' || (scroll === 'auto' && nearBottom)) box.scrollTop = box.scrollHeight;
+  // A jump (jumpTo, a quote) scrolls smoothly; a render during that scroll must not send
+  // the thread back to the bottom it started from.
+  const jumped = flashing && performance.now() < flashing.until ? byId(flashing.id) : null;
+  if (scroll === 'bottom' || (scroll === 'auto' && nearBottom && !jumped)) box.scrollTop = box.scrollHeight;
+  else if (scroll === 'auto' && jumped) jumped.scrollIntoView({ block: 'center' });
   else if (scroll === 'preserve') box.scrollTop = box.scrollHeight - prevHeight + prevTop;
 }
 
@@ -223,6 +227,7 @@ function messageNode(c, m, { cont, gap, seen }) {
   if (m.pending) classes.push('pending');
   if (m.status && m.status !== 'ok') classes.push('tampered');
   if (!rendered.has(m.id)) { classes.push('fresh'); rendered.add(m.id); }
+  if (flashing?.id === String(m.id) && performance.now() < flashing.until) classes.push('flash');
 
   const text = h('span', { class: 'bubble-text' });
   const meta = h('span', { class: 'bubble-meta' });
@@ -257,8 +262,7 @@ function quoteNode(c, m) {
     onclick: () => {
       const node = els.messages.querySelector(`.msg[data-pid="${r.id}"]`);
       if (!node) { toast('The original is further up than what is loaded.'); return; }
-      node.scrollIntoView({ block: 'center', behavior: 'smooth' });
-      node.classList.remove('flash'); void node.offsetWidth; node.classList.add('flash');
+      flash(node);
     },
   }, h('strong', {}, who), h('span', {}, excerpt.replace(/\s+/g, ' ').slice(0, 140)));
 }
@@ -420,9 +424,19 @@ function renderPinBar(c) {
 export function jumpTo(id) {
   const node = els.messages.querySelector(`.msg[data-id="${id}"]`);
   if (!node) { toast('That message is further up than what is loaded.'); return false; }
+  flash(node);
+  return true;
+}
+
+// A render rebuilds every message node, and new events often arrive right after a jump
+// (receipts, the message that was jumped from), so the highlight is kept by id for as
+// long as its animation runs (app.css .flash) rather than on the node alone.
+const FLASH_MS = 1200;
+let flashing = null;
+function flash(node) {
   node.scrollIntoView({ block: 'center', behavior: 'smooth' });
   node.classList.remove('flash'); void node.offsetWidth; node.classList.add('flash');
-  return true;
+  flashing = { id: node.dataset.id, until: performance.now() + FLASH_MS };
 }
 
 function fillBubble(c, m, text, meta, media, cipher) {

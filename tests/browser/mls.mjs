@@ -515,8 +515,21 @@ await step('polls, pins and on-device search work inside the MLS group, server-b
     await pollMsg.hover();
     await pollMsg.locator('[data-act="pin"]').click();
     for (const s of [alice, bob, carol]) await s.page.waitForSelector(`#pin-bar:not([hidden]) .pin-text:has-text("${question}")`, { timeout: 30000 });
-    await alice.page.click('#pin-bar .pin-jump');
+    // Rendered again straight after the jump, as a receipt or a refresh does: the highlight
+    // and the position must survive it (the render used to snap back to the bottom).
+    await alice.page.evaluate(async () => {
+      const thread = await import('/assets/chat/thread.js');
+      document.querySelector('#pin-bar .pin-jump').click();
+      thread.renderMessages();
+    });
     await alice.page.waitForSelector(`#messages .msg.flash:has(.poll:has-text("${question}"))`, { timeout: 10000 });
+    await alice.page.waitForTimeout(1500);
+    const inView = await alice.page.evaluate((q) => {
+      const box = document.querySelector('#messages').getBoundingClientRect();
+      const r = [...document.querySelectorAll('#messages .msg')].find((n) => n.querySelector('.poll')?.textContent.includes(q))?.getBoundingClientRect();
+      return !!r && r.bottom > box.top && r.top < box.bottom;
+    }, question);
+    if (!inView) throw new Error('the jump to the pinned poll was undone by a render');
     await alice.page.screenshot({ path: `${OUT}/poll.png` });
 
     // Nothing alice posted carried the question or the options in the clear.
