@@ -292,7 +292,7 @@ Some things are not covered:
 | Server: sends, 16 senders at once (608 requests) | p50 6.9 ms, p95 11.3 ms, p99 2.9 s |
 | Federation: click on one server to the message on screen on the other | p50 316 ms, p95 340 ms |
 
-After that run the core started keeping loaded groups in memory. On an AMD Ryzen 5 8400F under Windows 11, encrypting 1 KiB at 128 members went from 2.75 ms to 0.06 ms. BENCHMARKS.md traces the 2.9 s concurrent-send tail to Apache prefork spawning processes; the fix (`KeepAlive Off`) has no recorded run yet. The server figures use the v3 send path, and browser-side WebAssembly timings are not recorded.
+After that run the core started keeping loaded groups in memory. On an AMD Ryzen 5 8400F under Windows 11, encrypting 1 KiB at 128 members went from 2.75 ms to 0.06 ms. BENCHMARKS.md traces the 2.9 s concurrent-send tail to Apache prefork spawning processes; since the fix (`KeepAlive Off`), two of three runs had no send over 1 s (max 48 and 102 ms); the third had 16 sends stalled together for 1.4 s, which looks like the runner's storage and is now measured. The server figures use the v3 send path, and browser-side WebAssembly timings are not recorded.
 
 ## Development
 

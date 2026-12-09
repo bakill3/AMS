@@ -126,9 +126,26 @@ recorded figures.
 Change: `KeepAlive Off` in `docker/apache.conf`, so a process is free as soon as it has
 sent its response, and a queued request waits for one request to finish rather than for
 a spawn. Browsers keep their connections to Caddy; only the internal hop reconnects.
-This could not be checked here (no Docker); the next Benchmarks run will show it. The
-concurrent run now reports the requests over 1 s, the 12 slowest and the slowest first
+The concurrent run now reports the requests over 1 s, the 12 slowest and the slowest first
 request per sender, and the notices step warns when any send takes over 1 s.
+
+Runs since the change (GitHub-hosted runners, 4 cores, same 16 senders and 608 requests):
+
+| Run | Runner CPU | p50 | p95 | p99 | max | over 1 s |
+|---|---|---|---|---|---|---|
+| 33d0274, Dec 5 | EPYC 9V45 | 29.7 ms | 37.4 ms | 40.1 ms | 48.2 ms | 0 |
+| 7a369b3, Dec 9 | EPYC 9V74 | 42.5 ms | 790 ms | 1391 ms | 1399 ms | 16 |
+| 193332d, Dec 9 | EPYC 7763 | 49.8 ms | 69.2 ms | 92.2 ms | 102 ms | 0 |
+
+The 7a369b3 run does not look like the old tail. All 16 slow requests took 1.39 to 1.40 s,
+as many as were in flight, so they stalled together; no sender's first request was slow
+(at most 96 ms); and the one-at-a-time run on the same runner had p99 121 ms against
+8.9 ms on the other two. That points at the runner's storage rather than at Apache, but
+the run could not show it. The benchmark now also records, over the concurrent phase,
+the host's I/O stall time (Linux pressure stall information, `io_stall_some_ms` and
+`io_stall_full_ms`) and the Redis AOF fsyncs that were slow enough to hold writes back
+(`redis_delayed_fsyncs`). On 193332d those were 46 ms, 7.6 ms and 0. Three runs are too
+few to call the tail gone; a future warning will say whether a stall came from the disk.
 
 ### The intermittent property test failure
 
