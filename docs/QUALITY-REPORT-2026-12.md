@@ -1,6 +1,6 @@
 # Code quality pass, December 2026
 
-This report compares the repository before and after a maintainability pass done in December 2026. The pass was carried out by the project with AI assistance. It is an internal engineering report: it is not an audit, and it does not change the project's status. AMS is still experimental and unaudited.
+This report compares the repository before and after a maintainability pass done in December 2026. It is an internal engineering report: it is not an audit, and it does not change the project's status. AMS is still experimental and unaudited.
 
 - Before: `f2de828` (tag `v0.2.1-experimental`).
 - After: `c9daabe` on `integrate/final`, which passed CI run [47955878619](https://github.com/bakill3/AMS/actions/runs/47955878619) with 13 of 13 jobs green, plus one client fix described under "Known open items".
@@ -130,8 +130,6 @@ The wasm committed after this pass (`dc02c787…`) differs from the released one
 | clippy, rustfmt, cargo-machete, cargo test | Rust 1.100 | Rust lint, format, unused dependencies, tests |
 | composer-unused | 0.9.6 | unused PHP dependencies |
 | cosign | 3.1.6 | release verification |
-
-Written guidance was used as principles rather than run as tools: Addy Osmani's agent skills (code simplification), Anthropic's code-simplifier plugin, Superpowers, and Humanizer for docs and comments. Each was read at a pinned commit before use.
 
 ## Known open items
 
