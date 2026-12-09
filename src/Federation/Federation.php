@@ -62,6 +62,8 @@ final class Federation
     public const LOG_PAGES_PER_PEER = 600;
     /** Log witnesses a server document may list (the pins hold 32 bytes each in 2 KiB). */
     public const MAX_WITNESSES = 64;
+    /** Attempts at a lookup whose peer log another lookup is reading at the same time. */
+    private const LOOKUP_ATTEMPTS = 3;
 
     private readonly RateLimiter $limiter;
 
@@ -269,6 +271,28 @@ final class Federation
         if ($host === $this->host) {
             throw new FederationException('That address is on this server; look it up locally.');
         }
+        // Lookups on this server that overlap can read the peer's log to different heads; the
+        // one that stored the shorter stretch sees counts for more leaves than its answer and
+        // starts again from the newer head. Every attempt is verified from scratch.
+        for ($attempt = 1; ; $attempt++) {
+            $found = $this->lookupOnce($username, $host);
+            if ($found !== null) {
+                return $found;
+            }
+            if ($attempt === self::LOOKUP_ATTEMPTS) {
+                throw new FederationException("The log of {$host} kept changing while it was being read; try again.");
+            }
+        }
+    }
+
+    /**
+     * One attempt at lookup(); null when another lookup read the peer's log further in the
+     * meantime, so the stored counts no longer describe this answer's head.
+     *
+     * @return array{address: string, host: string, user: array<string, mixed>, devices: list<array<string, mixed>>, log: array{tree_size: int, root_hash: string}}|null
+     */
+    private function lookupOnce(string $username, string $host): ?array
+    {
         $peer = $this->peer($host);
         $data = $this->requestUser($peer, $username);
         $head = $this->verifiedHead($peer, $data['head'], array_values($data['consistency']), $data['witnesses'] ?? []);
@@ -281,8 +305,7 @@ final class Federation
         $this->readLog($peer, $head);
         $expected = $this->peers->entriesAbout($host, $username);
         if ($expected['scanned'] !== $head['tree_size']) {
-            // Another lookup stored a different stretch of the log at the same moment.
-            throw new FederationException("The log of {$host} changed while it was being read; try again.");
+            return null; // another lookup stored a different stretch of the log meanwhile
         }
 
         $history = self::replayUserLog($host, $username, $data['entries'], $head);

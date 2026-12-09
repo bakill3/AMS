@@ -326,6 +326,32 @@ final class FederationTest extends IntegrationTestCase
         }
     }
 
+    public function testLookupsThatOverlapWhileThePeerLogGrowsBothSucceed(): void
+    {
+        $bob = $this->makeUser('bob');
+        $a = $this->server('a.test');
+        $a->lookup("{$bob['username']}@b.test");
+        $carol = $this->makeUser('carol');
+        // While the lookup of carol reads b.test's log, b.test gains a user and another
+        // request on a.test looks that user up from start to finish.
+        $nested = null;
+        $this->recorder = function (string $url) use (&$nested, $a): void {
+            if ($nested === null && str_contains($url, '/api/federation/log')) {
+                $nested = 'started';
+                $dave = $this->makeUser('dave');
+                $nested = $a->lookup("{$dave['username']}@b.test");
+            }
+        };
+        try {
+            $found = $a->lookup("{$carol['username']}@b.test");
+        } finally {
+            $this->recorder = null;
+        }
+        self::assertSame("{$carol['username']}@b.test", $found['address']);
+        self::assertIsArray($nested);
+        self::assertStringStartsWith('dave', $nested['address']);
+    }
+
     public function testALongLogIsReadOverSeveralLookups(): void
     {
         $bob = $this->makeUser('bob');
