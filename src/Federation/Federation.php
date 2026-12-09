@@ -64,6 +64,11 @@ final class Federation
     public const MAX_WITNESSES = 64;
     /** Attempts at a lookup whose peer log another lookup is reading at the same time. */
     private const LOOKUP_ATTEMPTS = 3;
+    /**
+     * How long a verified answer serves other users of this server. Members of one group
+     * ask about the same people, and the peer counts every lookup against this server.
+     */
+    public const LOOKUP_CACHE_SECONDS = 30;
 
     private readonly RateLimiter $limiter;
 
@@ -283,6 +288,31 @@ final class Federation
                 throw new FederationException("The log of {$host} kept changing while it was being read; try again.");
             }
         }
+    }
+
+    /**
+     * lookup(), answered from a verified lookup of the same address in the last
+     * LOOKUP_CACHE_SECONDS when there is one. For showing people; adding devices to a group
+     * asks the peer afresh.
+     *
+     * @return array{address: string, host: string, user: array<string, mixed>, devices: list<array<string, mixed>>, log: array{tree_size: int, root_hash: string}}
+     */
+    public function recentLookup(string $address, ?callable $beforeAsking = null): array
+    {
+        [$username, $host] = self::splitAddress($address);
+        $key = "ams:fed:found:{$username}@{$host}";
+        $cached = $this->redis->get($key);
+        if (is_string($cached)) {
+            /** @var array{address: string, host: string, user: array<string, mixed>, devices: list<array<string, mixed>>, log: array{tree_size: int, root_hash: string}} */
+            return json_decode($cached, true, 16, JSON_THROW_ON_ERROR);
+        }
+        if ($beforeAsking !== null) {
+            $beforeAsking();
+        }
+        $found = $this->lookup("{$username}@{$host}");
+        $this->redis->set($key, json_encode($found, JSON_THROW_ON_ERROR), ['ex' => self::LOOKUP_CACHE_SECONDS]);
+
+        return $found;
     }
 
     /**

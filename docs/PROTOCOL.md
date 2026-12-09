@@ -844,6 +844,11 @@ replays them (only the types `identity`, `device` and `device-revoked`, compared
 exactly; any other type refuses the answer) and requires that the keys and the device
 set the peer claims are exactly what its log vouches for.
 
+A verified answer is kept for 30 seconds and given to other users of the same server who
+ask about the same address, so the members of one group cost the peer one lookup between
+them. Only lookups that reach the peer count against a user's 30 a minute. Adding
+someone's devices to a group always asks the peer afresh.
+
 Inclusion proofs show that the served entries are in the log, not that they are all the
 entries about the user: a peer could leave out a later revocation or a newer identity
 key. So before accepting an answer the asking server reads the peer's log itself,

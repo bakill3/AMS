@@ -352,6 +352,36 @@ final class FederationTest extends IntegrationTestCase
         self::assertStringStartsWith('dave', $nested['address']);
     }
 
+    public function testARecentLookupServesOtherUsersWithoutAskingThePeerAgain(): void
+    {
+        $bob = $this->makeUser('bob');
+        $a = $this->server('a.test');
+        $key = "ams:fed:found:{$bob['username']}@b.test";
+        $redis = $this->appWithDatabase()->redis();
+        $redis->del($key);
+        $asked = 0;
+        $counted = 0;
+        $count = function () use (&$counted): void { $counted++; };
+        $this->recorder = function (string $url) use (&$asked): void {
+            if (str_contains($url, '/api/federation/users/')) {
+                $asked++;
+            }
+        };
+        try {
+            $first = $a->recentLookup("{$bob['username']}@B.TEST", $count);
+            $second = $a->recentLookup(" {$bob['username']}@b.test", $count);
+            $a->lookup("{$bob['username']}@b.test");
+        } finally {
+            $this->recorder = null;
+        }
+        self::assertSame($first, $second);
+        self::assertSame(1, $counted, 'only the lookup that reached the peer counts against the user');
+        self::assertSame(2, $asked, 'the second answer came from the cache; lookup() always asks');
+        self::assertGreaterThan(0, $redis->ttl($key));
+        self::assertLessThanOrEqual(Federation::LOOKUP_CACHE_SECONDS, $redis->ttl($key));
+        $redis->del($key);
+    }
+
     public function testALongLogIsReadOverSeveralLookups(): void
     {
         $bob = $this->makeUser('bob');
