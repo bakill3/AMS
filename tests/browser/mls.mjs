@@ -284,6 +284,46 @@ await step('on a phone-sized screen the open thread fits the width, with the bac
     await carol.page.setViewportSize({ width: 1280, height: 820 });
   }
 });
+await step('unsent text stays with its conversation, and a send that fails after a switch comes back to it', async () => {
+  await inGroup(carol);
+  const { page } = carol;
+  const groupRow = `#conversation-list .row[data-id="${made.group.id}"]`;
+  const otherRow = `#conversation-list .row:not([data-id="${made.group.id}"])`;
+  const leftGroup = () => page.waitForFunction((id) => location.hash !== `#c${id}`, made.group.id, { timeout: 15000 });
+  const backToGroup = async () => { await page.click(groupRow); await page.waitForSelector(`#peer-name:text-is("${groupName}")`, { timeout: 15000 }); };
+  await page.waitForSelector(otherRow, { timeout: 15000 });
+
+  const draft = `draft for the group ${suffix}`;
+  await page.fill('#composer-input', draft);
+  await page.click(otherRow);
+  await leftGroup();
+  if (await page.inputValue('#composer-input') !== '') throw new Error('text written for the group followed into another conversation');
+  await backToGroup();
+  if (await page.inputValue('#composer-input') !== draft) throw new Error('the group\'s unsent text was not kept');
+
+  // The send is held until carol has opened another conversation, then fails.
+  let release;
+  const held = new Promise((r) => { release = r; });
+  const sealed = `**/api/mls/conversations/${made.group.id}/sealed`;
+  const fail = async (route) => { await held; await route.fulfill({ status: 502, contentType: 'application/json', body: JSON.stringify({ error: 'The hosting server could not be reached.' }) }); };
+  await page.route(sealed, fail);
+  const text = `failed send ${suffix}`;
+  try {
+    await page.fill('#composer-input', text);
+    await page.click('#send-btn');
+    await page.click(otherRow);
+    await leftGroup();
+    release();
+    await page.waitForSelector('.toast:has-text("could not be reached")', { timeout: 15000 });
+    if ((await page.inputValue('#composer-input')).includes(text)) throw new Error('the failed message landed in the composer of another conversation');
+  } finally {
+    release();
+    await page.unroute(sealed, fail);
+  }
+  await backToGroup();
+  if (await page.inputValue('#composer-input') !== text) throw new Error(`the failed message did not come back to the group: ${JSON.stringify(await page.inputValue('#composer-input'))}`);
+  await page.fill('#composer-input', '');
+});
 await step('a file sent in an MLS group decrypts for others; the server holds ciphertext', async () => {
   await inGroup(alice, bob);
   const marker = `plain file body ${suffix}`;

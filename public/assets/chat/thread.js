@@ -7,7 +7,7 @@ import * as Transfers from '../transfers.js';
 import { timerLabel, pollOf, docOf, REACTIONS, threadOf, timeLeft } from '../thread-model.js';
 import { api, apiBytes } from '../api.js';
 import { h, toast, icon, fpFormat, dayLabel, timeFmt, dateTimeFmt, bytes, scramble } from '../dom.js';
-import { clearAttachment, markRead, mediaType, renderComposerContext, startEdit, startReply, transmit } from './composer.js';
+import { clearAttachment, markRead, mediaType, renderComposerContext, restoreDraft, saveDraft, startEdit, startReply, transmit } from './composer.js';
 import { renderComposerLock, renderList } from './conversations.js';
 import { closeDrawer, openDrawer } from './drawers.js';
 import { addEnvelope, epochKey, retryUndecoded } from './envelopes.js';
@@ -27,7 +27,11 @@ function renderText(node, text, c) {
 
 export async function openConversation(id) {
   if (!state.conversations.has(id)) return;
-  if (state.activeId !== id) state.pinIndex = 0;
+  const switching = state.activeId !== id;
+  if (switching) {
+    state.pinIndex = 0;
+    saveDraft();
+  }
   state.activeId = id;
   renderPinBar(null);
   history.replaceState(null, '', `#c${id}`);
@@ -37,6 +41,7 @@ export async function openConversation(id) {
   clearAttachment();
   state.replyTo = null;
   state.editing = null;
+  if (switching) restoreDraft(id);
   renderComposerContext();
   renderHeader();
   renderList();
@@ -53,6 +58,7 @@ export async function openConversation(id) {
 }
 
 export function closeThread() {
+  saveDraft();
   state.activeId = null;
   root.classList.remove('thread-open');
   els.thread.hidden = true;

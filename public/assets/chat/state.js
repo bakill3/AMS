@@ -18,6 +18,8 @@ export const state = {
   conversations: new Map(),
   // Uploads that finished after the user moved to another conversation, by conversation.
   readyAttachments: new Map(),
+  // Unsent text by conversation, so it stays with the conversation it was written for.
+  drafts: new Map(),
   communities: new Map(),
   folder: 'all',
   openCommunity: null,
