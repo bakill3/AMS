@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Deost\Ams\Tests\Integration;
 
+use Deost\Ams\Federation\DeliveryWorker;
 use Deost\Ams\Federation\FederatedConversations;
 use Deost\Ams\Federation\Federation;
 use Deost\Ams\Federation\Outbox;
@@ -14,6 +15,7 @@ use Deost\Ams\Http\HttpError;
 use Deost\Ams\Http\Request;
 use Deost\Ams\Mls\DeliveryService;
 use Deost\Ams\Mls\KeyPackageThrottle;
+use Deost\Ams\Support\Database;
 
 /**
  * A conversation between alice on a.test and bob on b.test. Both servers share one
@@ -401,6 +403,35 @@ final class FederatedConversationTest extends IntegrationTestCase
         $pdo->exec('UPDATE federation_outbox SET next_attempt_at = NOW(3)');
         $a['delivery']->deliver();
         self::assertSame([], $a['delivery']->backlog());
+    }
+
+    public function testTheWorkerReconnectsAfterTheDatabaseRestarts(): void
+    {
+        $s = $this->openConversation();
+        $a = $this->server('a.test');
+        $app = $this->appWithDatabase();
+
+        // The worker's connection is closed by the server, as a database restart does.
+        $doomed = Database::connect();
+        $app->pdo()->exec('KILL ' . (int) $doomed->query('SELECT CONNECTION_ID()')->fetchColumn());
+        $connections = [new OutboxDelivery($a['federation'], new Outbox($doomed)), $a['delivery']];
+        $said = [];
+        $worker = new DeliveryWorker(static function () use (&$connections) {
+            return array_shift($connections);
+        }, static function (string $line) use (&$said): void {
+            $said[] = $line;
+        });
+
+        $this->online = false;
+        $a['mls']->send($s['alice']['id'], $s['aDev']['device_id'], $s['origin'], 1, self::blob());
+        $this->online = true;
+        $app->pdo()->exec('UPDATE federation_outbox SET next_attempt_at = NOW(3)');
+
+        self::assertFalse($worker->pass(), 'the dead connection fails the pass');
+        self::assertStringContainsString('database or Redis unavailable', $said[0]);
+        self::assertTrue($worker->pass(), 'the next pass connects again');
+        self::assertSame([], $connections, 'a new delivery service was built');
+        self::assertSame(0, $a['delivery']->pending(), 'and it delivered what was queued');
     }
 
     public function testADeliveryIsDroppedOnlyAfterAWeekOfFailures(): void

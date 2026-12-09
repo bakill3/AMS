@@ -27,6 +27,7 @@ use Deost\Ams\App;
 use Deost\Ams\Chat\LegacyProtocol;
 use Deost\Ams\Crypto\Vault;
 use Deost\Ams\Entropy\CurlTransport;
+use Deost\Ams\Federation\DeliveryWorker;
 use Deost\Ams\Federation\Outbox;
 use Deost\Ams\Realtime\Server\RealtimeServer;
 use Deost\Ams\Support\Database;
@@ -155,25 +156,14 @@ switch ($command) {
                 $every = max(1, (int) substr($flag, 8));
             }
         }
-        $delivery = $app->outboxDelivery();
         // Touched on every pass, so a container health check can tell a live worker
         // from a hung one without the worker serving HTTP.
         $heartbeat = sys_get_temp_dir() . '/ams-federation.alive';
+        // A new App per (re)connection: see DeliveryWorker on database and Redis restarts.
+        $worker = new DeliveryWorker(static fn () => App::boot(dirname(__DIR__))->outboxDelivery(), $say);
         do {
             @touch($heartbeat);
-            try {
-                $stats = $delivery->deliver(500);
-                if ($stats['sent'] + $stats['failed'] + $stats['dropped'] > 0 || $every === 0) {
-                    $say(sprintf('[%s] sent %d, failed %d, dropped %d, pending %d', gmdate('c'), $stats['sent'], $stats['failed'], $stats['dropped'], $delivery->pending()));
-                }
-            } catch (PDOException $e) {
-                // A database restart or a migration in progress: the queue is still
-                // there, so a worker that keeps running picks up where it left off.
-                if ($every === 0) {
-                    throw $e;
-                }
-                $say(sprintf('[%s] database unavailable, retrying: %s', gmdate('c'), $e->getMessage()));
-            }
+            $worker->pass(verbose: $every === 0, rethrow: $every === 0);
             if ($every > 0) {
                 sleep($every);
             }

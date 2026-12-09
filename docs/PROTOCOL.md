@@ -955,7 +955,8 @@ traffic as described above.
   conversation, and is retried with a growing delay (at most five minutes between tries)
   for up to seven days, while other conversations to the same server keep moving. A row
   still failing after seven days is dropped and logged. `php bin/ams federation:status` shows what waits for each peer and
-  for how long, for monitoring. Until 2026-12 the limit was 40
+  for how long, for monitoring. The worker survives a restart of the database or Redis and
+  connects again on its next pass. Until 2026-12 the limit was 40
   tries, about 2.3 hours, so a longer outage lost what was queued. Several workers may share a queue; each claims a row with a
   short lease before sending it, so no row goes out twice at once. A request also tries
   to deliver right away, but starts no new send after 1.5 s and hands what is left back
