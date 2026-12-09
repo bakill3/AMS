@@ -204,6 +204,12 @@ Set these in `.env`; `.env.example` has the full list.
 
 </details>
 
+Monitoring: `GET /health` answers 503 when the database, Redis or the master key is
+unavailable. `php bin/ams federation:status --warn-after=3600` prints, for each peer, how
+many deliveries wait, how long the oldest has waited and the error of its oldest failing
+row, and exits 2 when anything has waited longer than the threshold. Deliveries to a peer
+that stays down are retried for seven days, then dropped.
+
 <img src="docs/brand/divider.svg" width="100%" alt="">
 
 ## Architecture

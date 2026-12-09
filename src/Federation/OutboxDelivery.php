@@ -114,4 +114,10 @@ final class OutboxDelivery
     {
         return $this->federation->enabled() ? $this->outbox->pending($this->federation->host()) : 0;
     }
+
+    /** @return list<array{host: string, pending: int, oldest_seconds: int, attempts: int, last_error: ?string}> */
+    public function backlog(): array
+    {
+        return $this->federation->enabled() ? $this->outbox->backlog($this->federation->host()) : [];
+    }
 }

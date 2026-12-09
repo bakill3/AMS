@@ -102,4 +102,29 @@ final class Outbox
 
         return (int) $stmt->fetchColumn();
     }
+
+    /**
+     * What is waiting for each peer, oldest first: how many rows, how long the oldest has
+     * waited, the most attempts any row has had, and the error of its oldest failing row.
+     *
+     * @return list<array{host: string, pending: int, oldest_seconds: int, attempts: int, last_error: ?string}>
+     */
+    public function backlog(string $fromHost): array
+    {
+        $stmt = $this->pdo->prepare(
+            'SELECT host, COUNT(*) AS pending, MAX(TIMESTAMPDIFF(SECOND, created_at, NOW(3))) AS oldest_seconds, MAX(attempts) AS attempts,
+                    (SELECT e.last_error FROM federation_outbox e WHERE e.from_host = o.from_host AND e.host = o.host AND e.last_error IS NOT NULL
+                     ORDER BY e.id LIMIT 1) AS last_error
+             FROM federation_outbox o WHERE from_host = ? GROUP BY from_host, host ORDER BY oldest_seconds DESC, host'
+        );
+        $stmt->execute([$fromHost]);
+
+        return array_values(array_map(static fn (array $r) => [
+            'host' => (string) $r['host'],
+            'pending' => (int) $r['pending'],
+            'oldest_seconds' => (int) $r['oldest_seconds'],
+            'attempts' => (int) $r['attempts'],
+            'last_error' => $r['last_error'] === null ? null : (string) $r['last_error'],
+        ], $stmt->fetchAll(PDO::FETCH_ASSOC)));
+    }
 }

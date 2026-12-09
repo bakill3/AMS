@@ -375,6 +375,34 @@ final class FederatedConversationTest extends IntegrationTestCase
         self::assertNotNull($this->appWithDatabase()->messages()->findByOrigin($s['mirror'], (int) $sent['message']['id']));
     }
 
+    public function testTheBacklogShowsHowLongEachPeerHasBeenWaiting(): void
+    {
+        $s = $this->openConversation();
+        $a = $this->server('a.test');
+        $pdo = $this->appWithDatabase()->pdo();
+        self::assertSame([], $a['delivery']->backlog());
+
+        $this->online = false;
+        $a['mls']->send($s['alice']['id'], $s['aDev']['device_id'], $s['origin'], 1, self::blob());
+        $a['mls']->send($s['alice']['id'], $s['aDev']['device_id'], $s['origin'], 1, self::blob());
+        $pdo->exec('UPDATE federation_outbox SET created_at = NOW(3) - INTERVAL 2 HOUR, next_attempt_at = NOW(3)');
+        $a['delivery']->deliver();
+
+        $backlog = $a['delivery']->backlog();
+        self::assertCount(1, $backlog);
+        self::assertSame('b.test', $backlog[0]['host']);
+        self::assertSame(2, $backlog[0]['pending']);
+        self::assertGreaterThanOrEqual(7200, $backlog[0]['oldest_seconds']);
+        self::assertLessThan(7300, $backlog[0]['oldest_seconds']);
+        self::assertGreaterThanOrEqual(1, $backlog[0]['attempts']);
+        self::assertNotNull($backlog[0]['last_error']);
+
+        $this->online = true;
+        $pdo->exec('UPDATE federation_outbox SET next_attempt_at = NOW(3)');
+        $a['delivery']->deliver();
+        self::assertSame([], $a['delivery']->backlog());
+    }
+
     public function testADeliveryIsDroppedOnlyAfterAWeekOfFailures(): void
     {
         $s = $this->openConversation();
