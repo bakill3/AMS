@@ -12,14 +12,16 @@ use PDO;
  * Rows are ordered per stream, one stream per destination and conversation, so a
  * message never overtakes the commit or Welcome it depends on, while a conversation
  * stuck on one peer does not hold up the others. A failed row parks its stream with a
- * growing delay; after MAX_ATTEMPTS it is dropped and logged.
+ * growing delay, at most five minutes; a row still failing MAX_AGE_SECONDS after it was
+ * queued is dropped and logged. The limit is a time, not a number of attempts, so a peer
+ * that is down overnight or for a weekend gets everything when it is back.
  *
  * Several workers may run against one database: a worker claims a stream's head row
  * by pushing its next attempt a lease ahead, so two workers never send it at once.
  */
 final class Outbox
 {
-    public const MAX_ATTEMPTS = 40;
+    public const MAX_AGE_SECONDS = 7 * 86400;
 
     /** How long a claimed row stays invisible to other workers, in seconds. */
     public const LEASE_SECONDS = 30;
@@ -43,7 +45,7 @@ final class Outbox
      * whose head is not due (waiting out a retry, or leased by another worker) is
      * skipped as a whole, which is what keeps its order.
      *
-     * @return list<array{id: int, host: string, stream: string, path: string, body: array<string, mixed>, attempts: int}>
+     * @return list<array{id: int, host: string, stream: string, path: string, body: array<string, mixed>, attempts: int, age: int}>
      */
     public function claim(string $fromHost, int $limit = 100): array
     {
@@ -54,7 +56,7 @@ final class Outbox
         );
         $heads->execute([$fromHost]);
         $lease = $this->pdo->prepare('UPDATE federation_outbox SET next_attempt_at = NOW(3) + INTERVAL ' . self::LEASE_SECONDS . ' SECOND WHERE id = ? AND next_attempt_at <= NOW(3)');
-        $load = $this->pdo->prepare('SELECT id, host, stream, path, body, attempts FROM federation_outbox WHERE id = ?');
+        $load = $this->pdo->prepare('SELECT id, host, stream, path, body, attempts, TIMESTAMPDIFF(SECOND, created_at, NOW(3)) AS age FROM federation_outbox WHERE id = ?');
         $out = [];
         foreach ($heads->fetchAll(PDO::FETCH_COLUMN) as $id) {
             // Only the worker whose update matched owns the row this round.
@@ -68,7 +70,7 @@ final class Outbox
                 continue;
             }
             $body = json_decode((string) $row['body'], true);
-            $out[] = ['id' => (int) $row['id'], 'host' => (string) $row['host'], 'stream' => (string) $row['stream'], 'path' => (string) $row['path'], 'body' => is_array($body) ? $body : [], 'attempts' => (int) $row['attempts']];
+            $out[] = ['id' => (int) $row['id'], 'host' => (string) $row['host'], 'stream' => (string) $row['stream'], 'path' => (string) $row['path'], 'body' => is_array($body) ? $body : [], 'attempts' => (int) $row['attempts'], 'age' => (int) $row['age']];
         }
 
         return $out;

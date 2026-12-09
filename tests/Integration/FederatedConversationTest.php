@@ -357,6 +357,38 @@ final class FederatedConversationTest extends IntegrationTestCase
         self::assertLessThan((int) $two['id'], (int) $one['id'], 'delivered in the order they were sent');
     }
 
+    public function testAPeerDownForHoursStillGetsItsDeliveries(): void
+    {
+        $s = $this->openConversation();
+        $a = $this->server('a.test');
+        $pdo = $this->appWithDatabase()->pdo();
+
+        // Down for three hours: the row has been retried every few minutes all along.
+        $this->online = false;
+        $sent = $a['mls']->send($s['alice']['id'], $s['aDev']['device_id'], $s['origin'], 1, self::blob());
+        $pdo->exec('UPDATE federation_outbox SET attempts = 39, created_at = NOW(3) - INTERVAL 3 HOUR, next_attempt_at = NOW(3)');
+        self::assertSame(['sent' => 0, 'failed' => 1, 'dropped' => 0], $a['delivery']->deliver(), 'an outage of hours is waited out');
+
+        $this->online = true;
+        $pdo->exec('UPDATE federation_outbox SET next_attempt_at = NOW(3)');
+        self::assertSame(1, $a['delivery']->deliver()['sent']);
+        self::assertNotNull($this->appWithDatabase()->messages()->findByOrigin($s['mirror'], (int) $sent['message']['id']));
+    }
+
+    public function testADeliveryIsDroppedOnlyAfterAWeekOfFailures(): void
+    {
+        $s = $this->openConversation();
+        $a = $this->server('a.test');
+        $pdo = $this->appWithDatabase()->pdo();
+
+        $this->online = false;
+        $a['mls']->send($s['alice']['id'], $s['aDev']['device_id'], $s['origin'], 1, self::blob());
+        $pdo->exec('UPDATE federation_outbox SET attempts = 2000, created_at = NOW(3) - INTERVAL 7 DAY - INTERVAL 1 MINUTE, next_attempt_at = NOW(3)');
+        self::assertSame(['sent' => 0, 'failed' => 0, 'dropped' => 1], $a['delivery']->deliver());
+        self::assertSame(0, $a['delivery']->pending());
+        $this->online = true;
+    }
+
     public function testDeliveryFromARequestStopsAtItsTimeBudget(): void
     {
         $s = $this->openConversation();
