@@ -1497,6 +1497,28 @@ await step('message actions open from the keyboard, and idle messages carry no t
   await alice.page.locator(`#messages .msg.me:has-text("${text}") .reactions .reaction`).waitFor({ timeout: 45000 });
 });
 
+// Another member's commit can move the group on between sealing and posting.
+await step('a reaction that meets a moved epoch is posted again, not dropped', async () => {
+  await inGroup(alice, bob);
+  const text = `keyboard ${suffix}`;
+  const msg = bob.page.locator(`#messages .msg.peer:has-text("${text}")`).first();
+  const sealed = `**/api/mls/conversations/${made.group.id}/sealed`;
+  let posts = 0;
+  const refuseFirst = (route) => {
+    if (route.request().method() !== 'POST' || posts++) return route.continue();
+    return route.fulfill({ status: 409, contentType: 'application/json', body: JSON.stringify({ error: 'The group moved to a new epoch. Process pending commits and try again.' }) });
+  };
+  await bob.page.route(sealed, refuseFirst);
+  try {
+    await msg.hover();
+    await msg.locator('.msg-actions [data-act=react][data-emoji="❤️"]').click();
+    await alice.page.locator(`#messages .msg.me:has-text("${text}") .reactions .reaction:has-text("❤️")`).waitFor({ timeout: 45000 });
+  } finally {
+    await bob.page.unroute(sealed, refuseFirst);
+  }
+  if (posts < 2) throw new Error(`the reaction was posted ${posts} time(s)`);
+});
+
 // Disappearing messages, mentions and forwarding ride inside the payload too.
 await step('a timer makes messages vanish from every device; mentions and forwards render', async () => {
   need('bound');
