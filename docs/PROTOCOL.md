@@ -845,9 +845,15 @@ exactly; any other type refuses the answer) and requires that the keys and the d
 set the peer claims are exactly what its log vouches for.
 
 A verified answer is kept for 30 seconds and given to other users of the same server who
-ask about the same address, so the members of one group cost the peer one lookup between
-them. Only lookups that reach the peer count against a user's 30 a minute. Adding
-someone's devices to a group always asks the peer afresh.
+ask about the same address and already share a conversation with that person, so the
+members of one group cost the peer one lookup between them. Anyone else is always answered
+by the peer: a cached answer comes back faster, and its speed would tell them that someone
+here had just looked the person up. Only lookups that reach the peer count against a
+user's 30 a minute. Any refused lookup of a host drops every answer cached for it, so a
+changed key or a failed witness check is not hidden by an older answer. A revocation can
+therefore reach a browser up to 30 seconds later than without the cache (browsers keep
+answers for up to 10 minutes themselves). Adding someone's devices to a group always asks
+the peer afresh.
 
 Inclusion proofs show that the served entries are in the log, not that they are all the
 entries about the user: a peer could leave out a later revocation or a newer identity

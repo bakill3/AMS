@@ -643,6 +643,19 @@ final class ConversationRepository
         return $id === false ? null : (int) $id;
     }
 
+    /** Whether the user is in a conversation that has `$address` (username@host) as a member. */
+    public function sharesConversationWith(int $userId, string $address): bool
+    {
+        $stmt = $this->pdo->prepare(
+            'SELECT 1 FROM conversation_remote_members r
+             JOIN conversation_members m ON m.conversation_id = r.conversation_id AND m.user_id = ?
+             WHERE r.address = ? LIMIT 1',
+        );
+        $stmt->execute([$userId, $address]);
+
+        return $stmt->fetchColumn() !== false;
+    }
+
     /**
      * Members who live on other servers, with the keys recorded for them.
      *

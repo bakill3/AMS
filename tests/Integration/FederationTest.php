@@ -356,9 +356,7 @@ final class FederationTest extends IntegrationTestCase
     {
         $bob = $this->makeUser('bob');
         $a = $this->server('a.test');
-        $key = "ams:fed:found:{$bob['username']}@b.test";
-        $redis = $this->appWithDatabase()->redis();
-        $redis->del($key);
+        $address = "{$bob['username']}@b.test";
         $asked = 0;
         $counted = 0;
         $count = function () use (&$counted): void { $counted++; };
@@ -368,18 +366,49 @@ final class FederationTest extends IntegrationTestCase
             }
         };
         try {
-            $first = $a->recentLookup("{$bob['username']}@B.TEST", $count);
-            $second = $a->recentLookup(" {$bob['username']}@b.test", $count);
-            $a->lookup("{$bob['username']}@b.test");
+            $first = $a->recentLookup("{$bob['username']}@B.TEST", true, $count);
+            $second = $a->recentLookup(" {$address}", true, $count);
+            self::assertSame($first, $second);
+            self::assertSame([1, 1], [$asked, $counted], 'the second answer came from the cache and was not counted');
+
+            // Someone who shares no conversation with bob gets no cached answer: its speed
+            // would tell them that somebody here looked bob up.
+            $a->recentLookup($address, false, $count);
+            self::assertSame([2, 2], [$asked, $counted]);
+
+            // lookup() always asks the peer.
+            $a->lookup($address);
+            self::assertSame(3, $asked);
+
+            // A refused lookup of the host drops what was cached for it.
+            $this->tamper = static fn (string $path, array $out): array => str_starts_with($path, '/api/federation/users/') ? ['head' => ['tree_size' => 'x']] + $out : $out;
+            try {
+                $a->lookup($address);
+                self::fail('a malformed answer was accepted');
+            } catch (FederationException) {
+            }
+            $this->tamper = null;
+            $a->recentLookup($address, true, $count);
+            self::assertSame([5, 3], [$asked, $counted], 'after a refusal the cache is not used');
         } finally {
             $this->recorder = null;
+            $this->tamper = null;
         }
-        self::assertSame($first, $second);
-        self::assertSame(1, $counted, 'only the lookup that reached the peer counts against the user');
-        self::assertSame(2, $asked, 'the second answer came from the cache; lookup() always asks');
-        self::assertGreaterThan(0, $redis->ttl($key));
-        self::assertLessThanOrEqual(Federation::LOOKUP_CACHE_SECONDS, $redis->ttl($key));
-        $redis->del($key);
+    }
+
+    public function testOnlyMembersOfAConversationWithSomeoneShareTheirCachedLookup(): void
+    {
+        $alice = $this->makeUser('alice');
+        $carol = $this->makeUser('carol');
+        $repo = $this->appWithDatabase()->conversations();
+        $address = self::uniqueName('bob') . '@b.test';
+        $id = $repo->createMls('group', 'across', (int) $alice['id'], [(int) $alice['id']], bin2hex(random_bytes(16)));
+        [$name] = explode('@', $address);
+        $repo->addRemoteMembers($id, [['address' => $address, 'host' => 'b.test', 'username' => $name, 'display_name' => 'Bob', 'box_public' => random_bytes(32), 'sign_public' => random_bytes(32)]], 1, true);
+
+        self::assertTrue($repo->sharesConversationWith((int) $alice['id'], $address));
+        self::assertFalse($repo->sharesConversationWith((int) $carol['id'], $address));
+        self::assertFalse($repo->sharesConversationWith((int) $alice['id'], 'someone_else@b.test'));
     }
 
     public function testALongLogIsReadOverSeveralLookups(): void

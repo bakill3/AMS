@@ -279,29 +279,40 @@ final class Federation
         // Lookups on this server that overlap can read the peer's log to different heads; the
         // one that stored the shorter stretch sees counts for more leaves than its answer and
         // starts again from the newer head. Every attempt is verified from scratch.
-        for ($attempt = 1; ; $attempt++) {
-            $found = $this->lookupOnce($username, $host);
-            if ($found !== null) {
-                return $found;
+        try {
+            for ($attempt = 1; ; $attempt++) {
+                $found = $this->lookupOnce($username, $host);
+                if ($found !== null) {
+                    return $found;
+                }
+                if ($attempt === self::LOOKUP_ATTEMPTS) {
+                    throw new FederationException("The log of {$host} kept changing while it was being read; try again.");
+                }
             }
-            if ($attempt === self::LOOKUP_ATTEMPTS) {
-                throw new FederationException("The log of {$host} kept changing while it was being read; try again.");
-            }
+        } catch (FederationException $e) {
+            // A refusal may be a changed key, a failed witness check or a split view: answers
+            // cached before it must not outlive it.
+            $this->redis->incr("ams:fed:found-gen:{$host}");
+            throw $e;
         }
     }
 
     /**
      * lookup(), answered from a verified lookup of the same address in the last
-     * LOOKUP_CACHE_SECONDS when there is one. For showing people; adding devices to a group
-     * asks the peer afresh.
+     * LOOKUP_CACHE_SECONDS when there is one and `$mayUseCache`. For showing people; adding
+     * devices to a group asks the peer afresh. A refused lookup of the host drops its
+     * cached answers. The caller allows the cache only for someone who already shares a
+     * conversation with the person: a cached answer comes back faster, and to anyone else
+     * that would tell that somebody on this server looked the person up.
      *
      * @return array{address: string, host: string, user: array<string, mixed>, devices: list<array<string, mixed>>, log: array{tree_size: int, root_hash: string}}
      */
-    public function recentLookup(string $address, ?callable $beforeAsking = null): array
+    public function recentLookup(string $address, bool $mayUseCache, ?callable $beforeAsking = null): array
     {
         [$username, $host] = self::splitAddress($address);
-        $key = "ams:fed:found:{$username}@{$host}";
-        $cached = $this->redis->get($key);
+        $generation = (int) $this->redis->get("ams:fed:found-gen:{$host}");
+        $key = "ams:fed:found:{$host}:{$generation}:{$username}";
+        $cached = $mayUseCache ? $this->redis->get($key) : false;
         if (is_string($cached)) {
             /** @var array{address: string, host: string, user: array<string, mixed>, devices: list<array<string, mixed>>, log: array{tree_size: int, root_hash: string}} */
             return json_decode($cached, true, 16, JSON_THROW_ON_ERROR);

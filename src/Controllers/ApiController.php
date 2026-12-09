@@ -32,7 +32,10 @@ final class ApiController extends Controller
             }
         };
         try {
-            return Response::json($this->app->federation()->recentLookup($request->query('address') ?? '', $limit));
+            $address = $request->query('address') ?? '';
+            $shared = $this->app->conversations()->sharesConversationWith($userId, strtolower(trim($address)));
+
+            return Response::json($this->app->federation()->recentLookup($address, $shared, $limit));
         } catch (FederationException $e) {
             throw new HttpError(502, $e->getMessage());
         }
