@@ -15,6 +15,8 @@ declare(strict_types=1);
  *   php bin/ams realtime:serve      Run the async Server-Sent Events server
  *   php bin/ams federation:deliver [--every=5]
  *                                   Deliver queued server-to-server messages (once, or every N seconds)
+ *   php bin/ams federation:status [--warn-after=3600]
+ *                                   Show what waits for each peer; exit 2 if anything waited longer than N seconds
  *   php bin/ams transparency:witness <url> [--state=witness.json] [--every=300]
  *                                   Watch another AMS's transparency log and cosign its heads
  *   php bin/ams ai:fetch            Install the pinned on-device AI runtime and models into public/ai
@@ -25,6 +27,8 @@ use Deost\Ams\App;
 use Deost\Ams\Chat\LegacyProtocol;
 use Deost\Ams\Crypto\Vault;
 use Deost\Ams\Entropy\CurlTransport;
+use Deost\Ams\Federation\DeliveryWorker;
+use Deost\Ams\Federation\Outbox;
 use Deost\Ams\Realtime\Server\RealtimeServer;
 use Deost\Ams\Support\Database;
 use Deost\Ams\Support\Env;
@@ -37,7 +41,9 @@ $app = App::boot(dirname(__DIR__));
 $command = $argv[1] ?? 'help';
 $flags = array_slice($argv, 2);
 
-$say = static fn (string $line) => fwrite(STDOUT, $line . PHP_EOL);
+$say = static function (string $line): void {
+    fwrite(STDOUT, $line . PHP_EOL);
+};
 $fail = static function (string $line): never {
     fwrite(STDERR, $line . PHP_EOL);
     exit(1);
@@ -152,29 +158,40 @@ switch ($command) {
                 $every = max(1, (int) substr($flag, 8));
             }
         }
-        $delivery = $app->outboxDelivery();
         // Touched on every pass, so a container health check can tell a live worker
         // from a hung one without the worker serving HTTP.
         $heartbeat = sys_get_temp_dir() . '/ams-federation.alive';
+        // A new App per (re)connection: see DeliveryWorker on database and Redis restarts.
+        $worker = new DeliveryWorker(static fn () => App::boot(dirname(__DIR__))->outboxDelivery(), $say);
         do {
             @touch($heartbeat);
-            try {
-                $stats = $delivery->deliver(500);
-                if ($stats['sent'] + $stats['failed'] + $stats['dropped'] > 0 || $every === 0) {
-                    $say(sprintf('[%s] sent %d, failed %d, dropped %d, pending %d', gmdate('c'), $stats['sent'], $stats['failed'], $stats['dropped'], $delivery->pending()));
-                }
-            } catch (PDOException $e) {
-                // A database restart or a migration in progress: the queue is still
-                // there, so a worker that keeps running picks up where it left off.
-                if ($every === 0) {
-                    throw $e;
-                }
-                $say(sprintf('[%s] database unavailable, retrying: %s', gmdate('c'), $e->getMessage()));
-            }
+            $worker->pass(verbose: $every === 0, rethrow: $every === 0);
             if ($every > 0) {
                 sleep($every);
             }
         } while ($every > 0);
+        break;
+
+    case 'federation:status':
+        // For monitoring: deliveries to a peer that is down are retried for seven days
+        // (Outbox::MAX_AGE_SECONDS), so a growing wait is the sign to look at that peer.
+        $warnAfter = null;
+        foreach ($flags as $flag) {
+            if (str_starts_with($flag, '--warn-after=')) {
+                $warnAfter = max(1, (int) substr($flag, 13));
+            }
+        }
+        $backlog = $app->outboxDelivery()->backlog();
+        $oldest = max([0, ...array_column($backlog, 'oldest_seconds')]);
+        $say(json_encode([
+            'pending' => array_sum(array_column($backlog, 'pending')),
+            'oldest_seconds' => $oldest,
+            'drop_after_seconds' => Outbox::MAX_AGE_SECONDS,
+            'peers' => $backlog,
+        ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR));
+        if ($warnAfter !== null && $oldest > $warnAfter) {
+            exit(2);
+        }
         break;
 
     case 'transparency:witness':
@@ -267,6 +284,6 @@ switch ($command) {
         break;
 
     default:
-        $say('Usage: php bin/ams <key:generate|migrate [--fresh]|seed|entropy:warm|entropy:stats|protocol:stats|realtime:serve|transparency:witness <url>|ai:fetch>');
+        $say('Usage: php bin/ams <key:generate|migrate [--fresh]|seed|entropy:warm|entropy:stats|protocol:stats|realtime:serve|federation:deliver|federation:status|transparency:witness <url>|ai:fetch>');
         exit($command === 'help' ? 0 : 1);
 }

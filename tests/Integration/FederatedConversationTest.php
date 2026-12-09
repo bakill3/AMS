@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Deost\Ams\Tests\Integration;
 
+use Deost\Ams\Federation\DeliveryWorker;
 use Deost\Ams\Federation\FederatedConversations;
 use Deost\Ams\Federation\Federation;
 use Deost\Ams\Federation\Outbox;
@@ -14,6 +15,7 @@ use Deost\Ams\Http\HttpError;
 use Deost\Ams\Http\Request;
 use Deost\Ams\Mls\DeliveryService;
 use Deost\Ams\Mls\KeyPackageThrottle;
+use Deost\Ams\Support\Database;
 
 /**
  * A conversation between alice on a.test and bob on b.test. Both servers share one
@@ -355,6 +357,95 @@ final class FederatedConversationTest extends IntegrationTestCase
         self::assertNotNull($one);
         self::assertNotNull($two);
         self::assertLessThan((int) $two['id'], (int) $one['id'], 'delivered in the order they were sent');
+    }
+
+    public function testAPeerDownForHoursStillGetsItsDeliveries(): void
+    {
+        $s = $this->openConversation();
+        $a = $this->server('a.test');
+        $pdo = $this->appWithDatabase()->pdo();
+
+        // Down for three hours: the row has been retried every few minutes all along.
+        $this->online = false;
+        $sent = $a['mls']->send($s['alice']['id'], $s['aDev']['device_id'], $s['origin'], 1, self::blob());
+        $pdo->exec('UPDATE federation_outbox SET attempts = 39, created_at = NOW(3) - INTERVAL 3 HOUR, next_attempt_at = NOW(3)');
+        self::assertSame(['sent' => 0, 'failed' => 1, 'dropped' => 0], $a['delivery']->deliver(), 'an outage of hours is waited out');
+
+        $this->online = true;
+        $pdo->exec('UPDATE federation_outbox SET next_attempt_at = NOW(3)');
+        self::assertSame(1, $a['delivery']->deliver()['sent']);
+        self::assertNotNull($this->appWithDatabase()->messages()->findByOrigin($s['mirror'], (int) $sent['message']['id']));
+    }
+
+    public function testTheBacklogShowsHowLongEachPeerHasBeenWaiting(): void
+    {
+        $s = $this->openConversation();
+        $a = $this->server('a.test');
+        $pdo = $this->appWithDatabase()->pdo();
+        self::assertSame([], $a['delivery']->backlog());
+
+        $this->online = false;
+        $a['mls']->send($s['alice']['id'], $s['aDev']['device_id'], $s['origin'], 1, self::blob());
+        $a['mls']->send($s['alice']['id'], $s['aDev']['device_id'], $s['origin'], 1, self::blob());
+        $pdo->exec('UPDATE federation_outbox SET created_at = NOW(3) - INTERVAL 2 HOUR, next_attempt_at = NOW(3)');
+        $a['delivery']->deliver();
+
+        $backlog = $a['delivery']->backlog();
+        self::assertCount(1, $backlog);
+        self::assertSame('b.test', $backlog[0]['host']);
+        self::assertSame(2, $backlog[0]['pending']);
+        self::assertGreaterThanOrEqual(7200, $backlog[0]['oldest_seconds']);
+        self::assertLessThan(7300, $backlog[0]['oldest_seconds']);
+        self::assertGreaterThanOrEqual(1, $backlog[0]['attempts']);
+        self::assertNotNull($backlog[0]['last_error']);
+
+        $this->online = true;
+        $pdo->exec('UPDATE federation_outbox SET next_attempt_at = NOW(3)');
+        $a['delivery']->deliver();
+        self::assertSame([], $a['delivery']->backlog());
+    }
+
+    public function testTheWorkerReconnectsAfterTheDatabaseRestarts(): void
+    {
+        $s = $this->openConversation();
+        $a = $this->server('a.test');
+        $app = $this->appWithDatabase();
+
+        // The worker's connection is closed by the server, as a database restart does.
+        $doomed = Database::connect();
+        $app->pdo()->exec('KILL ' . (int) $doomed->query('SELECT CONNECTION_ID()')->fetchColumn());
+        $connections = [new OutboxDelivery($a['federation'], new Outbox($doomed)), $a['delivery']];
+        $said = [];
+        $worker = new DeliveryWorker(static function () use (&$connections) {
+            return array_shift($connections);
+        }, static function (string $line) use (&$said): void {
+            $said[] = $line;
+        });
+
+        $this->online = false;
+        $a['mls']->send($s['alice']['id'], $s['aDev']['device_id'], $s['origin'], 1, self::blob());
+        $this->online = true;
+        $app->pdo()->exec('UPDATE federation_outbox SET next_attempt_at = NOW(3)');
+
+        self::assertFalse($worker->pass(), 'the dead connection fails the pass');
+        self::assertStringContainsString('database or Redis unavailable', $said[0]);
+        self::assertTrue($worker->pass(), 'the next pass connects again');
+        self::assertSame([], $connections, 'a new delivery service was built');
+        self::assertSame(0, $a['delivery']->pending(), 'and it delivered what was queued');
+    }
+
+    public function testADeliveryIsDroppedOnlyAfterAWeekOfFailures(): void
+    {
+        $s = $this->openConversation();
+        $a = $this->server('a.test');
+        $pdo = $this->appWithDatabase()->pdo();
+
+        $this->online = false;
+        $a['mls']->send($s['alice']['id'], $s['aDev']['device_id'], $s['origin'], 1, self::blob());
+        $pdo->exec('UPDATE federation_outbox SET attempts = 2000, created_at = NOW(3) - INTERVAL 7 DAY - INTERVAL 1 MINUTE, next_attempt_at = NOW(3)');
+        self::assertSame(['sent' => 0, 'failed' => 0, 'dropped' => 1], $a['delivery']->deliver());
+        self::assertSame(0, $a['delivery']->pending());
+        $this->online = true;
     }
 
     public function testDeliveryFromARequestStopsAtItsTimeBudget(): void

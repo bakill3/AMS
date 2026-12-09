@@ -43,10 +43,17 @@ const ICONS = {
   screen: '<rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8"/><path d="M12 17v4"/>',
 };
 
+// Each icon is parsed once and cloned after that: a long thread asks for thousands.
+const parsedIcons = new Map();
 export function icon(name) {
-  const t = document.createElement('template');
-  t.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true">${ICONS[name] ?? ''}</svg>`;
-  return t.content.firstChild;
+  let svg = parsedIcons.get(name);
+  if (!svg) {
+    const t = document.createElement('template');
+    t.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true">${ICONS[name] ?? ''}</svg>`;
+    svg = t.content.firstChild;
+    parsedIcons.set(name, svg);
+  }
+  return svg.cloneNode(true);
 }
 
 /** Hyperscript: h('div', {class: 'x', onclick}, child, 'text'). Text is always inserted safely. */

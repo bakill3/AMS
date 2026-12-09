@@ -7,7 +7,7 @@ import * as Transfers from '../transfers.js';
 import { timerLabel, pollOf, docOf, REACTIONS, threadOf, timeLeft } from '../thread-model.js';
 import { api, apiBytes } from '../api.js';
 import { h, toast, icon, fpFormat, dayLabel, timeFmt, dateTimeFmt, bytes, scramble } from '../dom.js';
-import { clearAttachment, markRead, mediaType, renderComposerContext, startEdit, startReply, transmit } from './composer.js';
+import { clearAttachment, markRead, mediaType, renderComposerContext, restoreDraft, saveDraft, startEdit, startReply, transmit } from './composer.js';
 import { renderComposerLock, renderList } from './conversations.js';
 import { closeDrawer, openDrawer } from './drawers.js';
 import { addEnvelope, epochKey, retryUndecoded } from './envelopes.js';
@@ -27,7 +27,11 @@ function renderText(node, text, c) {
 
 export async function openConversation(id) {
   if (!state.conversations.has(id)) return;
-  if (state.activeId !== id) state.pinIndex = 0;
+  const switching = state.activeId !== id;
+  if (switching) {
+    state.pinIndex = 0;
+    saveDraft();
+  }
   state.activeId = id;
   renderPinBar(null);
   history.replaceState(null, '', `#c${id}`);
@@ -37,6 +41,7 @@ export async function openConversation(id) {
   clearAttachment();
   state.replyTo = null;
   state.editing = null;
+  if (switching) restoreDraft(id);
   renderComposerContext();
   renderHeader();
   renderList();
@@ -53,6 +58,7 @@ export async function openConversation(id) {
 }
 
 export function closeThread() {
+  saveDraft();
   state.activeId = null;
   root.classList.remove('thread-open');
   els.thread.hidden = true;
@@ -174,9 +180,19 @@ export function renderMessages({ scroll = 'auto' } = {}) {
     prev = m;
   }
 
+  // The rebuild replaces every node: carry over the toolbar under the pointer, and keyboard focus.
+  const hovered = box.querySelector('.msg:hover')?.dataset.id;
+  const focused = box.contains(document.activeElement) && document.activeElement.matches(':focus-visible') ? document.activeElement.closest('.msg')?.dataset.id : undefined;
   box.replaceChildren(frag);
+  const byId = (id) => (id ? box.querySelector(`.msg[data-id="${CSS.escape(id)}"]`) : null);
+  revealActions(byId(hovered));
+  byId(focused)?.focus({ preventScroll: true });
   syncTypingRow();
-  if (scroll === 'bottom' || (scroll === 'auto' && nearBottom)) box.scrollTop = box.scrollHeight;
+  // A jump (jumpTo, a quote) scrolls smoothly; a render during that scroll must not send
+  // the thread back to the bottom it started from.
+  const jumped = flashing && performance.now() < flashing.until ? byId(flashing.id) : null;
+  if (scroll === 'bottom' || (scroll === 'auto' && nearBottom && !jumped)) box.scrollTop = box.scrollHeight;
+  else if (scroll === 'auto' && jumped) jumped.scrollIntoView({ block: 'center' });
   else if (scroll === 'preserve') box.scrollTop = box.scrollHeight - prevHeight + prevTop;
 }
 
@@ -211,6 +227,7 @@ function messageNode(c, m, { cont, gap, seen }) {
   if (m.pending) classes.push('pending');
   if (m.status && m.status !== 'ok') classes.push('tampered');
   if (!rendered.has(m.id)) { classes.push('fresh'); rendered.add(m.id); }
+  if (flashing?.id === String(m.id) && performance.now() < flashing.until) classes.push('flash');
 
   const text = h('span', { class: 'bubble-text' });
   const meta = h('span', { class: 'bubble-meta' });
@@ -222,12 +239,13 @@ function messageNode(c, m, { cont, gap, seen }) {
   const poll = m.deleted ? null : pollOf(m.payload);
   const doc = m.deleted ? null : docOf(m.payload);
   if (poll || doc) text.replaceChildren();
-  const node = h('div', { class: classes.join(' '), dataset: { id: String(m.id), ...(m.payload?.id ? { pid: m.payload.id } : {}) } },
+  // Messages that can be acted on take focus, so the keyboard reaches their toolbar (see revealActions).
+  const actionable = !(m.pending || m.deleted || (m.status && m.status !== 'ok'));
+  const node = h('div', { class: classes.join(' '), tabindex: actionable ? '0' : null, dataset: { id: String(m.id), ...(m.payload?.id ? { pid: m.payload.id } : {}) } },
     !mine && c.kind === 'group' && !cont ? h('span', { class: 'sender' }, senderName(m)) : null,
     h('div', { class: 'bubble' }, quoteNode(c, m), media, poll ? pollNode(c, m, poll) : null, doc ? docNode(c, m, doc) : null, text, meta),
     reactionsNode(c, m),
-    threadChip(c, m),
-    m.pending || m.deleted || (m.status && m.status !== 'ok') ? null : actionsNode(c, m));
+    threadChip(c, m));
   if (seen) node.append(h('span', { class: 'seen' }, icon('checks'), seen));
   return node;
 }
@@ -244,8 +262,7 @@ function quoteNode(c, m) {
     onclick: () => {
       const node = els.messages.querySelector(`.msg[data-pid="${r.id}"]`);
       if (!node) { toast('The original is further up than what is loaded.'); return; }
-      node.scrollIntoView({ block: 'center', behavior: 'smooth' });
-      node.classList.remove('flash'); void node.offsetWidth; node.classList.add('flash');
+      flash(node);
     },
   }, h('strong', {}, who), h('span', {}, excerpt.replace(/\s+/g, ' ').slice(0, 140)));
 }
@@ -295,6 +312,19 @@ function reactionsNode(c, m) {
     onclick: () => react(c, m, r.emoji, !r.mine),
   }, r.emoji, h('small', {}, String(r.count)))));
 }
+
+/**
+ * A message's toolbar is built when the pointer or keyboard focus first reaches the message.
+ * Building one per message on every render cost about 30 hidden elements and 9 listeners a
+ * message, and laying them out made a render of 1,000 messages take hundreds of milliseconds.
+ */
+function revealActions(node) {
+  if (!node?.matches('.msg[tabindex]') || node.querySelector(':scope > .msg-actions')) return;
+  const c = current();
+  const m = c && findMessage(node.dataset.id);
+  if (m) node.insertBefore(actionsNode(c, m), node.querySelector(':scope > .seen'));
+}
+for (const type of ['mouseover', 'focusin']) els.messages?.addEventListener(type, (e) => revealActions(e.target.closest?.('.msg')));
 
 function actionsNode(c, m) {
   const mine = m.sender_id === me.id;
@@ -394,9 +424,19 @@ function renderPinBar(c) {
 export function jumpTo(id) {
   const node = els.messages.querySelector(`.msg[data-id="${id}"]`);
   if (!node) { toast('That message is further up than what is loaded.'); return false; }
+  flash(node);
+  return true;
+}
+
+// A render rebuilds every message node, and new events often arrive right after a jump
+// (receipts, the message that was jumped from), so the highlight is kept by id for as
+// long as its animation runs (app.css .flash) rather than on the node alone.
+const FLASH_MS = 1200;
+let flashing = null;
+function flash(node) {
   node.scrollIntoView({ block: 'center', behavior: 'smooth' });
   node.classList.remove('flash'); void node.offsetWidth; node.classList.add('flash');
-  return true;
+  flashing = { id: node.dataset.id, until: performance.now() + FLASH_MS };
 }
 
 function fillBubble(c, m, text, meta, media, cipher) {

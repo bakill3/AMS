@@ -284,6 +284,46 @@ await step('on a phone-sized screen the open thread fits the width, with the bac
     await carol.page.setViewportSize({ width: 1280, height: 820 });
   }
 });
+await step('unsent text stays with its conversation, and a send that fails after a switch comes back to it', async () => {
+  await inGroup(carol);
+  const { page } = carol;
+  const groupRow = `#conversation-list .row[data-id="${made.group.id}"]`;
+  const otherRow = `#conversation-list .row:not([data-id="${made.group.id}"])`;
+  const leftGroup = () => page.waitForFunction((id) => location.hash !== `#c${id}`, made.group.id, { timeout: 15000 });
+  const backToGroup = async () => { await page.click(groupRow); await page.waitForSelector(`#peer-name:text-is("${groupName}")`, { timeout: 15000 }); };
+  await page.waitForSelector(otherRow, { timeout: 15000 });
+
+  const draft = `draft for the group ${suffix}`;
+  await page.fill('#composer-input', draft);
+  await page.click(otherRow);
+  await leftGroup();
+  if (await page.inputValue('#composer-input') !== '') throw new Error('text written for the group followed into another conversation');
+  await backToGroup();
+  if (await page.inputValue('#composer-input') !== draft) throw new Error('the group\'s unsent text was not kept');
+
+  // The send is held until carol has opened another conversation, then fails.
+  let release;
+  const held = new Promise((r) => { release = r; });
+  const sealed = `**/api/mls/conversations/${made.group.id}/sealed`;
+  const fail = async (route) => { await held; await route.fulfill({ status: 502, contentType: 'application/json', body: JSON.stringify({ error: 'The hosting server could not be reached.' }) }); };
+  await page.route(sealed, fail);
+  const text = `failed send ${suffix}`;
+  try {
+    await page.fill('#composer-input', text);
+    await page.click('#send-btn');
+    await page.click(otherRow);
+    await leftGroup();
+    release();
+    await page.waitForSelector('.toast:has-text("could not be reached")', { timeout: 15000 });
+    if ((await page.inputValue('#composer-input')).includes(text)) throw new Error('the failed message landed in the composer of another conversation');
+  } finally {
+    release();
+    await page.unroute(sealed, fail);
+  }
+  await backToGroup();
+  if (await page.inputValue('#composer-input') !== text) throw new Error(`the failed message did not come back to the group: ${JSON.stringify(await page.inputValue('#composer-input'))}`);
+  await page.fill('#composer-input', '');
+});
 await step('a file sent in an MLS group decrypts for others; the server holds ciphertext', async () => {
   await inGroup(alice, bob);
   const marker = `plain file body ${suffix}`;
@@ -475,8 +515,21 @@ await step('polls, pins and on-device search work inside the MLS group, server-b
     await pollMsg.hover();
     await pollMsg.locator('[data-act="pin"]').click();
     for (const s of [alice, bob, carol]) await s.page.waitForSelector(`#pin-bar:not([hidden]) .pin-text:has-text("${question}")`, { timeout: 30000 });
-    await alice.page.click('#pin-bar .pin-jump');
+    // Rendered again straight after the jump, as a receipt or a refresh does: the highlight
+    // and the position must survive it (the render used to snap back to the bottom).
+    await alice.page.evaluate(async () => {
+      const thread = await import('/assets/chat/thread.js');
+      document.querySelector('#pin-bar .pin-jump').click();
+      thread.renderMessages();
+    });
     await alice.page.waitForSelector(`#messages .msg.flash:has(.poll:has-text("${question}"))`, { timeout: 10000 });
+    await alice.page.waitForTimeout(1500);
+    const inView = await alice.page.evaluate((q) => {
+      const box = document.querySelector('#messages').getBoundingClientRect();
+      const r = [...document.querySelectorAll('#messages .msg')].find((n) => n.querySelector('.poll')?.textContent.includes(q))?.getBoundingClientRect();
+      return !!r && r.bottom > box.top && r.top < box.bottom;
+    }, question);
+    if (!inView) throw new Error('the jump to the pinned poll was undone by a render');
     await alice.page.screenshot({ path: `${OUT}/poll.png` });
 
     // Nothing alice posted carried the question or the options in the clear.
@@ -1436,6 +1489,47 @@ await step('replies, reactions, edits and deletions stay inside the ciphertext',
   const dump = JSON.stringify(rows);
   if (dump.includes('reply ') || dump.includes('👍') || dump.includes('"react"') || dump.includes('"edit"') || dump.includes('"del"')) throw new Error('control payloads are visible to the server');
   await alice.page.screenshot({ path: `${OUT}/mls-replies.png` });
+});
+
+// Toolbars are built when a message is first hovered or focused (thread.js revealActions).
+await step('message actions open from the keyboard, and idle messages carry no toolbar', async () => {
+  await inGroup(alice, bob);
+  await bob.page.mouse.move(0, 0);
+  const text = `keyboard ${suffix}`;
+  await alice.page.fill('#composer-input', text);
+  await alice.page.click('#send-btn');
+  const onBob = bob.page.locator(`#messages .msg.peer:has-text("${text}")`).first();
+  await onBob.waitFor({ timeout: 45000 });
+  const built = await bob.page.locator('#messages .msg-actions').count();
+  if (built) throw new Error(`${built} toolbars were built with nothing hovered or focused`);
+  await onBob.focus();
+  await bob.page.keyboard.press('Tab');
+  const act = await bob.page.evaluate(() => (document.activeElement?.closest('.msg-actions') ? document.activeElement.dataset.act : document.activeElement?.className));
+  if (act !== 'react') throw new Error(`Tab from a message lands on ${act}, not its first action`);
+  await bob.page.keyboard.press('Enter');
+  await alice.page.locator(`#messages .msg.me:has-text("${text}") .reactions .reaction`).waitFor({ timeout: 45000 });
+});
+
+// Another member's commit can move the group on between sealing and posting.
+await step('a reaction that meets a moved epoch is posted again, not dropped', async () => {
+  await inGroup(alice, bob);
+  const text = `keyboard ${suffix}`;
+  const msg = bob.page.locator(`#messages .msg.peer:has-text("${text}")`).first();
+  const sealed = `**/api/mls/conversations/${made.group.id}/sealed`;
+  let posts = 0;
+  const refuseFirst = (route) => {
+    if (route.request().method() !== 'POST' || posts++) return route.continue();
+    return route.fulfill({ status: 409, contentType: 'application/json', body: JSON.stringify({ error: 'The group moved to a new epoch. Process pending commits and try again.' }) });
+  };
+  await bob.page.route(sealed, refuseFirst);
+  try {
+    await msg.hover();
+    await msg.locator('.msg-actions [data-act=react][data-emoji="❤️"]').click();
+    await alice.page.locator(`#messages .msg.me:has-text("${text}") .reactions .reaction:has-text("❤️")`).waitFor({ timeout: 45000 });
+  } finally {
+    await bob.page.unroute(sealed, refuseFirst);
+  }
+  if (posts < 2) throw new Error(`the reaction was posted ${posts} time(s)`);
 });
 
 // Disappearing messages, mentions and forwarding ride inside the payload too.

@@ -845,9 +845,15 @@ exactly; any other type refuses the answer) and requires that the keys and the d
 set the peer claims are exactly what its log vouches for.
 
 A verified answer is kept for 30 seconds and given to other users of the same server who
-ask about the same address, so the members of one group cost the peer one lookup between
-them. Only lookups that reach the peer count against a user's 30 a minute. Adding
-someone's devices to a group always asks the peer afresh.
+ask about the same address and already share a conversation with that person, so the
+members of one group cost the peer one lookup between them. Anyone else is always answered
+by the peer: a cached answer comes back faster, and its speed would tell them that someone
+here had just looked the person up. Only lookups that reach the peer count against a
+user's 30 a minute. Any refused lookup of a host drops every answer cached for it, so a
+changed key or a failed witness check is not hidden by an older answer. A revocation can
+therefore reach a browser up to 30 seconds later than without the cache (browsers keep
+answers for up to 10 minutes themselves). Adding someone's devices to a group always asks
+the peer afresh.
 
 Inclusion proofs show that the served entries are in the log, not that they are all the
 entries about the user: a peer could leave out a later revocation or a newer identity
@@ -946,8 +952,12 @@ traffic as described above.
 - *Delivery.* Origin-to-mirror traffic leaves through a queue (`federation_outbox`) that
   `php bin/ams federation:deliver --every=N` works through. Rows are ordered per
   destination and conversation: a failed delivery holds back the ones after it in that
-  conversation, and is retried with a growing delay, while other conversations to the
-  same server keep moving. Several workers may share a queue; each claims a row with a
+  conversation, and is retried with a growing delay (at most five minutes between tries)
+  for up to seven days, while other conversations to the same server keep moving. A row
+  still failing after seven days is dropped and logged. `php bin/ams federation:status` shows what waits for each peer and
+  for how long, for monitoring. The worker survives a restart of the database or Redis and
+  connects again on its next pass. Until 2026-12 the limit was 40
+  tries, about 2.3 hours, so a longer outage lost what was queued. Several workers may share a queue; each claims a row with a
   short lease before sending it, so no row goes out twice at once. A request also tries
   to deliver right away, but starts no new send after 1.5 s and hands what is left back
   to the worker, so a slow peer delays a user's request by at most that plus one

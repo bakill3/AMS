@@ -66,7 +66,7 @@ final class OutboxDelivery
     }
 
     /**
-     * @param array{id: int, host: string, stream: string, path: string, body: array<string, mixed>, attempts: int} $row
+     * @param array{id: int, host: string, stream: string, path: string, body: array<string, mixed>, attempts: int, age: int} $row
      * @param array{sent: int, failed: int, dropped: int} $stats
      */
     private function deliverRow(array $row, array &$stats): void
@@ -86,8 +86,8 @@ final class OutboxDelivery
             $this->outbox->delete($row['id']);
         } catch (FederationException $e) {
             $attempts = $row['attempts'] + 1;
-            if ($attempts >= Outbox::MAX_ATTEMPTS) {
-                error_log("federation outbox: giving up on {$row['host']}{$row['path']}: {$e->getMessage()}");
+            if ($row['age'] >= Outbox::MAX_AGE_SECONDS) {
+                error_log("federation outbox: giving up on {$row['host']}{$row['path']} after {$attempts} attempts over {$row['age']} s: {$e->getMessage()}");
                 $this->outbox->delete($row['id']);
                 $stats['dropped']++;
             } else {
@@ -113,5 +113,11 @@ final class OutboxDelivery
     public function pending(): int
     {
         return $this->federation->enabled() ? $this->outbox->pending($this->federation->host()) : 0;
+    }
+
+    /** @return list<array{host: string, pending: int, oldest_seconds: int, attempts: int, last_error: ?string}> */
+    public function backlog(): array
+    {
+        return $this->federation->enabled() ? $this->outbox->backlog($this->federation->host()) : [];
     }
 }

@@ -60,6 +60,21 @@ export function renderComposerContext() {
     h('button', { class: 'tray-x', type: 'button', 'aria-label': 'Cancel', onclick: clearComposerContext }, icon('x'))));
 }
 
+/** Keep the open conversation's unsent text (not an edit in progress) for when it is opened again. */
+export function saveDraft() {
+  if (state.activeId === null || state.editing) return;
+  if (els.input.value) state.drafts.set(state.activeId, els.input.value);
+  else state.drafts.delete(state.activeId);
+}
+
+/** Put a conversation's unsent text, or nothing, in the composer. */
+export function restoreDraft(id) {
+  els.input.value = state.drafts.get(id) ?? '';
+  state.drafts.delete(id);
+  autosize();
+  updateComposer();
+}
+
 export function autosize() {
   els.input.style.height = 'auto';
   els.input.style.height = `${Math.min(els.input.scrollHeight, 180)}px`;
@@ -105,7 +120,7 @@ export function sealAfterCommit(conversation) {
   }).catch(() => {}); // the first sealed post registers it (ensureSealed)
 }
 
-export async function send(retried = false) {
+export async function send() {
   let c = current();
   const text = els.input.value.trim();
   const att = state.attachment;
@@ -158,19 +173,20 @@ export async function send(retried = false) {
     Cover.onActivity();
   } catch (e) {
     t.pending = t.pending.filter((p) => p !== temp);
-    // 409: the group moved on. 403 on a sealed post: this tab sealed under a stale view of
-    // the conversation (a device that loaded it just before the commit that added it).
-    // Either way, reload the conversation and its pending commits, then try once more.
-    if ((e.status === 409 || (e.status === 403 && c.protocol === 'mls')) && !retried) {
-      await refreshConversation(c.id);
-      els.input.value = text;
-      state.attachment = att;
-      return send(true);
+    // The text goes back to its own conversation, never into another one opened while the
+    // send was in flight, and is not lost if something new was typed meanwhile.
+    if (state.activeId === c.id) {
+      els.input.value = els.input.value ? `${text}
+${els.input.value}` : text;
+      if (att) setAttachment(att);
+      autosize();
+      updateComposer();
+    } else {
+      const draft = state.drafts.get(c.id);
+      state.drafts.set(c.id, draft ? `${text}
+${draft}` : text);
+      if (att) state.readyAttachments.set(c.id, att);
     }
-    if (!els.input.value) els.input.value = text;
-    if (att) setAttachment(att);
-    autosize();
-    updateComposer();
     toast(e.message);
   }
   if (state.activeId === c.id) renderMessages({ scroll: 'bottom' });
@@ -196,8 +212,24 @@ export async function rekey(c) {
  * Encrypt and post one payload on whichever protocol the conversation runs. This is
  * the whole network side of sending; cover traffic uses it too, so a cover message
  * is built, padded, sealed and stored exactly like a real one.
+ *
+ * 409: the group moved on. 403 on a sealed post: this tab sealed under a stale view of
+ * the conversation (a device that loaded it just before the commit that added it).
+ * Either way, reload the conversation and its pending commits, then post the same
+ * payload once more. Every kind of payload gets this (messages, edits, reactions, pins,
+ * votes, deletions, call signals), so none is lost to another member's commit.
  */
 export async function transmit(c, payload) {
+  try {
+    return await transmitOnce(c, payload);
+  } catch (e) {
+    if (!(e.status === 409 || (e.status === 403 && c.protocol === 'mls'))) throw e;
+    await refreshConversation(c.id);
+    return transmitOnce(state.conversations.get(c.id) ?? c, payload);
+  }
+}
+
+async function transmitOnce(c, payload) {
   if (c.protocol === 'mls') {
     if (c.groupProblem) throw new Error(c.groupProblem);
     // A device just added to the group can see the conversation (and history synced from

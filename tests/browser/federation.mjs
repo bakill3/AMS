@@ -10,16 +10,21 @@ const browser = await launchBrowser({ media: true });
 const report = createReport('federation');
 const { step } = report;
 const suffix = Math.random().toString(16).slice(2, 8);
-const address = `bob@${PEER}`;
+// bob is a new account on every run. A stack used before keeps the last run's direct
+// conversation with the old bob, whose group holds only that run's devices, which are gone:
+// nobody could add this run's devices to it, and the Message button would reopen it.
+const bobName = `bob_${suffix}`;
+const address = `${bobName}@${PEER}`;
 
 const alice = await openSession(browser, report, 'alice', { base: BASE, permissions: ['microphone'] });
 const bob = await openSession(browser, report, 'bob', { base: PEER_URL, permissions: ['microphone'] });
 await step('alice signs in on her server, bob on his', async () => {
-  await Promise.all([signIn(alice, 'alice', { device: true }), signIn(bob, 'bob', { device: true })]);
+  await Promise.all([signIn(alice, 'alice', { device: true }), signIn(bob, bobName, { displayName: 'Bob Tanaka', ready: '#new-group', device: true })]);
 });
 
 // The conversation alice starts with bob; later steps read it and its mirror on bob's server.
 let originId = null;
+let originUid = null;
 let mirrorId = null;
 const needConversation = () => { if (!originId || !mirrorId) throw new Error('needs the conversation from the first steps, which did not complete'); };
 
@@ -62,16 +67,19 @@ await step('alice finds bob on the other server and starts a conversation', asyn
   if (info.protocol !== 'mls') throw new Error('not MLS: ' + JSON.stringify(info).slice(0, 300));
   if (info.origin_host !== null) throw new Error('alice\'s server should host it, got origin ' + info.origin_host);
   if (!info.remote_members.some((m) => m.address === address && m.verified)) throw new Error('bob is not a verified remote member: ' + JSON.stringify(info.remote_members));
+  if (!info.conversation_uid) throw new Error('the conversation has no uid to find its mirror by');
   originId = c;
+  originUid = info.conversation_uid;
 });
 
 await step('bob\'s server mirrors it and bob joins from the welcome', async () => {
   if (!originId) throw new Error('needs the conversation from the previous step, which did not complete');
-  mirrorId = await waitUntil(bob.page, async () => {
+  // The mirror carries the origin's uid. On a stack used before, alice's Message button
+  // reopens the direct conversation from the last run, so the newest mirror is not it.
+  mirrorId = await waitUntil(bob.page, async (uid) => {
     const { conversations } = await (await fetch('/api/conversations')).json();
-    const mirrors = conversations.filter((c) => c.origin_host && c.remote_members?.some((m) => m.address.startsWith('alice@')));
-    return mirrors.length ? Math.max(...mirrors.map((c) => c.id)) : false;
-  }, undefined, { timeout: 30000, interval: 1000 }).catch(() => { throw new Error('no mirrored conversation on bob\'s server'); });
+    return conversations.find((c) => c.origin_host && c.conversation_uid === uid)?.id ?? false;
+  }, originUid, { timeout: 30000, interval: 1000 }).catch(() => { throw new Error('no mirrored conversation on bob\'s server'); });
   // The stream announces it, so it shows up in the list without a reload.
   await bob.page.waitForSelector(`#conversation-list .row[data-id="${mirrorId}"]`, { timeout: 30000 });
   await bob.page.click(`#conversation-list .row[data-id="${mirrorId}"]`);
@@ -126,7 +134,9 @@ if (Number(process.env.AMS_BENCH_ROUNDS) > 0) {
     const result = { rounds, p50_ms: at(0.5), p95_ms: at(0.95), max_ms: sorted.at(-1), samples_ms: times };
     writeFileSync(`${OUT}/bench-federation.json`, JSON.stringify(result, null, 1));
     console.log('federation delivery', JSON.stringify(result));
-    if (process.env.GITHUB_ACTIONS) console.log(`::notice title=federation benchmark::${rounds} messages, p50 ${result.p50_ms} ms, p95 ${result.p95_ms} ms`);
+    // Every sample in the notice: with 20 messages the p95 is one or two of them, and the
+    // notice is readable without downloading the artifact.
+    if (process.env.GITHUB_ACTIONS) console.log(`::notice title=federation benchmark::${rounds} messages, p50 ${result.p50_ms} ms, p95 ${result.p95_ms} ms, max ${result.max_ms} ms; in order: ${times.join(' ')}`);
   });
 }
 
