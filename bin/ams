@@ -41,7 +41,9 @@ $app = App::boot(dirname(__DIR__));
 $command = $argv[1] ?? 'help';
 $flags = array_slice($argv, 2);
 
-$say = static fn (string $line) => fwrite(STDOUT, $line . PHP_EOL);
+$say = static function (string $line): void {
+    fwrite(STDOUT, $line . PHP_EOL);
+};
 $fail = static function (string $line): never {
     fwrite(STDERR, $line . PHP_EOL);
     exit(1);
