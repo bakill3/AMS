@@ -115,14 +115,19 @@ function snapshotKey(identity) {
 }
 
 // Only one tab may drive a device: two copies of the same ratchet would diverge.
-// Web Locks are released when the tab closes. Without the API, assume ownership.
-async function claimOwnership(userId) {
+// Web Locks are released when the tab closes. On a reload the page being replaced can
+// still hold the lock for a moment, so wait for it briefly: a tab that gave up at once
+// would register a second device, which needs a fresh password. Only a tab still waiting
+// after OWNERSHIP_WAIT_MS shares the account with another open tab. Without the API, or if
+// it fails for any other reason, assume ownership.
+const OWNERSHIP_WAIT_MS = 2000;
+export async function claimOwnership(userId, waitMs = OWNERSHIP_WAIT_MS) {
   if (!navigator.locks) return true;
   return new Promise((resolve) => {
-    navigator.locks.request(`ams.mls.${userId}`, { ifAvailable: true }, (lock) => {
-      resolve(lock !== null);
-      return lock ? new Promise(() => {}) : undefined;
-    }).catch(() => resolve(true));
+    navigator.locks.request(`ams.mls.${userId}`, { signal: AbortSignal.timeout(waitMs) }, () => {
+      resolve(true);
+      return new Promise(() => {}); // held until the tab closes
+    }).catch((e) => resolve(e?.name !== 'TimeoutError'));
   });
 }
 
